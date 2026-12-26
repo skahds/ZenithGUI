@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   HARNESS_META,
   type AgentDecoration,
@@ -23,7 +23,7 @@ function formatTokens(n: number): string {
   return String(n);
 }
 
-export function RightSidebar({
+export const RightSidebar = memo(function RightSidebar({
   tabs,
   activeTab,
   projectsById,
@@ -199,4 +199,4 @@ export function RightSidebar({
       </div>
     </aside>
   );
-}
+});

@@ -20,12 +20,14 @@ import {
 import {
   createNewTab,
   loadActiveTabId,
+  loadLastApprovalMode,
   loadLastSelection,
   loadPersistedState,
   loadProjects,
   loadTabs,
   makeId,
   saveActiveTabId,
+  saveLastApprovalMode,
   saveLastSelection,
   savePersistedState,
   saveProjects,
@@ -185,6 +187,9 @@ export function App() {
   const [lastSelection, setLastSelection] = useState<LastModelSelection | null>(() =>
     loadLastSelection()
   );
+  const [lastApprovalMode, setLastApprovalMode] = useState<ApprovalMode | null>(() =>
+    loadLastApprovalMode()
+  );
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
   const [previewTarget, setPreviewTarget] = useState<FilePreviewTarget | null>(null);
@@ -312,6 +317,9 @@ export function App() {
         if (state.lastSelection) {
           setLastSelection(state.lastSelection);
         }
+        if (state.lastApprovalMode) {
+          setLastApprovalMode(state.lastApprovalMode);
+        }
         if (state.projects.length > 0) setProjects(state.projects);
         if (state.tabs.length > 0) {
           setTabs(state.tabs);
@@ -408,16 +416,30 @@ export function App() {
 
   useEffect(() => {
     if (!availability.agy?.available) return;
-    refreshAgyQuota();
-    const timer = window.setInterval(refreshAgyQuota, 60_000);
-    return () => window.clearInterval(timer);
+    const initial = window.setTimeout(() => {
+      if (!document.hidden) refreshAgyQuota();
+    }, 2500);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshAgyQuota();
+    }, 60_000);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+    };
   }, [availability.agy?.available]);
 
   useEffect(() => {
     if (!availability.claude?.available) return;
-    refreshClaudeQuota();
-    const timer = window.setInterval(refreshClaudeQuota, 60_000);
-    return () => window.clearInterval(timer);
+    const initial = window.setTimeout(() => {
+      if (!document.hidden) refreshClaudeQuota();
+    }, 3000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshClaudeQuota();
+    }, 60_000);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+    };
   }, [availability.claude?.available]);
 
   useEffect(() => {
@@ -442,6 +464,7 @@ export function App() {
   useEffect(() => {
     if (!anyRemoteRunning) return;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       fetchRemoteControlStatus()
         .then((list) => setRemoteStatuses(list))
         .catch(() => {});
@@ -450,6 +473,74 @@ export function App() {
   }, [anyRemoteRunning]);
 
   const abortControllers = useRef<Map<string, AbortController>>(new Map());
+  const pendingDeltasRef = useRef<
+    Map<string, { messageId: string; text: string; thinking: string }>
+  >(new Map());
+  const flushRafRef = useRef<number | null>(null);
+
+  function flushPendingDeltas() {
+    if (flushRafRef.current !== null) {
+      window.cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
+    const pending = pendingDeltasRef.current;
+    if (pending.size === 0) return;
+    const snapshot = new Map(pending);
+    pending.clear();
+    setTabs((prev) =>
+      prev.map((t) => {
+        const entry = snapshot.get(t.id);
+        if (!entry) return t;
+        return {
+          ...t,
+          messages: t.messages.map((m) => {
+            if (m.id !== entry.messageId) return m;
+            return {
+              ...m,
+              content: entry.text ? m.content + entry.text : m.content,
+              thinking: entry.thinking
+                ? (m.thinking ?? "") + entry.thinking
+                : m.thinking,
+            };
+          }),
+        };
+      })
+    );
+  }
+
+  function queueStreamingDelta(
+    tabId: string,
+    messageId: string,
+    kind: "text" | "thinking",
+    chunk: string
+  ) {
+    const map = pendingDeltasRef.current;
+    const existing = map.get(tabId);
+    if (existing && existing.messageId === messageId) {
+      if (kind === "text") existing.text += chunk;
+      else existing.thinking += chunk;
+    } else {
+      map.set(tabId, {
+        messageId,
+        text: kind === "text" ? chunk : "",
+        thinking: kind === "thinking" ? chunk : "",
+      });
+    }
+    if (flushRafRef.current === null) {
+      flushRafRef.current = window.requestAnimationFrame(() => {
+        flushPendingDeltas();
+      });
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      if (flushRafRef.current !== null) {
+        window.cancelAnimationFrame(flushRafRef.current);
+        flushRafRef.current = null;
+      }
+    };
+  }, []);
 
   const activeTab = useMemo(() => {
     const found = tabs.find((t) => t.id === activeTabId);
@@ -485,7 +576,15 @@ export function App() {
   }, [lastSelection]);
 
   useEffect(() => {
-    if (!hydrated) return;
+    saveLastApprovalMode(lastApprovalMode);
+  }, [lastApprovalMode]);
+
+  const anyTabRunning = tabs.some(
+    (t) => t.status === "running" || t.status === "compacting"
+  );
+
+  useEffect(() => {
+    if (!hydrated || anyTabRunning) return;
     const timer = window.setTimeout(() => {
       void savePersistedState({
         version: 1,
@@ -493,10 +592,27 @@ export function App() {
         tabs,
         activeTabId: activeTab?.id ?? null,
         lastSelection,
+        lastApprovalMode,
       });
-    }, 250);
+    }, 1500);
     return () => window.clearTimeout(timer);
-  }, [hydrated, projects, tabs, activeTab?.id, lastSelection]);
+  }, [hydrated, anyTabRunning, projects, tabs, activeTab?.id, lastSelection, lastApprovalMode]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const onBeforeUnload = () => {
+      void savePersistedState({
+        version: 1,
+        projects,
+        tabs: tabsRef.current,
+        activeTabId: activeTab?.id ?? null,
+        lastSelection,
+        lastApprovalMode,
+      });
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hydrated, projects, activeTab?.id, lastSelection, lastApprovalMode]);
 
   function updateTab(tabId: string, updater: (t: TabSession) => TabSession) {
     setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
@@ -507,6 +623,7 @@ export function App() {
       index: tabs.length,
       harness: lastSelection?.harness,
       model: lastSelection?.model,
+      approvalMode: lastApprovalMode ?? undefined,
     });
     setTabs((prev) => [...prev, tab]);
     setActiveTabId(tab.id);
@@ -524,7 +641,12 @@ export function App() {
       const firstClosedIdx = prev.findIndex((t) => closeSet.has(t.id));
       const next = prev.filter((t) => !closeSet.has(t.id));
       if (next.length === 0) {
-        const fresh = createNewTab({ index: 0 });
+        const fresh = createNewTab({
+          index: 0,
+          harness: lastSelection?.harness,
+          model: lastSelection?.model,
+          approvalMode: lastApprovalMode ?? undefined,
+        });
         setActiveTabId(fresh.id);
         return [fresh];
       }
@@ -584,21 +706,41 @@ export function App() {
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
 
+    let resizeRaf: number | null = null;
     const onMove = (ev: PointerEvent) => {
       const dx = ev.clientX - startX;
       if (panel === "left") {
         latestWidth = clampNumber(initialWidth + dx, 160, 520);
-        setLeftSidebarWidth(latestWidth);
       } else if (panel === "preview") {
         latestWidth = clampNumber(initialWidth + dx, 260, 880);
-        setPreviewWidth(latestWidth);
       } else {
         latestWidth = clampNumber(initialWidth - dx, 200, 520);
-        setRightSidebarWidth(latestWidth);
       }
+      if (resizeRaf !== null) return;
+      resizeRaf = window.requestAnimationFrame(() => {
+        resizeRaf = null;
+        if (panel === "left") {
+          setLeftSidebarWidth(latestWidth);
+        } else if (panel === "preview") {
+          setPreviewWidth(latestWidth);
+        } else {
+          setRightSidebarWidth(latestWidth);
+        }
+      });
     };
 
     const onUp = () => {
+      if (resizeRaf !== null) {
+        window.cancelAnimationFrame(resizeRaf);
+        resizeRaf = null;
+      }
+      if (panel === "left") {
+        setLeftSidebarWidth(latestWidth);
+      } else if (panel === "preview") {
+        setPreviewWidth(latestWidth);
+      } else {
+        setRightSidebarWidth(latestWidth);
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
@@ -805,6 +947,8 @@ export function App() {
   }
 
   function handleChangeApprovalMode(tabId: string, approvalMode: ApprovalMode) {
+    setLastApprovalMode(approvalMode);
+    saveLastApprovalMode(approvalMode);
     updateTab(tabId, (t) => ({ ...t, approvalMode, updatedAt: Date.now() }));
   }
 
@@ -906,6 +1050,7 @@ export function App() {
   }
 
   function handleStop(tabId: string) {
+    flushPendingDeltas();
     const controller = abortControllers.current.get(tabId);
     if (controller) {
       controller.abort();
@@ -1155,6 +1300,7 @@ export function App() {
           updateTab(tabId, (t) => ({ ...t, cliSessionId: event.sessionId }));
           break;
         case "tool_use": {
+          flushPendingDeltas();
           const touch = extractFileTouchFromToolUse(
             event.name,
             event.input,
@@ -1207,6 +1353,7 @@ export function App() {
           break;
         }
         case "tool_result":
+          flushPendingDeltas();
           updateTab(tabId, (t) => ({
             ...t,
             messages: t.messages.map((m) =>
@@ -1229,16 +1376,10 @@ export function App() {
           }));
           break;
         case "thinking_delta":
-          updateTab(tabId, (t) => ({
-            ...t,
-            messages: t.messages.map((m) =>
-              m.id === assistantMsgId
-                ? { ...m, thinking: (m.thinking ?? "") + event.text }
-                : m
-            ),
-          }));
+          queueStreamingDelta(tabId, assistantMsgId, "thinking", event.text);
           break;
         case "permission_request":
+          flushPendingDeltas();
           updateTab(tabId, (t) => ({
             ...t,
             messages: t.messages.map((m) =>
@@ -1261,16 +1402,10 @@ export function App() {
           }));
           break;
         case "message_delta":
-          updateTab(tabId, (t) => ({
-            ...t,
-            messages: t.messages.map((m) =>
-              m.id === assistantMsgId
-                ? { ...m, content: m.content + event.text }
-                : m
-            ),
-          }));
+          queueStreamingDelta(tabId, assistantMsgId, "text", event.text);
           break;
         case "message_done":
+          pendingDeltasRef.current.delete(tabId);
           updateTab(tabId, (t) => ({
             ...t,
             messages: t.messages.map((m) =>
@@ -1287,6 +1422,7 @@ export function App() {
           }));
           break;
         case "error":
+          flushPendingDeltas();
           updateTab(tabId, (t) => ({
             ...t,
             status: "error",
@@ -1303,6 +1439,7 @@ export function App() {
           }));
           break;
         case "done":
+          flushPendingDeltas();
           updateTab(tabId, (t) => ({
             ...t,
             status: t.status === "error" ? "error" : "idle",
@@ -1363,62 +1500,20 @@ export function App() {
   }
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
-        e.preventDefault();
-        window.dispatchEvent(new CustomEvent("zenith-open-find"));
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  useEffect(() => {
-    const onContextMenu = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      e.preventDefault();
-    };
-    window.addEventListener("contextmenu", onContextMenu);
-    return () => window.removeEventListener("contextmenu", onContextMenu);
-  }, []);
-
-  useEffect(() => {
-    if (!tabContextMenu) return;
-    const close = () => setTabContextMenu(null);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
-    };
-    window.addEventListener("mousedown", close);
-    window.addEventListener("blur", close);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("mousedown", close);
-      window.removeEventListener("blur", close);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [tabContextMenu]);
-
-  useEffect(() => {
     let mounted = true;
     const refreshUpdate = () => {
+      if (document.hidden) return;
       checkLocalUpdate()
         .then((info) => {
           if (mounted) setUpdateInfo(info);
         })
         .catch(() => {});
     };
-    refreshUpdate();
-    const timer = window.setInterval(refreshUpdate, 60_000);
+    const initial = window.setTimeout(refreshUpdate, 4000);
+    const timer = window.setInterval(refreshUpdate, 300_000);
     return () => {
       mounted = false;
+      window.clearTimeout(initial);
       window.clearInterval(timer);
     };
   }, []);
@@ -1500,6 +1595,11 @@ export function App() {
 
   const activeProject =
     activeTab && activeTab.projectId ? projectsById[activeTab.projectId] ?? null : null;
+
+  const peerBadges = useMemo(
+    () => buildPeerBadgesForProject(activeProject, tabs, activeTab?.id ?? null),
+    [activeProject, tabs, activeTab?.id]
+  );
 
   useEffect(() => {
     if (!previewTarget) return;
@@ -1720,11 +1820,7 @@ export function App() {
           <FileTreeSidebar
             project={activeProject}
             selectedPath={previewTarget?.path ?? null}
-            peerBadges={buildPeerBadgesForProject(
-              activeProject,
-              tabs,
-              activeTab?.id ?? null
-            )}
+            peerBadges={peerBadges}
             onSelectFile={setPreviewTarget}
           />
         </div>

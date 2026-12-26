@@ -378,11 +378,18 @@ fn discover_local_projects_impl() -> Vec<DiscoveredProject> {
             });
     };
 
+    // Minimal structs avoid building full DOM trees for large JSON files (e.g. ~/.claude.json).
+    #[derive(serde::Deserialize)]
+    struct ProjectsKeyMap {
+        projects: Option<HashMap<String, serde::de::IgnoredAny>>,
+    }
+
     // 1. Plain-JSON Gemini CLI project list (~/.gemini/projects.json)
     let gemini_projects = home.join(".gemini").join("projects.json");
-    if let Ok(raw) = fs::read_to_string(&gemini_projects) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(map) = val.get("projects").and_then(|v| v.as_object()) {
+    if let Ok(file) = fs::File::open(&gemini_projects) {
+        let reader = std::io::BufReader::new(file);
+        if let Ok(parsed) = serde_json::from_reader::<_, ProjectsKeyMap>(reader) {
+            if let Some(map) = parsed.projects {
                 for key in map.keys() {
                     add_candidate(key, "gemini");
                 }
@@ -392,9 +399,10 @@ fn discover_local_projects_impl() -> Vec<DiscoveredProject> {
 
     // 2. Plain-JSON Claude Code project keys (~/.claude.json -> .projects keys only)
     let claude_json = home.join(".claude.json");
-    if let Ok(raw) = fs::read_to_string(&claude_json) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(map) = val.get("projects").and_then(|v| v.as_object()) {
+    if let Ok(file) = fs::File::open(&claude_json) {
+        let reader = std::io::BufReader::new(file);
+        if let Ok(parsed) = serde_json::from_reader::<_, ProjectsKeyMap>(reader) {
+            if let Some(map) = parsed.projects {
                 for key in map.keys() {
                     add_candidate(key, "claude");
                 }
@@ -572,6 +580,11 @@ fn files_equal(a: &Path, b: &Path) -> bool {
     };
     if meta_a.len() != meta_b.len() {
         return false;
+    }
+    if let (Ok(mt_a), Ok(mt_b)) = (meta_a.modified(), meta_b.modified()) {
+        if mt_a == mt_b {
+            return true;
+        }
     }
     let (Ok(mut file_a), Ok(mut file_b)) = (fs::File::open(a), fs::File::open(b)) else {
         return false;

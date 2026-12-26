@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { readFilePreview, revealInExplorer } from "../cliAdapter";
 import { UiIcons } from "../icons";
+import { isTauriRuntime } from "../platform";
 import type { FilePreviewData, FilePreviewTarget, Project } from "../types";
 
 interface ImagePopupModalProps {
@@ -16,7 +18,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function ImagePopupModal({
+export const ImagePopupModal = memo(function ImagePopupModal({
   project,
   target,
   onClose,
@@ -69,6 +71,11 @@ export function ImagePopupModal({
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [target, onClose]);
+
+  const imageSrc = useMemo(() => {
+    if (!data || data.kind !== "image") return null;
+    return data.content ?? (isTauriRuntime() ? convertFileSrc(data.path) : null);
+  }, [data]);
 
   if (!target) return null;
 
@@ -158,11 +165,12 @@ export function ImagePopupModal({
         <div className="image-popup-body">
           {loading && <div className="preview-state">Loading image...</div>}
           {!loading && error && <div className="preview-error">{error}</div>}
-          {!loading && !error && data && data.kind === "image" && data.content && (
+          {!loading && !error && data && data.kind === "image" && imageSrc && (
             <img
-              src={data.content}
+              src={imageSrc}
               alt={data.name}
               className="image-popup-img"
+              decoding="async"
             />
           )}
           {!loading && !error && data && data.kind !== "image" && (
@@ -174,4 +182,4 @@ export function ImagePopupModal({
       </div>
     </div>
   );
-}
+});

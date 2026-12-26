@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { readFilePreview } from "../cliAdapter";
 import { FileTypeIcon } from "../fileIcons";
 import { renderHighlightedCode } from "../highlight";
 import { UiIcons } from "../icons";
+import { isTauriRuntime } from "../platform";
 import type { FilePreviewData, FilePreviewTarget, Project } from "../types";
 
 interface FilePreviewPaneProps {
@@ -19,7 +21,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function FilePreviewPane({
+export const FilePreviewPane = memo(function FilePreviewPane({
   project,
   target,
   width,
@@ -71,6 +73,24 @@ export function FilePreviewPane({
     if (el) {
       el.scrollIntoView({ block: "center", behavior: "smooth" });
     }
+  }, [data, target?.lineStart, target?.lineEnd]);
+
+  const mediaSrc = useMemo(() => {
+    if (!data) return null;
+    if (data.kind !== "image" && data.kind !== "audio" && data.kind !== "video") {
+      return null;
+    }
+    return data.content ?? (isTauriRuntime() ? convertFileSrc(data.path) : null);
+  }, [data]);
+
+  const highlightedCode = useMemo(() => {
+    if (!data || data.kind !== "text" || data.content === null) return null;
+    return renderHighlightedCode(
+      data.content,
+      data.language,
+      target?.lineStart,
+      target?.lineEnd
+    );
   }, [data, target?.lineStart, target?.lineEnd]);
 
   if (!target) return null;
@@ -175,42 +195,36 @@ export function FilePreviewPane({
         {loading && <div className="preview-state">Loading preview...</div>}
         {!loading && error && <div className="preview-error">{error}</div>}
 
-        {!loading && !error && data && data.kind === "image" && data.content && (
+        {!loading && !error && data && data.kind === "image" && mediaSrc && (
           <div className={`preview-media-wrap ${imageActualSize ? "actual-size" : ""}`}>
             <img
-              src={data.content}
+              src={mediaSrc}
               alt={data.name}
               className="preview-image"
+              decoding="async"
             />
           </div>
         )}
 
-        {!loading && !error && data && data.kind === "audio" && data.content && (
+        {!loading && !error && data && data.kind === "audio" && mediaSrc && (
           <div className="preview-audio-card">
             <FileTypeIcon name={data.name} ext={data.ext} isDir={false} size={36} />
             <div className="preview-audio-name">{data.name}</div>
             <div className="preview-audio-meta">
               {data.mime} · {formatBytes(data.size)}
             </div>
-            <audio controls src={data.content} className="preview-audio-player" />
+            <audio controls src={mediaSrc} className="preview-audio-player" />
           </div>
         )}
 
-        {!loading && !error && data && data.kind === "video" && data.content && (
+        {!loading && !error && data && data.kind === "video" && mediaSrc && (
           <div className="preview-media-wrap">
-            <video controls src={data.content} className="preview-video" />
+            <video controls src={mediaSrc} className="preview-video" />
           </div>
         )}
 
         {!loading && !error && data && data.kind === "text" && data.content !== null && (
-          <div className="preview-code-scroll">
-            {renderHighlightedCode(
-              data.content,
-              data.language,
-              target.lineStart,
-              target.lineEnd
-            )}
-          </div>
+          <div className="preview-code-scroll">{highlightedCode}</div>
         )}
 
         {!loading && !error && data && data.kind === "binary" && (
@@ -222,4 +236,4 @@ export function FilePreviewPane({
       </div>
     </section>
   );
-}
+});

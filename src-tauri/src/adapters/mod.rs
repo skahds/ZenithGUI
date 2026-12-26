@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use tauri::{AppHandle, Emitter};
 
@@ -410,7 +410,30 @@ pub fn emit_event(app: &AppHandle, tab_id: &str, run_id: &str, event: Normalized
     let _ = app.emit("cli-event", payload);
 }
 
+fn cli_path_cache() -> &'static Mutex<HashMap<String, PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn resolve_cli(binary: &str) -> Option<PathBuf> {
+    if let Ok(guard) = cli_path_cache().lock() {
+        if let Some(cached) = guard.get(binary) {
+            if cached.is_file() {
+                return Some(cached.clone());
+            }
+        }
+    }
+
+    let found = resolve_cli_uncached(binary);
+    if let Some(ref path) = found {
+        if let Ok(mut guard) = cli_path_cache().lock() {
+            guard.insert(binary.to_string(), path.clone());
+        }
+    }
+    found
+}
+
+fn resolve_cli_uncached(binary: &str) -> Option<PathBuf> {
     let candidates: Vec<String> = if cfg!(windows) {
         vec![
             format!("{binary}.exe"),

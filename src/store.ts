@@ -1,4 +1,5 @@
 import {
+  APPROVAL_MODE_META,
   DEFAULT_USAGE,
   HARNESS_CONTEXT_LIMITS,
   HARNESS_META,
@@ -19,6 +20,7 @@ const PROJECTS_KEY = "lgh.projects.v1";
 const TABS_KEY = "lgh.tabs.v1";
 const ACTIVE_TAB_KEY = "lgh.activeTab.v1";
 const LAST_SELECTION_KEY = "lgh.lastSelection.v1";
+const LAST_APPROVAL_MODE_KEY = "lgh.lastApprovalMode.v1";
 
 export function makeId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -71,6 +73,31 @@ export function getDefaultModel(harness: HarnessKind = getDefaultHarness()): str
   return HARNESS_META[harness].models[0] ?? "";
 }
 
+export function loadLastApprovalMode(): ApprovalMode | null {
+  try {
+    const raw = localStorage.getItem(LAST_APPROVAL_MODE_KEY);
+    if (raw && raw in APPROVAL_MODE_META) {
+      return raw as ApprovalMode;
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return null;
+}
+
+export function saveLastApprovalMode(mode: ApprovalMode | null): void {
+  try {
+    if (!mode) return;
+    localStorage.setItem(LAST_APPROVAL_MODE_KEY, mode);
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function getDefaultApprovalMode(): ApprovalMode {
+  return loadLastApprovalMode() ?? "ask";
+}
+
 export const INITIAL_PROJECTS: Project[] = [];
 
 export function createNewTab(options?: {
@@ -104,7 +131,7 @@ export function createNewTab(options?: {
     projectId: project ? project.id : null,
     harness,
     model,
-    approvalMode: options?.approvalMode ?? "ask",
+    approvalMode: options?.approvalMode ?? getDefaultApprovalMode(),
     allowedTools: options?.allowedTools ?? "",
     decoration: {
       icon: options?.decoration?.icon ?? project?.icon ?? defaultIcons[idx % defaultIcons.length],
@@ -146,6 +173,9 @@ function normalizeTab(t: TabSession): TabSession {
     messages: Array.isArray(t.messages)
       ? t.messages.map((m) => ({ ...m, isStreaming: false }))
       : [],
+    draftAttachments: Array.isArray(t.draftAttachments)
+      ? t.draftAttachments.map(({ previewDataUrl: _drop, ...rest }) => rest)
+      : undefined,
   };
 }
 
@@ -184,8 +214,21 @@ export function loadTabs(): TabSession[] {
 }
 
 export function saveTabs(tabs: TabSession[]): void {
+  // In Tauri desktop runtime, state.json is persisted asynchronously via savePersistedState.
+  // Skipping synchronous localStorage JSON.stringify(tabs) eliminates main-thread jank on every token.
+  if (isTauriRuntime()) return;
   try {
-    localStorage.setItem(TABS_KEY, JSON.stringify(tabs));
+    const stripped = tabs.map((t) =>
+      t.draftAttachments?.some((a) => a.previewDataUrl)
+        ? {
+            ...t,
+            draftAttachments: t.draftAttachments.map(
+              ({ previewDataUrl: _drop, ...rest }) => rest
+            ),
+          }
+        : t
+    );
+    localStorage.setItem(TABS_KEY, JSON.stringify(stripped));
   } catch {
     // ignore quota errors
   }
@@ -231,12 +274,21 @@ export async function loadPersistedState(): Promise<PersistedState | null> {
     if (lastSelection) {
       saveLastSelection(lastSelection);
     }
+    const lastApprovalMode =
+      typeof parsed.lastApprovalMode === "string" &&
+      parsed.lastApprovalMode in APPROVAL_MODE_META
+        ? (parsed.lastApprovalMode as ApprovalMode)
+        : null;
+    if (lastApprovalMode) {
+      saveLastApprovalMode(lastApprovalMode);
+    }
     return {
       version: parsed.version ?? 1,
       projects,
       tabs,
       activeTabId: typeof parsed.activeTabId === "string" ? parsed.activeTabId : null,
       lastSelection,
+      lastApprovalMode,
     };
   } catch {
     return null;
@@ -246,8 +298,21 @@ export async function loadPersistedState(): Promise<PersistedState | null> {
 export async function savePersistedState(state: PersistedState): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
-    await invoke("save_app_state", { json: JSON.stringify(state) });
+    const sanitized: PersistedState = {
+      ...state,
+      tabs: state.tabs.map((t) =>
+        t.draftAttachments?.some((a) => a.previewDataUrl)
+          ? {
+              ...t,
+              draftAttachments: t.draftAttachments.map(
+                ({ previewDataUrl: _drop, ...rest }) => rest
+              ),
+            }
+          : t
+      ),
+    };
+    await invoke("save_app_state", { json: JSON.stringify(sanitized) });
   } catch {
-    // ignore disk save errors; localStorage already holds latest copy
+    // ignore disk save errors
   }
 }

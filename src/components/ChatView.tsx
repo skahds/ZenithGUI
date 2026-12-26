@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   APPROVAL_MODE_META,
   HARNESS_META,
@@ -16,6 +17,7 @@ import {
 } from "../types";
 import { DecoratedAgentBadge, UiIcons } from "../icons";
 import { makeId } from "../store";
+import { isTauriRuntime } from "../platform";
 import { readFilePreview, saveClipboardAttachment } from "../cliAdapter";
 import { GitActions } from "./GitActions";
 import { ModelPicker } from "./ModelPicker";
@@ -269,7 +271,7 @@ function extractToolFilePath(input: Record<string, unknown>): string | null {
   return null;
 }
 
-function ToolCallCard({
+const ToolCallCard = memo(function ToolCallCard({
   item,
   onOpenFile,
 }: {
@@ -325,9 +327,15 @@ function ToolCallCard({
       </div>
     </div>
   );
-}
+});
 
-function ThinkingCard({ text, isStreaming }: { text: string; isStreaming?: boolean }) {
+const ThinkingCard = memo(function ThinkingCard({
+  text,
+  isStreaming,
+}: {
+  text: string;
+  isStreaming?: boolean;
+}) {
   const [open, setOpen] = useState(false);
 
   return (
@@ -355,7 +363,7 @@ function ThinkingCard({ text, isStreaming }: { text: string; isStreaming?: boole
   );
 }
 
-function PermissionCard({
+const PermissionCard = memo(function PermissionCard({
   item,
   onRespond,
 }: {
@@ -407,7 +415,7 @@ function PermissionCard({
       )}
     </div>
   );
-}
+});
 
 function parseUserMessageContent(content: string): {
   text: string;
@@ -434,66 +442,21 @@ function parseUserMessageContent(content: string): {
   };
 }
 
-const IMAGE_THUMB_CACHE = new Map<string, string>();
-const IMAGE_THUMB_IN_FLIGHT = new Map<string, Promise<string | null>>();
-
-function loadImageThumbnail(projectPath: string, filePath: string): Promise<string | null> {
-  const key = `${projectPath}::${filePath}`;
-  const cached = IMAGE_THUMB_CACHE.get(key);
-  if (cached) return Promise.resolve(cached);
-
-  const pending = IMAGE_THUMB_IN_FLIGHT.get(key);
-  if (pending) return pending;
-
-  const job = readFilePreview(projectPath, filePath)
-    .then(
-      (res) =>
-        new Promise<string | null>((resolve) => {
-          if (res.kind !== "image" || !res.content) {
-            resolve(null);
-            return;
-          }
-          const img = new Image();
-          img.onload = () => {
-            try {
-              const size = 56;
-              const canvas = document.createElement("canvas");
-              canvas.width = size;
-              canvas.height = size;
-              const ctx = canvas.getContext("2d");
-              if (!ctx) {
-                resolve(null);
-                return;
-              }
-              const scale = Math.max(size / img.naturalWidth, size / img.naturalHeight);
-              const w = img.naturalWidth * scale;
-              const h = img.naturalHeight * scale;
-              ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
-              const thumb = canvas.toDataURL("image/webp", 0.72);
-              if (IMAGE_THUMB_CACHE.size >= 200) {
-                const firstKey = IMAGE_THUMB_CACHE.keys().next().value;
-                if (firstKey !== undefined) IMAGE_THUMB_CACHE.delete(firstKey);
-              }
-              IMAGE_THUMB_CACHE.set(key, thumb);
-              resolve(thumb);
-            } catch {
-              resolve(null);
-            }
-          };
-          img.onerror = () => resolve(null);
-          img.src = res.content;
-        })
-    )
-    .catch(() => null)
-    .finally(() => {
-      IMAGE_THUMB_IN_FLIGHT.delete(key);
-    });
-
-  IMAGE_THUMB_IN_FLIGHT.set(key, job);
-  return job;
+function resolveMediaSrc(projectPath: string, filePath: string): string {
+  const trimmed = filePath.trim();
+  const isAbs =
+    /^[A-Za-z]:[\\/]/.test(trimmed) ||
+    trimmed.startsWith("\\\\") ||
+    trimmed.startsWith("/");
+  const fullPath = isAbs
+    ? trimmed
+    : projectPath
+      ? `${projectPath.replace(/[\\/]+$/, "")}/${trimmed.replace(/^[\\/]+/, "")}`
+      : trimmed;
+  return convertFileSrc(fullPath);
 }
 
-function UserImageThumb({
+const UserImageThumb = memo(function UserImageThumb({
   projectPath,
   filePath,
   name,
@@ -502,59 +465,26 @@ function UserImageThumb({
   filePath: string;
   name: string;
 }) {
-  const key = `${projectPath}::${filePath}`;
-  const [thumb, setThumb] = useState<string | null>(() => IMAGE_THUMB_CACHE.get(key) ?? null);
-  const holderRef = useRef<HTMLSpanElement | null>(null);
+  const [failed, setFailed] = useState(false);
+  const directSrc = useMemo(
+    () => (isTauriRuntime() ? resolveMediaSrc(projectPath, filePath) : null),
+    [projectPath, filePath]
+  );
 
   useEffect(() => {
-    const cached = IMAGE_THUMB_CACHE.get(key);
-    if (cached) {
-      setThumb(cached);
-      return;
-    }
-    setThumb(null);
-    const el = holderRef.current;
-    if (!el) return;
-
-    let cancelled = false;
-    const startLoad = () => {
-      void loadImageThumbnail(projectPath, filePath).then((url) => {
-        if (!cancelled && url) setThumb(url);
-      });
-    };
-
-    if (typeof IntersectionObserver === "undefined") {
-      startLoad();
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          observer.disconnect();
-          startLoad();
-        }
-      },
-      { rootMargin: "120px" }
-    );
-    observer.observe(el);
-
-    return () => {
-      cancelled = true;
-      observer.disconnect();
-    };
-  }, [key, projectPath, filePath]);
+    setFailed(false);
+  }, [directSrc]);
 
   return (
-    <span ref={holderRef} className="user-attachment-thumb-wrap">
-      {thumb ? (
+    <span className="user-attachment-thumb-wrap">
+      {directSrc && !failed ? (
         <img
-          src={thumb}
+          src={directSrc}
           alt={name}
           className="user-attachment-thumb"
+          loading="lazy"
           decoding="async"
+          onError={() => setFailed(true)}
         />
       ) : (
         <svg
@@ -574,33 +504,45 @@ function UserImageThumb({
       )}
     </span>
   );
-}
+});
 
-function MessageBubble({
+const MessageBubble = memo(function MessageBubble({
   message,
-  tab,
+  decoration,
   projectPath,
   onRespondPermission,
   onOpenFile,
 }: {
   message: ChatMessage;
-  tab: TabSession;
+  decoration: TabSession["decoration"];
   projectPath: string;
   onRespondPermission: (
+    messageId: string,
     requestId: string,
     decision: "allow" | "always_allow" | "deny"
   ) => void;
   onOpenFile?: (target: FilePreviewTarget) => void;
 }) {
-  if (message.role === "user") {
-    const parsed = parseUserMessageContent(message.content);
+  const parsedUser = useMemo(
+    () => (message.role === "user" ? parseUserMessageContent(message.content) : null),
+    [message.role, message.content]
+  );
+  const formattedContent = useMemo(
+    () =>
+      message.role !== "user" && message.content
+        ? renderFormattedText(message.content, onOpenFile)
+        : null,
+    [message.role, message.content, onOpenFile]
+  );
+
+  if (message.role === "user" && parsedUser) {
     return (
       <div className="msg-row msg-user">
         <div className="msg-bubble user-bubble">
-          {parsed.text && <div className="user-bubble-text">{parsed.text}</div>}
-          {parsed.attachments.length > 0 && (
+          {parsedUser.text && <div className="user-bubble-text">{parsedUser.text}</div>}
+          {parsedUser.attachments.length > 0 && (
             <div className="user-attachments">
-              {parsed.attachments.map((att, idx) => (
+              {parsedUser.attachments.map((att, idx) => (
                 <button
                   key={`${att.path}-${idx}`}
                   type="button"
@@ -646,7 +588,7 @@ function MessageBubble({
       <div className="msg-row msg-system">
         <div className="system-pill">
           <UiIcons.Compact />
-          <span>{renderFormattedText(message.content, onOpenFile)}</span>
+          <span>{formattedContent}</span>
         </div>
       </div>
     );
@@ -655,7 +597,7 @@ function MessageBubble({
   return (
     <div className="msg-row msg-assistant">
       <div className="msg-avatar">
-        <DecoratedAgentBadge decoration={tab.decoration} size={26} />
+        <DecoratedAgentBadge decoration={decoration} size={26} />
       </div>
       <div className="msg-assistant-body">
         {message.thinking && (
@@ -674,21 +616,23 @@ function MessageBubble({
               <PermissionCard
                 key={pr.requestId}
                 item={pr}
-                onRespond={(decision) => onRespondPermission(pr.requestId, decision)}
+                onRespond={(decision) =>
+                  onRespondPermission(message.id, pr.requestId, decision)
+                }
               />
             ))}
           </div>
         )}
         {(message.content || message.isStreaming) && (
           <div className={`assistant-text ${message.isError ? "is-error" : ""}`}>
-            {renderFormattedText(message.content, onOpenFile)}
+            {formattedContent}
             {message.isStreaming && <span className="stream-cursor" />}
           </div>
         )}
       </div>
     </div>
   );
-}
+});
 
 function readFileAsBase64(file: File): Promise<{ base64: string; dataUrl: string }> {
   return new Promise((resolve, reject) => {
@@ -875,13 +819,18 @@ export function ChatView({
         const name = file.name && file.name !== "image.png" ? file.name : fallbackName;
         const savedPath = await saveClipboardAttachment(name, base64);
         const path = savedPath ?? name;
+        const previewDataUrl = file.type.startsWith("image/")
+          ? isTauriRuntime() && savedPath
+            ? convertFileSrc(savedPath)
+            : dataUrl
+          : undefined;
         added.push({
           id: makeId(),
           name,
           path,
           mimeType: file.type || "application/octet-stream",
           size: file.size,
-          previewDataUrl: file.type.startsWith("image/") ? dataUrl : undefined,
+          previewDataUrl,
         });
       } catch (err) {
         setAttachError(err instanceof Error ? err.message : String(err));
@@ -1072,11 +1021,9 @@ export function ChatView({
             <MessageBubble
               key={msg.id}
               message={msg}
-              tab={tab}
+              decoration={tab.decoration}
               projectPath={project.path}
-              onRespondPermission={(reqId, decision) =>
-                onRespondPermission(msg.id, reqId, decision)
-              }
+              onRespondPermission={onRespondPermission}
               onOpenFile={onOpenFile}
             />
           ))

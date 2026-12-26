@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   commitAllGit,
   fetchGitStatus,
@@ -14,7 +14,7 @@ interface GitActionsProps {
   taskHint?: string;
 }
 
-export function GitActions({
+export const GitActions = memo(function GitActions({
   projectPath,
   sessionStatus,
   harness,
@@ -54,8 +54,14 @@ export function GitActions({
     prevSessionStatus.current = sessionStatus;
   }, [sessionStatus, refreshStatus]);
 
+  const lastFocusRefreshRef = useRef(0);
   useEffect(() => {
-    const onFocus = () => void refreshStatus();
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusRefreshRef.current < 2000) return;
+      lastFocusRefreshRef.current = now;
+      void refreshStatus();
+    };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, [refreshStatus]);
@@ -312,4 +318,4 @@ export function GitActions({
       )}
     </div>
   );
-}
+});

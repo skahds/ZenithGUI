@@ -32,31 +32,6 @@ pub struct FilePreviewData {
     pub note: Option<String>,
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 fn normalize_display_path(path: &Path) -> String {
     let s = path.to_string_lossy().to_string();
     #[cfg(windows)]
@@ -247,9 +222,8 @@ pub fn read_file_preview(
                 note: Some("File exceeds 25 MB inline preview limit.".to_string()),
             });
         }
-        let bytes = fs::read(&canonical)
-            .map_err(|e| format!("Failed to read media file: {}", e))?;
-        let data_url = format!("data:{};base64,{}", mime, encode_base64(&bytes));
+        // Media is streamed directly from disk via Tauri's asset:// protocol on the frontend,
+        // avoiding loading up to 25 MB into RAM and base64-encoding it over JSON IPC.
         return Ok(FilePreviewData {
             path: display_path,
             name,
@@ -257,7 +231,7 @@ pub fn read_file_preview(
             kind: kind.to_string(),
             mime: mime.to_string(),
             size,
-            content: Some(data_url),
+            content: None,
             truncated: false,
             language: language.to_string(),
             note: None,
@@ -365,11 +339,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_base64_standard() {
-        assert_eq!(encode_base64(b""), "");
-        assert_eq!(encode_base64(b"f"), "Zg==");
-        assert_eq!(encode_base64(b"fo"), "Zm8=");
-        assert_eq!(encode_base64(b"foo"), "Zm9v");
-        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    fn classifies_media_and_text_extensions() {
+        assert_eq!(classify_extension("png", "a.png").0, "image");
+        assert_eq!(classify_extension("mp3", "a.mp3").0, "audio");
+        assert_eq!(classify_extension("mp4", "a.mp4").0, "video");
+        assert_eq!(classify_extension("rs", "main.rs").0, "text");
     }
 }

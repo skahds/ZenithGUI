@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { listProjectDir } from "../cliAdapter";
 import { FileTypeIcon } from "../fileIcons";
 import { UiIcons } from "../icons";
@@ -16,7 +16,7 @@ interface FileTreeSidebarProps {
   onSelectFile: (target: FilePreviewTarget) => void;
 }
 
-export function FileTreeSidebar({
+export const FileTreeSidebar = memo(function FileTreeSidebar({
   project,
   selectedPath,
   peerBadges,
@@ -205,4 +205,4 @@ export function FileTreeSidebar({
       </div>
     </aside>
   );
-}
+});

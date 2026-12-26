@@ -52,6 +52,7 @@ export interface PersistedState {
   tabs: TabSession[];
   activeTabId: string | null;
   lastSelection?: LastModelSelection | null;
+  lastApprovalMode?: ApprovalMode | null;
 }
 
 export interface LocalUpdateInfo {
