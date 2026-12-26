@@ -13,8 +13,10 @@ import type {
   LocalUpdateInfo,
   ModelOption,
   NormalizedEvent,
+  PastConversation,
   Project,
   RemoteControlStatus,
+  TranscriptMessage,
 } from "./types";
 
 interface CliEventPayload {
@@ -497,4 +499,36 @@ export async function revealInExplorer(
     projectPath,
     filePath,
   });
+}
+
+export async function listPastConversations(opts?: {
+  projectPath?: string | null;
+  harness?: "all" | "agy" | "claude";
+  limit?: number;
+}): Promise<PastConversation[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<PastConversation[]>("list_past_conversations", {
+      projectPath: opts?.projectPath ?? null,
+      harness: opts?.harness ?? "all",
+      limit: opts?.limit ?? 30,
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function loadClaudeTranscript(
+  sessionId: string,
+  projectPath?: string | null
+): Promise<TranscriptMessage[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<TranscriptMessage[]>("load_claude_transcript", {
+      sessionId,
+      projectPath: projectPath ?? null,
+    });
+  } catch {
+    return [];
+  }
 }

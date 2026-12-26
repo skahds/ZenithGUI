@@ -6,6 +6,7 @@ import {
   type AgentDecoration,
   type AgentIconId,
   type ApprovalMode,
+  type ClosedTabRecord,
   type HarnessKind,
   type LastModelSelection,
   type PersistedState,
@@ -251,6 +252,35 @@ export function saveActiveTabId(id: string | null): void {
   }
 }
 
+const CLOSED_TABS_KEY = "lgh.closedTabs.v1";
+const MAX_CLOSED_TABS = 40;
+
+export function loadClosedTabs(): ClosedTabRecord[] {
+  try {
+    const raw = localStorage.getItem(CLOSED_TABS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((r): r is ClosedTabRecord => Boolean(r && r.tab && typeof r.closedAt === "number"))
+        .map((r) => ({ ...r, tab: normalizeTab(r.tab) }))
+        .slice(0, MAX_CLOSED_TABS);
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return [];
+}
+
+export function saveClosedTabs(closedTabs: ClosedTabRecord[]): void {
+  if (isTauriRuntime()) return;
+  try {
+    localStorage.setItem(CLOSED_TABS_KEY, JSON.stringify(closedTabs.slice(0, MAX_CLOSED_TABS)));
+  } catch {
+    // ignore quota errors
+  }
+}
+
 export async function loadPersistedState(): Promise<PersistedState | null> {
   if (!isTauriRuntime()) return null;
   try {
@@ -282,11 +312,18 @@ export async function loadPersistedState(): Promise<PersistedState | null> {
     if (lastApprovalMode) {
       saveLastApprovalMode(lastApprovalMode);
     }
+    const closedTabs = Array.isArray(parsed.closedTabs)
+      ? parsed.closedTabs
+          .filter((r): r is ClosedTabRecord => Boolean(r && r.tab && typeof r.closedAt === "number"))
+          .map((r) => ({ ...r, tab: normalizeTab(r.tab) }))
+          .slice(0, MAX_CLOSED_TABS)
+      : [];
     return {
       version: parsed.version ?? 1,
       projects,
       tabs,
       activeTabId: typeof parsed.activeTabId === "string" ? parsed.activeTabId : null,
+      closedTabs,
       lastSelection,
       lastApprovalMode,
     };
@@ -310,6 +347,17 @@ export async function savePersistedState(state: PersistedState): Promise<void> {
             }
           : t
       ),
+      closedTabs: (state.closedTabs ?? []).slice(0, MAX_CLOSED_TABS).map((r) => ({
+        ...r,
+        tab: r.tab.draftAttachments?.some((a) => a.previewDataUrl)
+          ? {
+              ...r.tab,
+              draftAttachments: r.tab.draftAttachments.map(
+                ({ previewDataUrl: _drop, ...rest }) => rest
+              ),
+            }
+          : r.tab,
+      })),
     };
     await invoke("save_app_state", { json: JSON.stringify(sanitized) });
   } catch {

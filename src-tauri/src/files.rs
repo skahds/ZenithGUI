@@ -307,9 +307,13 @@ pub fn reveal_in_explorer(project_path: String, file_path: String) -> Result<(),
 
     #[cfg(target_os = "windows")]
     {
-        Command::new("explorer")
-            .arg(format!("/select,{}", display_path))
-            .spawn()
+        let mut cmd = Command::new("explorer");
+        if canonical.is_dir() {
+            cmd.arg(&display_path);
+        } else {
+            cmd.arg(format!("/select,{}", display_path));
+        }
+        cmd.spawn()
             .map_err(|e| format!("Failed to open File Explorer: {}", e))?;
         return Ok(());
     }

@@ -5,6 +5,7 @@ import {
   HARNESS_META,
   type AgentDecoration,
   type ApprovalMode,
+  type ClosedTabRecord,
   type DraftAttachment,
   type FilePreviewTarget,
   type HarnessAvailability,
@@ -13,6 +14,7 @@ import {
   type LocalUpdateInfo,
   type ModelOption,
   type NormalizedEvent,
+  type PastConversation,
   type Project,
   type RemoteControlStatus,
   type TabSession,
@@ -20,6 +22,7 @@ import {
 import {
   createNewTab,
   loadActiveTabId,
+  loadClosedTabs,
   loadLastApprovalMode,
   loadLastSelection,
   loadPersistedState,
@@ -27,6 +30,7 @@ import {
   loadTabs,
   makeId,
   saveActiveTabId,
+  saveClosedTabs,
   saveLastApprovalMode,
   saveLastSelection,
   savePersistedState,
@@ -45,7 +49,9 @@ import {
   fetchHarnessModels,
   fetchRemoteControlStatus,
   generateSessionTitle,
+  loadClaudeTranscript,
   respondPermission,
+  revealInExplorer,
   runCliCompact,
   runCliStream,
   runLocalUpdate,
@@ -208,6 +214,9 @@ export function App() {
     const saved = loadActiveTabId();
     return saved ?? "";
   });
+  const [closedTabs, setClosedTabs] = useState<ClosedTabRecord[]>(() =>
+    loadClosedTabs()
+  );
   const [lastSelection, setLastSelection] = useState<LastModelSelection | null>(() =>
     loadLastSelection()
   );
@@ -233,9 +242,11 @@ export function App() {
     x: number;
     y: number;
   } | null>(null);
-  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
-  const tabStripRef = useRef<HTMLDivElement | null>(null);
-  const suppressTabClickRef = useRef(false);
+  const [fileContextMenu, setFileContextMenu] = useState<{
+    path: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [rcOpen, setRcOpen] = useState(false);
   const [themeOpen, setThemeOpen] = useState(false);
   const [themeSettings, setThemeSettings] = useState<ThemeSettings>(() => loadThemeSettings());
@@ -327,6 +338,21 @@ export function App() {
   useEffect(() => {
     const onContextMenu = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
+      const fileEl = target?.closest?.("[data-file-path]") as HTMLElement | null;
+      if (fileEl) {
+        const filePath = fileEl.dataset.filePath?.trim();
+        if (filePath) {
+          e.preventDefault();
+          e.stopPropagation();
+          setTabContextMenu(null);
+          setFileContextMenu({
+            path: filePath,
+            x: Math.min(e.clientX, window.innerWidth - 220),
+            y: Math.min(e.clientY, window.innerHeight - 140),
+          });
+          return;
+        }
+      }
       if (
         target &&
         (target.tagName === "INPUT" ||
@@ -342,8 +368,11 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!tabContextMenu) return;
-    const close = () => setTabContextMenu(null);
+    if (!tabContextMenu && !fileContextMenu) return;
+    const close = () => {
+      setTabContextMenu(null);
+      setFileContextMenu(null);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
     };
@@ -355,7 +384,7 @@ export function App() {
       window.removeEventListener("blur", close);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [tabContextMenu]);
+  }, [tabContextMenu, fileContextMenu]);
 
   useEffect(() => {
     let mounted = true;
@@ -374,6 +403,9 @@ export function App() {
           if (state.activeTabId) {
             setActiveTabId(state.activeTabId);
           }
+        }
+        if (Array.isArray(state.closedTabs) && state.closedTabs.length > 0) {
+          setClosedTabs(state.closedTabs);
         }
       })
       .finally(() => {
@@ -616,6 +648,10 @@ export function App() {
   }, [tabs]);
 
   useEffect(() => {
+    saveClosedTabs(closedTabs);
+  }, [closedTabs]);
+
+  useEffect(() => {
     saveActiveTabId(activeTab?.id ?? null);
   }, [activeTab?.id]);
 
@@ -639,12 +675,22 @@ export function App() {
         projects,
         tabs,
         activeTabId: activeTab?.id ?? null,
+        closedTabs,
         lastSelection,
         lastApprovalMode,
       });
     }, 1500);
     return () => window.clearTimeout(timer);
-  }, [hydrated, anyTabRunning, projects, tabs, activeTab?.id, lastSelection, lastApprovalMode]);
+  }, [
+    hydrated,
+    anyTabRunning,
+    projects,
+    tabs,
+    activeTab?.id,
+    closedTabs,
+    lastSelection,
+    lastApprovalMode,
+  ]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -654,13 +700,14 @@ export function App() {
         projects,
         tabs: tabsRef.current,
         activeTabId: activeTab?.id ?? null,
+        closedTabs,
         lastSelection,
         lastApprovalMode,
       });
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [hydrated, projects, activeTab?.id, lastSelection, lastApprovalMode]);
+  }, [hydrated, projects, activeTab?.id, closedTabs, lastSelection, lastApprovalMode]);
 
   function updateTab(tabId: string, updater: (t: TabSession) => TabSession) {
     setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
@@ -680,6 +727,20 @@ export function App() {
   function closeTabsByIds(idsToClose: string[]) {
     if (idsToClose.length === 0) return;
     const closeSet = new Set(idsToClose);
+    const closedNow: ClosedTabRecord[] = tabsRef.current
+      .filter((t) => closeSet.has(t.id) && (t.messages.length > 0 || Boolean(t.cliSessionId)))
+      .map((t) => ({
+        tab: {
+          ...t,
+          status: t.status === "running" || t.status === "compacting" ? "idle" : t.status,
+          messages: t.messages.map((m) => ({ ...m, isStreaming: false })),
+        },
+        closedAt: Date.now(),
+        projectName: t.projectId ? projectsById[t.projectId]?.name : undefined,
+      }));
+    if (closedNow.length > 0) {
+      setClosedTabs((prev) => [...closedNow, ...prev].slice(0, 40));
+    }
     for (const id of idsToClose) {
       abortControllers.current.get(id)?.abort();
       abortControllers.current.delete(id);
@@ -706,6 +767,140 @@ export function App() {
         );
         return next[fallbackIdx].id;
       });
+      return next;
+    });
+  }
+
+  function handleReopenClosedTab(record: ClosedTabRecord) {
+    setClosedTabs((prev) => prev.filter((r) => r.tab.id !== record.tab.id));
+    setTabs((prev) => {
+      const existing = prev.find((t) => t.id === record.tab.id);
+      if (existing) {
+        setActiveTabId(existing.id);
+        return prev;
+      }
+      setActiveTabId(record.tab.id);
+      return [...prev, { ...record.tab, status: "idle" }];
+    });
+  }
+
+  function handleRemoveClosedTab(tabId: string) {
+    setClosedTabs((prev) => prev.filter((r) => r.tab.id !== tabId));
+  }
+
+  function handleClearClosedTabs() {
+    setClosedTabs([]);
+  }
+
+  function handleOpenPastConversation(item: PastConversation) {
+    // Focus an existing tab if this CLI session is already open.
+    const existing = tabsRef.current.find(
+      (t) => t.harness === item.harness && t.cliSessionId === item.id
+    );
+    if (existing) {
+      setActiveTabId(existing.id);
+      return;
+    }
+
+    const normalizedItemPath = item.projectPath?.trim().toLowerCase() ?? "";
+    let targetProject: Project | null =
+      (normalizedItemPath
+        ? projects.find((p) => p.path.trim().toLowerCase() === normalizedItemPath)
+        : null) ?? activeProject;
+
+    if (!targetProject && item.projectPath) {
+      const folderName =
+        item.projectPath.split(/[\\/]/).filter(Boolean).pop() ?? item.projectPath;
+      const created: Project = {
+        id: `proj-${makeId().slice(0, 8)}`,
+        name: folderName,
+        path: item.projectPath,
+        icon: item.harness === "agy" ? "spark" : "terminal",
+        lastUsedAt: Date.now(),
+      };
+      setProjects((prev) => [created, ...prev]);
+      targetProject = created;
+    }
+
+    const harness: HarnessKind =
+      item.harness === "claude" || item.harness === "agy" ? item.harness : "agy";
+    const model =
+      lastSelection?.harness === harness && lastSelection.model
+        ? lastSelection.model
+        : modelsByHarness[harness]?.[0]?.id ?? HARNESS_META[harness].models[0] ?? "";
+
+    const newTab = createNewTab({
+      project: targetProject ?? undefined,
+      harness,
+      model,
+      approvalMode: lastApprovalMode ?? undefined,
+      title: item.title || `${harness} session`,
+      index: tabsRef.current.length,
+    });
+    const hydratedTab: TabSession = {
+      ...newTab,
+      titleLocked: true,
+      cliSessionId: item.id,
+      messages: [
+        {
+          id: makeId(),
+          role: "system",
+          content:
+            harness === "claude"
+              ? "Resumed Claude Code session. Loading transcript..."
+              : `Resumed Antigravity conversation (\`${item.id.slice(0, 8)}\`). Send a message to continue.`,
+          createdAt: Date.now(),
+        },
+      ],
+    };
+
+    setTabs((prev) => [...prev, hydratedTab]);
+    setActiveTabId(hydratedTab.id);
+
+    if (harness === "claude") {
+      void loadClaudeTranscript(item.id, targetProject?.path ?? item.projectPath).then(
+        (msgs) => {
+          updateTab(hydratedTab.id, (t) => {
+            if (msgs.length === 0) {
+              return {
+                ...t,
+                messages: [
+                  {
+                    id: makeId(),
+                    role: "system",
+                    content: `Resumed Claude Code session (\`${item.id.slice(0, 8)}\`). Send a message to continue.`,
+                    createdAt: Date.now(),
+                  },
+                ],
+              };
+            }
+            return {
+              ...t,
+              messages: msgs.map((m) => ({
+                id: makeId(),
+                role: m.role,
+                content: m.content,
+                createdAt: m.createdAt || Date.now(),
+              })),
+            };
+          });
+        }
+      );
+    }
+  }
+
+  function handleReorderTabs(fromTabId: string, toTabId: string, insertAfter: boolean) {
+    if (fromTabId === toTabId) return;
+    setTabs((prev) => {
+      const fromIdx = prev.findIndex((t) => t.id === fromTabId);
+      const toIdx = prev.findIndex((t) => t.id === toTabId);
+      if (fromIdx < 0 || toIdx < 0) return prev;
+      const movingDown = fromIdx < toIdx && insertAfter;
+      const movingUp = fromIdx > toIdx && !insertAfter;
+      if (!movingDown && !movingUp) return prev;
+      const next = prev.slice();
+      const [item] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, item);
       return next;
     });
   }
@@ -805,66 +1000,6 @@ export function App() {
         window.localStorage.setItem(key, String(Math.round(latestWidth)));
       } catch {
         // ignore
-      }
-    };
-
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
-  }
-
-  function handleTabPointerDown(e: React.PointerEvent, tabId: string) {
-    if (e.button !== 0) return;
-    if ((e.target as HTMLElement).closest(".tab-close")) return;
-
-    const startX = e.clientX;
-    let moved = false;
-    suppressTabClickRef.current = false;
-
-    const onMove = (ev: PointerEvent) => {
-      if (!moved && Math.abs(ev.clientX - startX) > 5) {
-        moved = true;
-        suppressTabClickRef.current = true;
-        setDraggingTabId(tabId);
-        document.body.style.cursor = "grabbing";
-        document.body.style.userSelect = "none";
-      }
-      if (!moved || !tabStripRef.current) return;
-
-      const tabEls = Array.from(
-        tabStripRef.current.querySelectorAll<HTMLElement>(".tab-item[data-tab-id]")
-      );
-      for (const el of tabEls) {
-        const targetId = el.dataset.tabId;
-        if (!targetId || targetId === tabId) continue;
-        const rect = el.getBoundingClientRect();
-        const midX = rect.left + rect.width / 2;
-        setTabs((prev) => {
-          const fromIdx = prev.findIndex((t) => t.id === tabId);
-          const toIdx = prev.findIndex((t) => t.id === targetId);
-          if (fromIdx < 0 || toIdx < 0) return prev;
-          const movingRight = fromIdx < toIdx && ev.clientX > midX;
-          const movingLeft = fromIdx > toIdx && ev.clientX < midX;
-          if (!movingRight && !movingLeft) return prev;
-          const next = prev.slice();
-          const [item] = next.splice(fromIdx, 1);
-          next.splice(toIdx, 0, item);
-          return next;
-        });
-      }
-    };
-
-    const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
-      setDraggingTabId(null);
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-      if (moved) {
-        window.setTimeout(() => {
-          suppressTabClickRef.current = false;
-        }, 0);
       }
     };
 
@@ -1936,63 +2071,16 @@ export function App() {
           </span>
         </div>
 
-        <div className="tab-strip" ref={tabStripRef}>
-          {tabs.map((tab) => {
-            const isActive = activeTab?.id === tab.id;
-            const isDragging = draggingTabId === tab.id;
-            return (
-              <div
-                key={tab.id}
-                data-tab-id={tab.id}
-                className={`tab-item ${isActive ? "active" : ""} ${isDragging ? "dragging" : ""}`}
-                onPointerDown={(e) => handleTabPointerDown(e, tab.id)}
-                onClick={() => {
-                  if (suppressTabClickRef.current) return;
-                  setActiveTabId(tab.id);
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setTabContextMenu({
-                    tabId: tab.id,
-                    x: Math.min(e.clientX, window.innerWidth - 210),
-                    y: Math.min(e.clientY, window.innerHeight - 170),
-                  });
-                }}
-              >
-                <DecoratedAgentBadge decoration={tab.decoration} size={18} active={isActive} />
-                <span className="tab-title">{tab.title}</span>
-                {tab.messages.some((m) =>
-                  m.permissionRequests?.some((pr) => pr.status === "pending")
-                ) && (
-                  <span
-                    className="tab-perm-dot"
-                    title="Waiting for permission approval"
-                  />
-                )}
-                {tab.status === "running" && <span className="tab-pulse" />}
-                <button
-                  type="button"
-                  className="tab-close"
-                  title="Close tab"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleCloseTab(tab.id);
-                  }}
-                >
-                  <UiIcons.Close />
-                </button>
-              </div>
-            );
-          })}
-          <button
-            type="button"
-            className="new-tab-btn"
-            title="New chat tab"
-            onClick={handleNewTab}
-          >
-            <UiIcons.Plus />
-          </button>
+        <div className="header-active-info">
+          {activeTab && (
+            <>
+              <DecoratedAgentBadge decoration={activeTab.decoration} size={18} active />
+              <span className="header-active-title">{activeTab.title}</span>
+              {activeProject && (
+                <span className="header-active-project">{activeProject.name}</span>
+              )}
+            </>
+          )}
         </div>
 
         <div className="header-summary">
@@ -2272,8 +2360,18 @@ export function App() {
           <RightSidebar
             tabs={tabs}
             activeTab={activeTab}
+            activeProject={activeProject}
             projectsById={projectsById}
+            closedTabs={closedTabs}
             onSelectTab={setActiveTabId}
+            onNewTab={handleNewTab}
+            onCloseTab={handleCloseTab}
+            onReorderTabs={handleReorderTabs}
+            onTabContextMenu={(tabId, x, y) => setTabContextMenu({ tabId, x, y })}
+            onReopenClosed={handleReopenClosedTab}
+            onRemoveClosed={handleRemoveClosedTab}
+            onClearClosed={handleClearClosedTabs}
+            onOpenPastConversation={handleOpenPastConversation}
             onStopTab={handleStop}
             onUpdateDecoration={handleUpdateDecoration}
             onCompact={handleCompact}
@@ -2355,7 +2453,7 @@ export function App() {
                     setTabContextMenu(null);
                   }}
                 >
-                  Close to the Left
+                  Close Above
                 </button>
                 <button
                   type="button"
@@ -2366,11 +2464,54 @@ export function App() {
                     setTabContextMenu(null);
                   }}
                 >
-                  Close to the Right
+                  Close Below
                 </button>
               </>
             );
           })()}
+        </div>
+      )}
+
+      {fileContextMenu && (
+        <div
+          className="tab-context-menu"
+          style={{ left: fileContextMenu.x, top: fileContextMenu.y }}
+          role="menu"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="tab-context-item"
+            onClick={() => {
+              void navigator.clipboard?.writeText(fileContextMenu.path).catch(() => {});
+              setFileContextMenu(null);
+            }}
+          >
+            Copy Path
+          </button>
+          <button
+            type="button"
+            className="tab-context-item"
+            onClick={() => {
+              const targetPath = fileContextMenu.path;
+              const projPath = activeProject?.path ?? "";
+              setFileContextMenu(null);
+              void revealInExplorer(projPath, targetPath).catch(() => {});
+            }}
+          >
+            Open in File Explorer
+          </button>
+          <div className="tab-context-sep" />
+          <button
+            type="button"
+            className="tab-context-item"
+            onClick={() => {
+              handleOpenFileFromChat({ path: fileContextMenu.path });
+              setFileContextMenu(null);
+            }}
+          >
+            Open in Side Panel
+          </button>
         </div>
       )}
 

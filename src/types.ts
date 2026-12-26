@@ -46,11 +46,35 @@ export interface LastModelSelection {
   model: string;
 }
 
+export interface ClosedTabRecord {
+  tab: TabSession;
+  closedAt: number;
+  projectName?: string;
+}
+
+export interface PastConversation {
+  id: string;
+  harness: HarnessKind;
+  title: string;
+  preview: string;
+  projectPath: string | null;
+  updatedAt: number;
+  sizeBytes?: number | null;
+  ageLabel?: string | null;
+}
+
+export interface TranscriptMessage {
+  role: "user" | "assistant";
+  content: string;
+  createdAt: number;
+}
+
 export interface PersistedState {
   version: number;
   projects: Project[];
   tabs: TabSession[];
   activeTabId: string | null;
+  closedTabs?: ClosedTabRecord[];
   lastSelection?: LastModelSelection | null;
   lastApprovalMode?: ApprovalMode | null;
 }

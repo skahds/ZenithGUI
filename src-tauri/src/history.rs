@@ -1,0 +1,575 @@
+use crate::adapters;
+use serde::Serialize;
+use serde_json::Value;
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PastConversation {
+    pub id: String,
+    pub harness: String,
+    pub title: String,
+    pub preview: String,
+    pub project_path: Option<String>,
+    pub updated_at: u64,
+    pub size_bytes: Option<u64>,
+    pub age_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptMessage {
+    pub role: String,
+    pub content: String,
+    pub created_at: u64,
+}
+
+fn system_time_to_ms(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+fn claude_project_slug(path: &str) -> String {
+    path.trim()
+        .trim_end_matches(['\\', '/'])
+        .chars()
+        .map(|c| {
+            if c == ':' || c == '\\' || c == '/' || c == '.' {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn is_probe_prompt(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "/usage" | "/model" | "/models" | "/status" | "/compact" | "/help" | "/cost"
+    ) {
+        return true;
+    }
+    if lower.starts_with("<command-name>/usage</command-name>")
+        || lower.starts_with("<command-name>/model</command-name>")
+        || lower.starts_with("<local-command-stdout>")
+        || lower.starts_with("<local-command-caveat>")
+    {
+        return true;
+    }
+    false
+}
+
+fn strip_peer_header(text: &str) -> String {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("[Peer sessions in this project") {
+        if let Some(idx) = trimmed.find("\n\n") {
+            return trimmed[idx + 2..].trim().to_string();
+        }
+    }
+    text.trim().to_string()
+}
+
+fn extract_message_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let mut parts = Vec::new();
+            for item in arr {
+                if item.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(t) = item.get("text").and_then(Value::as_str) {
+                        if !t.trim().is_empty() {
+                            parts.push(t);
+                        }
+                    }
+                }
+            }
+            parts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+fn truncate_title(raw: &str, max_chars: usize) -> String {
+    let clean = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= max_chars {
+        clean.to_string()
+    } else {
+        let mut s: String = chars[..max_chars.saturating_sub(1)].iter().collect();
+        s.push('…');
+        s
+    }
+}
+
+fn parse_claude_transcript_meta(path: &Path, session_id: &str) -> Option<PastConversation> {
+    let meta = fs::metadata(path).ok()?;
+    let size_bytes = meta.len();
+    // Skip empty or trivially small probe files.
+    if size_bytes < 200 {
+        return None;
+    }
+    let updated_at = meta.modified().ok().map(system_time_to_ms).unwrap_or(0);
+
+    let file = fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+
+    let mut summary: Option<String> = None;
+    let mut first_user: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut saw_any_user = false;
+    let mut only_probe = true;
+
+    for (idx, line_res) in reader.lines().enumerate() {
+        if idx > 120 {
+            break;
+        }
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        if cwd.is_none() {
+            if let Some(c) = val.get("cwd").and_then(Value::as_str) {
+                if !c.trim().is_empty() {
+                    cwd = Some(c.trim().to_string());
+                }
+            }
+        }
+
+        let rec_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        match rec_type {
+            "summary" => {
+                if let Some(s) = val.get("summary").and_then(Value::as_str) {
+                    let clean = s.trim();
+                    if !clean.is_empty() {
+                        summary = Some(clean.to_string());
+                    }
+                }
+            }
+            "user" => {
+                let raw_text = val
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .map(extract_message_text)
+                    .unwrap_or_default();
+                let cleaned = strip_peer_header(&raw_text);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                saw_any_user = true;
+                if is_probe_prompt(&cleaned) {
+                    continue;
+                }
+                only_probe = false;
+                if first_user.is_none() {
+                    first_user = Some(cleaned);
+                }
+            }
+            _ => {}
+        }
+
+        if summary.is_some() && first_user.is_some() && cwd.is_some() {
+            break;
+        }
+    }
+
+    if saw_any_user && only_probe && summary.is_none() {
+        return None;
+    }
+    if first_user.is_none() && summary.is_none() {
+        return None;
+    }
+
+    let title_src = summary
+        .as_deref()
+        .or(first_user.as_deref())
+        .unwrap_or(session_id);
+    let preview_src = first_user.as_deref().unwrap_or(title_src);
+
+    Some(PastConversation {
+        id: session_id.to_string(),
+        harness: "claude".to_string(),
+        title: truncate_title(title_src, 64),
+        preview: truncate_title(preview_src, 120),
+        project_path: cwd,
+        updated_at,
+        size_bytes: Some(size_bytes),
+        age_label: None,
+    })
+}
+
+fn list_claude_conversations(project_path: Option<&str>, limit: usize) -> Vec<PastConversation> {
+    let Some(home) = user_home_dir() else {
+        return Vec::new();
+    };
+    let projects_root = home.join(".claude").join("projects");
+    if !projects_root.is_dir() {
+        return Vec::new();
+    }
+
+    let target_slug = project_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(claude_project_slug);
+
+    let Ok(dir_entries) = fs::read_dir(&projects_root) else {
+        return Vec::new();
+    };
+
+    let mut candidate_files: Vec<(u64, PathBuf, String)> = Vec::new();
+    for entry in dir_entries.flatten() {
+        let dir_path = entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if let Some(ref slug) = target_slug {
+            if name_lower != *slug {
+                continue;
+            }
+        }
+        if let Ok(files) = fs::read_dir(&dir_path) {
+            for f in files.flatten() {
+                let p = f.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+                    continue;
+                };
+                if !is_safe_session_id(&stem) {
+                    continue;
+                }
+                let mtime = f
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(system_time_to_ms)
+                    .unwrap_or(0);
+                candidate_files.push((mtime, p, stem));
+            }
+        }
+    }
+
+    // Sort newest first and inspect up to limit * 4 files to skip probe transcripts efficiently.
+    candidate_files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut results = Vec::new();
+    let max_scan = limit.saturating_mul(4).max(60);
+    for (_, path, sid) in candidate_files.into_iter().take(max_scan) {
+        if results.len() >= limit {
+            break;
+        }
+        if let Some(item) = parse_claude_transcript_meta(&path, &sid) {
+            results.push(item);
+        }
+    }
+    results
+}
+
+fn looks_like_uuid(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('-').collect();
+    parts.len() == 5
+        && parts[0].len() == 8
+        && parts[1].len() == 4
+        && parts[2].len() == 4
+        && parts[3].len() == 4
+        && parts[4].len() == 12
+        && parts
+            .iter()
+            .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+pub fn parse_agy_conversations_output(output: &str, now_ms: u64) -> Vec<PastConversation> {
+    let mut items = Vec::new();
+    let mut order_idx: u64 = 0;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("id ") || lower.starts_with("conversation") || lower.starts_with("---") {
+            continue;
+        }
+
+        // Support tab-separated or multi-space table lines containing a UUID.
+        let cols: Vec<&str> = if trimmed.contains('\t') {
+            trimmed.split('\t').map(str::trim).filter(|s| !s.is_empty()).collect()
+        } else {
+            trimmed.split_whitespace().collect()
+        };
+
+        let Some(uuid_pos) = cols.iter().position(|c| looks_like_uuid(c)) else {
+            continue;
+        };
+        let id = cols[uuid_pos].to_string();
+
+        // Collect remaining columns after/before UUID as metadata or title.
+        let rest: Vec<&str> = if trimmed.contains('\t') {
+            cols.iter()
+                .enumerate()
+                .filter(|(i, _)| *i != uuid_pos)
+                .map(|(_, s)| *s)
+                .collect()
+        } else {
+            cols[uuid_pos + 1..].to_vec()
+        };
+
+        let mut age_label: Option<String> = None;
+        let mut title_parts: Vec<&str> = Vec::new();
+        for tok in rest {
+            let tl = tok.to_ascii_lowercase();
+            if age_label.is_none()
+                && (tl == "ago"
+                    || tl.ends_with("mb")
+                    || tl.ends_with("kb")
+                    || tl.ends_with("gb")
+                    || (tl.ends_with('b') && tl[..tl.len() - 1].chars().all(|c| c.is_ascii_digit())))
+            {
+                if tl == "ago" {
+                    if let Some(prev) = title_parts.pop() {
+                        age_label = Some(format!("{} ago", prev));
+                    }
+                    continue;
+                }
+                continue;
+            }
+            title_parts.push(tok);
+        }
+
+        let title_raw = title_parts.join(" ");
+        let title = if title_raw.trim().is_empty() {
+            format!("agy {}", &id[..id.len().min(8)])
+        } else {
+            truncate_title(&title_raw, 64)
+        };
+
+        // Preserve CLI sort order when exact timestamps aren't provided.
+        let synthetic_ts = now_ms.saturating_sub(order_idx);
+        order_idx += 1;
+
+        items.push(PastConversation {
+            id,
+            harness: "agy".to_string(),
+            title,
+            preview: title_raw.trim().to_string(),
+            project_path: None,
+            updated_at: synthetic_ts,
+            size_bytes: None,
+            age_label,
+        });
+    }
+
+    items
+}
+
+fn list_agy_conversations(limit: usize) -> Vec<PastConversation> {
+    let args = vec![
+        "conversations".to_string(),
+        "list".to_string(),
+        "--sort".to_string(),
+        "age".to_string(),
+        "--limit".to_string(),
+        limit.to_string(),
+    ];
+    let Ok(output) = adapters::run_quick_command("agy", &args) else {
+        return Vec::new();
+    };
+    let now_ms = system_time_to_ms(SystemTime::now());
+    parse_agy_conversations_output(&output, now_ms)
+}
+
+#[tauri::command]
+pub async fn list_past_conversations(
+    project_path: Option<String>,
+    harness: Option<String>,
+    limit: Option<usize>,
+) -> Vec<PastConversation> {
+    let max_items = limit.unwrap_or(30).clamp(1, 100);
+    tauri::async_runtime::spawn_blocking(move || {
+        let filter = harness.as_deref().unwrap_or("all");
+        let mut items = Vec::new();
+        if filter == "all" || filter == "claude" {
+            items.extend(list_claude_conversations(project_path.as_deref(), max_items));
+        }
+        if filter == "all" || filter == "agy" {
+            items.extend(list_agy_conversations(max_items));
+        }
+        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        items.truncate(max_items.saturating_mul(2));
+        items
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn find_claude_transcript_path(session_id: &str, project_path: Option<&str>) -> Option<PathBuf> {
+    let home = user_home_dir()?;
+    let projects_root = home.join(".claude").join("projects");
+    let filename = format!("{}.jsonl", session_id);
+
+    if let Some(proj) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let slug = claude_project_slug(proj);
+        if let Ok(dirs) = fs::read_dir(&projects_root) {
+            for d in dirs.flatten() {
+                if d.file_name().to_string_lossy().to_ascii_lowercase() == slug {
+                    let candidate = d.path().join(&filename);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(dirs) = fs::read_dir(&projects_root) {
+        for d in dirs.flatten() {
+            let candidate = d.path().join(&filename);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn load_claude_transcript(
+    session_id: String,
+    project_path: Option<String>,
+) -> Result<Vec<TranscriptMessage>, String> {
+    if !is_safe_session_id(&session_id) {
+        return Err("Invalid session ID.".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(path) = find_claude_transcript_path(&session_id, project_path.as_deref()) else {
+            return Err(format!("Transcript not found for session '{}'.", session_id));
+        };
+        let file =
+            fs::File::open(&path).map_err(|e| format!("Failed to open transcript: {}", e))?;
+        let reader = BufReader::new(file);
+        let fallback_ts = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(system_time_to_ms)
+            .unwrap_or(0);
+
+        let mut messages: Vec<TranscriptMessage> = Vec::new();
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let rec_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+            if rec_type != "user" && rec_type != "assistant" {
+                continue;
+            }
+            let raw_text = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .map(extract_message_text)
+                .unwrap_or_default();
+            let text = if rec_type == "user" {
+                strip_peer_header(&raw_text)
+            } else {
+                raw_text.trim().to_string()
+            };
+            if text.is_empty() || (rec_type == "user" && is_probe_prompt(&text)) {
+                continue;
+            }
+            if let Some(last) = messages.last_mut() {
+                if last.role == rec_type && last.content == text {
+                    continue;
+                }
+            }
+            messages.push(TranscriptMessage {
+                role: rec_type.to_string(),
+                content: text,
+                created_at: fallback_ts,
+            });
+        }
+
+        // Keep at most the most recent 200 messages to keep reopened tabs responsive.
+        if messages.len() > 200 {
+            let drain_count = messages.len() - 200;
+            messages.drain(0..drain_count);
+        }
+        Ok(messages)
+    })
+    .await
+    .map_err(|e| format!("Transcript load task failed: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_probe_prompts() {
+        assert!(is_probe_prompt("/usage"));
+        assert!(is_probe_prompt(" /MODEL "));
+        assert!(is_probe_prompt("<command-name>/usage</command-name>"));
+        assert!(!is_probe_prompt("Please fix the button margins"));
+    }
+
+    #[test]
+    fn parses_agy_conversations_list_lines() {
+        let sample = "\
+ID\tSIZE\tAGE\tTITLE
+12345678-1234-1234-1234-1234567890ab\t12KB\t2h ago\tFix sidebar layout
+abcdef01-2345-6789-abcd-ef0123456789\t4KB\t1d ago\tRefactor themes
+";
+        let items = parse_agy_conversations_output(sample, 1_000_000);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "12345678-1234-1234-1234-1234567890ab");
+        assert!(items[0].title.contains("Fix sidebar layout"));
+        assert_eq!(items[1].id, "abcdef01-2345-6789-abcd-ef0123456789");
+    }
+
+    #[test]
+    fn rejects_unsafe_session_ids() {
+        assert!(is_safe_session_id("60df1795-f066-4aac-9444-ae6f0efb9d4b"));
+        assert!(!is_safe_session_id("../secret"));
+        assert!(!is_safe_session_id("a/b"));
+        assert!(!is_safe_session_id(""));
+    }
+}

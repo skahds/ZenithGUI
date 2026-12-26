@@ -130,7 +130,8 @@ function renderInline(
             key={idx}
             type="button"
             className="chat-file-link"
-            title={`Preview ${fileRef.path}`}
+            data-file-path={fileRef.path}
+            title={`Preview ${fileRef.path} (right-click for options)`}
             onClick={() => onOpenFile(fileRef)}
           >
             {label}
@@ -152,7 +153,8 @@ function renderInline(
             key={idx}
             type="button"
             className="inline-code inline-file-ref"
-            title={`Preview ${fileRef.path}`}
+            data-file-path={fileRef.path}
+            title={`Preview ${fileRef.path} (right-click for options)`}
             onClick={() => onOpenFile(fileRef)}
           >
             {inner}
@@ -314,7 +316,8 @@ const ToolCallCard = memo(function ToolCallCard({
           <button
             type="button"
             className="tool-preview-btn"
-            title={`Preview ${filePath}`}
+            data-file-path={filePath}
+            title={`Preview ${filePath} (right-click for options)`}
             onClick={() => onOpenFile({ path: filePath })}
           >
             Preview

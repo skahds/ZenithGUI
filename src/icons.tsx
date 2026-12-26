@@ -221,4 +221,11 @@ export const UiIcons = {
       <path d="M12 3l8 3.5v5.2c0 4.9-3.4 8.7-8 10.3-4.6-1.6-8-5.4-8-10.3V6.5L12 3z" />
     </svg>
   ),
+  History: () => (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l3.5 2" />
+    </svg>
+  ),
 };
