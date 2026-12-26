@@ -19,8 +19,8 @@ for %%A in (%*) do (
 if "%FAST_SWAP%"=="1" (
     if "%SKIP_BUILD%"=="0" (
         echo.
-        echo [1/3] Fast-building ZenithGUI ^(no NSIS bundle^) in %REPO_ROOT% ...
-        call npm run tauri build -- --no-bundle
+        echo [1/3] Fast-building ZenithGUI ^(fast-release, no NSIS bundle^) in %REPO_ROOT% ...
+        call npm run tauri build -- --no-bundle -- --profile fast-release
         if errorlevel 1 (
             echo.
             echo [ERROR] Build failed. Press any key to close.
@@ -31,7 +31,7 @@ if "%FAST_SWAP%"=="1" (
         echo.
         echo [1/3] Skipping build ^(--skip-build^).
     )
-    set "RELEASE_EXE=%REPO_ROOT%\src-tauri\target\release\local-gui-harness.exe"
+    set "RELEASE_EXE=%REPO_ROOT%\src-tauri\target\fast-release\local-gui-harness.exe"
     if not exist "!RELEASE_EXE!" (
         echo.
         echo [ERROR] Could not find !RELEASE_EXE!

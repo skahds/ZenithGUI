@@ -148,7 +148,7 @@ export function SidebarCharacter({
           style={{
             height: `${heightPx}px`,
             left: `${leftPx}px`,
-            transform: facingRight ? "scaleX(-1)" : "scaleX(1)",
+            transform: facingRight ? "scaleX(1)" : "scaleX(-1)",
           }}
           draggable={false}
         />

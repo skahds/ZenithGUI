@@ -1,4 +1,4 @@
-import { memo, useRef, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import {
   HARNESS_META,
   type AgentDecoration,
@@ -41,6 +41,93 @@ interface RightSidebarProps {
 function formatTokens(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
   return String(n);
+}
+
+interface ContextSegment {
+  key: string;
+  label: string;
+  tokens: number;
+  color: string;
+}
+
+function estimateTokensFromChars(chars: number): number {
+  return chars > 0 ? Math.max(1, Math.round(chars / 4)) : 0;
+}
+
+function computeContextBreakdown(tab: TabSession): {
+  segments: ContextSegment[];
+  freeTokens: number;
+} {
+  const limit = Math.max(1, tab.usage.contextLimit);
+  const used = Math.max(0, Math.min(limit, tab.usage.contextUsed));
+  const freeTokens = Math.max(0, limit - used);
+
+  if (used === 0) {
+    return { segments: [], freeTokens };
+  }
+
+  let userChars = 0;
+  let assistantChars = 0;
+  let thinkingChars = 0;
+  let toolsChars = 0;
+  let systemMsgChars = 0;
+
+  for (const m of tab.messages) {
+    if (m.role === "user") {
+      userChars += m.content.length;
+    } else if (m.role === "assistant") {
+      assistantChars += m.content.length;
+      if (m.thinking) thinkingChars += m.thinking.length;
+    } else {
+      systemMsgChars += m.content.length;
+    }
+    if (m.toolCalls) {
+      for (const tc of m.toolCalls) {
+        if (tc.input) {
+          try {
+            toolsChars += JSON.stringify(tc.input).length;
+          } catch {
+            // ignore unserializable tool input
+          }
+        }
+        if (tc.output) toolsChars += tc.output.length;
+      }
+    }
+  }
+
+  let systemTok = estimateTokensFromChars(systemMsgChars);
+  let userTok = estimateTokensFromChars(userChars);
+  let assistantTok = estimateTokensFromChars(assistantChars);
+  let thinkingTok = estimateTokensFromChars(thinkingChars);
+  let toolsTok = estimateTokensFromChars(toolsChars);
+
+  const visibleEst = systemTok + userTok + assistantTok + thinkingTok + toolsTok;
+  if (visibleEst === 0) {
+    systemTok = used;
+  } else if (visibleEst <= used) {
+    // Remaining context represents system prompt, tool definitions, rules, and cache overhead.
+    systemTok += used - visibleEst;
+  } else {
+    const scale = used / visibleEst;
+    systemTok = Math.round(systemTok * scale);
+    userTok = Math.round(userTok * scale);
+    assistantTok = Math.round(assistantTok * scale);
+    thinkingTok = Math.round(thinkingTok * scale);
+    toolsTok = Math.round(toolsTok * scale);
+  }
+
+  const all: ContextSegment[] = [
+    { key: "system", label: "System", tokens: systemTok, color: "#818cf8" },
+    { key: "user", label: "Messages", tokens: userTok, color: "#38bdf8" },
+    { key: "assistant", label: "Assistant", tokens: assistantTok, color: "#2dd4bf" },
+    { key: "tools", label: "Tools", tokens: toolsTok, color: "#fb923c" },
+    { key: "thinking", label: "Thinking", tokens: thinkingTok, color: "#f472b6" },
+  ];
+
+  return {
+    segments: all.filter((s) => s.tokens > 0),
+    freeTokens,
+  };
 }
 
 export const RightSidebar = memo(function RightSidebar({
@@ -137,6 +224,11 @@ export const RightSidebar = memo(function RightSidebar({
   const meterLevel =
     activeContextPct >= 80 ? "danger" : activeContextPct >= 55 ? "warn" : "ok";
 
+  const contextBreakdown = useMemo(
+    () => (activeTab ? computeContextBreakdown(activeTab) : { segments: [], freeTokens: 0 }),
+    [activeTab?.usage.contextUsed, activeTab?.usage.contextLimit, activeTab?.messages]
+  );
+
   return (
     <aside
       className="right-sidebar"
@@ -151,40 +243,7 @@ export const RightSidebar = memo(function RightSidebar({
             <span>Agents</span>
             <span className="count-pill">{tabs.length}</span>
           </div>
-          <div className="sidebar-title-actions" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              className={`sidebar-mini-btn ${historyOpen ? "active" : ""}`}
-              title="Past conversations & recently closed tabs"
-              onClick={() => {
-                setEditingTabId(null);
-                setHistoryOpen((v) => !v);
-              }}
-            >
-              <UiIcons.History />
-            </button>
-            <button
-              type="button"
-              className="sidebar-mini-btn"
-              title="New chat session"
-              onClick={onNewTab}
-            >
-              <UiIcons.Plus />
-            </button>
-          </div>
         </div>
-        {historyOpen && (
-          <HistoryPopover
-            closedTabs={closedTabs}
-            activeProject={activeProject}
-            projectsById={projectsById}
-            onReopenClosed={onReopenClosed}
-            onRemoveClosed={onRemoveClosed}
-            onClearClosed={onClearClosed}
-            onOpenPastConversation={onOpenPastConversation}
-            onClose={() => setHistoryOpen(false)}
-          />
-        )}
         <div className="agent-list" ref={agentListRef}>
           {tabs.map((t) => {
             const proj = t.projectId ? projectsById[t.projectId] : null;
@@ -300,6 +359,41 @@ export const RightSidebar = memo(function RightSidebar({
             );
           })}
         </div>
+        <div className="agent-slot-actions" onClick={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            className={`agent-slot-btn ${historyOpen ? "active" : ""}`}
+            title="Past conversations & recently closed tabs"
+            aria-label="Past conversations"
+            onClick={() => {
+              setEditingTabId(null);
+              setHistoryOpen((v) => !v);
+            }}
+          >
+            <UiIcons.History />
+          </button>
+          <button
+            type="button"
+            className="agent-slot-btn agent-slot-btn-new"
+            title="New chat session"
+            aria-label="New chat session"
+            onClick={onNewTab}
+          >
+            <UiIcons.Plus />
+          </button>
+          {historyOpen && (
+            <HistoryPopover
+              closedTabs={closedTabs}
+              activeProject={activeProject}
+              projectsById={projectsById}
+              onReopenClosed={onReopenClosed}
+              onRemoveClosed={onRemoveClosed}
+              onClearClosed={onClearClosed}
+              onOpenPastConversation={onOpenPastConversation}
+              onClose={() => setHistoryOpen(false)}
+            />
+          )}
+        </div>
       </div>
 
       {activeTab && (
@@ -310,15 +404,54 @@ export const RightSidebar = memo(function RightSidebar({
               {activeContextPct}%
             </span>
           </div>
-          <div className="meter-track">
-            <div
-              className={`meter-fill level-${meterLevel}`}
-              style={{ width: `${activeContextPct}%` }}
-            />
+          <div className="meter-track" role="img" aria-label={`Context usage ${activeContextPct}%`}>
+            {contextBreakdown.segments.map((seg) => {
+              const pct = (seg.tokens / Math.max(1, activeTab.usage.contextLimit)) * 100;
+              return (
+                <div
+                  key={seg.key}
+                  className="meter-segment"
+                  style={{
+                    width: `${pct}%`,
+                    backgroundColor: seg.color,
+                  }}
+                  title={`${seg.label}: ${formatTokens(seg.tokens)} (${pct.toFixed(1)}%)`}
+                />
+              );
+            })}
           </div>
           <div className="meter-meta">
             <span>{formatTokens(activeTab.usage.contextUsed)} used</span>
             <span>{formatTokens(activeTab.usage.contextLimit)} limit</span>
+          </div>
+          <div className="meter-legend">
+            {contextBreakdown.segments.map((seg) => {
+              const pct = (seg.tokens / Math.max(1, activeTab.usage.contextLimit)) * 100;
+              return (
+                <div
+                  key={seg.key}
+                  className="meter-legend-item"
+                  title={`${seg.label}: ${seg.tokens.toLocaleString()} tokens (${pct.toFixed(1)}%)`}
+                >
+                  <span
+                    className="meter-legend-dot"
+                    style={{ backgroundColor: seg.color }}
+                  />
+                  <span className="meter-legend-label">{seg.label}</span>
+                  <span className="meter-legend-val">{formatTokens(seg.tokens)}</span>
+                </div>
+              );
+            })}
+            <div
+              className="meter-legend-item"
+              title={`Free: ${contextBreakdown.freeTokens.toLocaleString()} tokens (${((contextBreakdown.freeTokens / Math.max(1, activeTab.usage.contextLimit)) * 100).toFixed(1)}%)`}
+            >
+              <span className="meter-legend-dot dot-free" />
+              <span className="meter-legend-label">Free</span>
+              <span className="meter-legend-val">
+                {formatTokens(contextBreakdown.freeTokens)}
+              </span>
+            </div>
           </div>
           <button
             type="button"
