@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   APPROVAL_MODE_META,
   HARNESS_META,
   type ApprovalMode,
   type ChatMessage,
+  type DraftAttachment,
+  type FilePreviewTarget,
   type HarnessAvailability,
   type HarnessKind,
   type ModelOption,
@@ -13,6 +15,8 @@ import {
   type ToolCallItem,
 } from "../types";
 import { DecoratedAgentBadge, UiIcons } from "../icons";
+import { makeId } from "../store";
+import { saveClipboardAttachment } from "../cliAdapter";
 import { ModelPicker } from "./ModelPicker";
 
 interface ChatViewProps {
@@ -22,8 +26,11 @@ interface ChatViewProps {
   modelsByHarness: Record<HarnessKind, ModelOption[]>;
   modelsLoading: boolean;
   onRefreshModels: () => void;
-  onSend: (prompt: string) => void;
+  onSend: (prompt: string, attachments?: DraftAttachment[]) => void;
+  onSteer: (prompt: string, attachments?: DraftAttachment[]) => void;
   onStop: () => void;
+  onChangeDraft: (draft: string) => void;
+  onChangeDraftAttachments: (attachments: DraftAttachment[]) => void;
   onChangeHarness: (harness: HarnessKind, model: string) => void;
   onChangeApprovalMode: (mode: ApprovalMode) => void;
   onChangeAllowedTools: (tools: string) => void;
@@ -33,18 +40,115 @@ interface ChatViewProps {
     decision: "allow" | "always_allow" | "deny"
   ) => void;
   onRebindProject: () => void;
+  onOpenFile?: (target: FilePreviewTarget) => void;
 }
 
-function renderInline(text: string): React.ReactNode[] {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+const KNOWN_FILE_EXTS = new Set([
+  "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "rs", "py", "pyw",
+  "json", "jsonc", "md", "mdx", "markdown", "css", "scss", "less", "html",
+  "htm", "xml", "svg", "yaml", "yml", "toml", "ini", "conf", "cfg", "env",
+  "sh", "bash", "zsh", "ps1", "bat", "cmd", "sql", "go", "java", "kt", "c",
+  "h", "cpp", "hpp", "cc", "lua", "txt", "log", "csv", "png", "jpg", "jpeg",
+  "gif", "webp", "bmp", "ico", "avif", "mp3", "wav", "ogg", "oga", "m4a",
+  "aac", "flac", "opus", "mp4", "m4v", "webm", "mov",
+]);
+
+function parseFileRef(raw: string): FilePreviewTarget | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (/^https?:\/\//i.test(trimmed)) return null;
+
+  let pathPart = trimmed;
+  let lineStart: number | undefined;
+  let lineEnd: number | undefined;
+
+  if (pathPart.startsWith("file:///")) {
+    pathPart = decodeURIComponent(pathPart.slice("file:///".length));
+    // On Unix paths file:///usr/... needs leading /, on Windows file:///D:/... should not have leading /
+    if (!/^[A-Za-z]:/.test(pathPart) && !pathPart.startsWith("/")) {
+      pathPart = `/${pathPart}`;
+    }
+  }
+
+  const hashMatch = pathPart.match(/#L(\d+)(?:-L?(\d+))?$/i);
+  if (hashMatch) {
+    lineStart = Number(hashMatch[1]);
+    if (hashMatch[2]) lineEnd = Number(hashMatch[2]);
+    pathPart = pathPart.slice(0, hashMatch.index);
+  } else {
+    const colonMatch = pathPart.match(/:(\d+)(?:-(\d+))?$/);
+    if (colonMatch && (colonMatch.index ?? 0) > 2) {
+      lineStart = Number(colonMatch[1]);
+      if (colonMatch[2]) lineEnd = Number(colonMatch[2]);
+      pathPart = pathPart.slice(0, colonMatch.index);
+    }
+  }
+
+  if (!pathPart) return null;
+  const lastDot = pathPart.lastIndexOf(".");
+  const ext = lastDot >= 0 ? pathPart.slice(lastDot + 1).toLowerCase() : "";
+  const hasKnownExt = KNOWN_FILE_EXTS.has(ext);
+  const hasSep = pathPart.includes("/") || pathPart.includes("\\");
+
+  if (!hasKnownExt && !hasSep) return null;
+  if (hasSep && !hasKnownExt && !/^[A-Za-z]:[\\/]/.test(pathPart) && !pathPart.startsWith("./")) {
+    return null;
+  }
+
+  return { path: pathPart, lineStart, lineEnd };
+}
+
+function renderInline(
+  text: string,
+  onOpenFile?: (target: FilePreviewTarget) => void
+): React.ReactNode[] {
+  const parts = text.split(/(\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\)|`[^`]+`)/g);
   return parts.map((part, idx) => {
     if (part.startsWith("**") && part.endsWith("**")) {
-      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+      return <strong key={idx}>{renderInline(part.slice(2, -2), onOpenFile)}</strong>;
+    }
+    const linkMatch = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+    if (linkMatch) {
+      const [, label, href] = linkMatch;
+      const fileRef = parseFileRef(href);
+      if (fileRef && onOpenFile) {
+        return (
+          <button
+            key={idx}
+            type="button"
+            className="chat-file-link"
+            title={`Preview ${fileRef.path}`}
+            onClick={() => onOpenFile(fileRef)}
+          >
+            {label}
+          </button>
+        );
+      }
+      return (
+        <span key={idx} className="chat-link-text" title={href}>
+          {label}
+        </span>
+      );
     }
     if (part.startsWith("`") && part.endsWith("`")) {
+      const inner = part.slice(1, -1);
+      const fileRef = parseFileRef(inner);
+      if (fileRef && onOpenFile) {
+        return (
+          <button
+            key={idx}
+            type="button"
+            className="inline-code inline-file-ref"
+            title={`Preview ${fileRef.path}`}
+            onClick={() => onOpenFile(fileRef)}
+          >
+            {inner}
+          </button>
+        );
+      }
       return (
         <code key={idx} className="inline-code">
-          {part.slice(1, -1)}
+          {inner}
         </code>
       );
     }
@@ -52,7 +156,10 @@ function renderInline(text: string): React.ReactNode[] {
   });
 }
 
-function renderFormattedText(text: string): React.ReactNode[] {
+function renderFormattedText(
+  text: string,
+  onOpenFile?: (target: FilePreviewTarget) => void
+): React.ReactNode[] {
   const lines = text.split("\n");
   const nodes: React.ReactNode[] = [];
   let inCode = false;
@@ -88,21 +195,44 @@ function renderFormattedText(text: string): React.ReactNode[] {
       continue;
     }
 
+    const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const headingText = renderInline(headingMatch[2], onOpenFile);
+      nodes.push(
+        <div key={i} className={`md-heading md-h${level}`}>
+          {headingText}
+        </div>
+      );
+      continue;
+    }
+
+    if (/^---+$/.test(line.trim())) {
+      nodes.push(<hr key={i} className="md-hr" />);
+      continue;
+    }
+
     const isQuote = line.startsWith("> ");
     const content = isQuote ? line.slice(2) : line;
-    const rendered = renderInline(content);
+    const rendered = renderInline(content, onOpenFile);
 
+    const listMatch = content.match(/^(\s*)[-*]\s+(.*)$/);
     if (isQuote) {
       nodes.push(
         <blockquote key={i} className="md-quote">
           {rendered}
         </blockquote>
       );
-    } else if (/^[-*]\s+/.test(content)) {
+    } else if (listMatch) {
+      const indentLevel = Math.min(3, Math.floor(listMatch[1].length / 2));
       nodes.push(
-        <div key={i} className="md-li">
+        <div
+          key={i}
+          className="md-li"
+          style={indentLevel > 0 ? { paddingLeft: 4 + indentLevel * 14 } : undefined}
+        >
           <span className="md-bullet">•</span>
-          <span>{renderInline(content.replace(/^[-*]\s+/, ""))}</span>
+          <span>{renderInline(listMatch[2], onOpenFile)}</span>
         </div>
       );
     } else {
@@ -128,27 +258,56 @@ function renderFormattedText(text: string): React.ReactNode[] {
   return nodes;
 }
 
-function ToolCallCard({ item }: { item: ToolCallItem }) {
+function extractToolFilePath(input: Record<string, unknown>): string | null {
+  for (const key of ["file_path", "path", "target_file", "TargetFile", "filename"]) {
+    const val = input[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function ToolCallCard({
+  item,
+  onOpenFile,
+}: {
+  item: ToolCallItem;
+  onOpenFile?: (target: FilePreviewTarget) => void;
+}) {
   const [open, setOpen] = useState(false);
+  const filePath = extractToolFilePath(item.input);
 
   return (
     <div className={`tool-card status-${item.status}`}>
-      <button
-        type="button"
-        className="tool-card-header"
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className={`tool-status-dot ${item.status}`} />
-        <span className="tool-name">{item.name}</span>
-        <span className="tool-arg-preview">
-          {Object.entries(item.input)
-            .map(([k, v]) => `${k}=${String(v)}`)
-            .join(" · ")}
-        </span>
-        <span className={`tool-chevron ${open ? "open" : ""}`}>
-          <UiIcons.ChevronDown />
-        </span>
-      </button>
+      <div className="tool-card-header-row">
+        <button
+          type="button"
+          className="tool-card-header"
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className={`tool-status-dot ${item.status}`} />
+          <span className="tool-name">{item.name}</span>
+          <span className="tool-arg-preview">
+            {Object.entries(item.input)
+              .map(([k, v]) => `${k}=${String(v)}`)
+              .join(" · ")}
+          </span>
+          <span className={`tool-chevron ${open ? "open" : ""}`}>
+            <UiIcons.ChevronDown />
+          </span>
+        </button>
+        {filePath && onOpenFile && (
+          <button
+            type="button"
+            className="tool-preview-btn"
+            title={`Preview ${filePath}`}
+            onClick={() => onOpenFile({ path: filePath })}
+          >
+            Preview
+          </button>
+        )}
+      </div>
       <div className={`collapsible ${open ? "is-open" : ""}`}>
         <div className="collapsible-inner">
           <div className="tool-card-body">
@@ -249,10 +408,36 @@ function PermissionCard({
   );
 }
 
+function parseUserMessageContent(content: string): {
+  text: string;
+  attachments: { kind: "image" | "file"; path: string; name: string }[];
+} {
+  const attachments: { kind: "image" | "file"; path: string; name: string }[] = [];
+  const textLines: string[] = [];
+
+  for (const line of content.split("\n")) {
+    const match = line.match(/^\[Attached (image|file):\s*(.+)\]$/);
+    if (match) {
+      const kind = match[1] as "image" | "file";
+      const filePath = match[2].trim();
+      const name = filePath.split(/[/\\]/).pop() || filePath;
+      attachments.push({ kind, path: filePath, name });
+    } else {
+      textLines.push(line);
+    }
+  }
+
+  return {
+    text: textLines.join("\n").trim(),
+    attachments,
+  };
+}
+
 function MessageBubble({
   message,
   tab,
   onRespondPermission,
+  onOpenFile,
 }: {
   message: ChatMessage;
   tab: TabSession;
@@ -260,11 +445,62 @@ function MessageBubble({
     requestId: string,
     decision: "allow" | "always_allow" | "deny"
   ) => void;
+  onOpenFile?: (target: FilePreviewTarget) => void;
 }) {
   if (message.role === "user") {
+    const parsed = parseUserMessageContent(message.content);
     return (
       <div className="msg-row msg-user">
-        <div className="msg-bubble user-bubble">{message.content}</div>
+        <div className="msg-bubble user-bubble">
+          {parsed.text && <div className="user-bubble-text">{parsed.text}</div>}
+          {parsed.attachments.length > 0 && (
+            <div className="user-attachments">
+              {parsed.attachments.map((att, idx) => (
+                <button
+                  key={`${att.path}-${idx}`}
+                  type="button"
+                  className="user-attachment-icon-btn"
+                  title={`Preview ${att.path}`}
+                  onClick={() => onOpenFile?.({ path: att.path })}
+                >
+                  {att.kind === "image" ? (
+                    <svg
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <rect x="3" y="3" width="18" height="18" rx="2" />
+                      <circle cx="8.5" cy="8.5" r="1.5" />
+                      <path d="M21 15l-5-5L5 21" />
+                    </svg>
+                  ) : (
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                      <polyline points="14 2 14 8 20 8" />
+                    </svg>
+                  )}
+                  <span className="user-attachment-label">
+                    {att.kind === "image" ? "Image" : att.name}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -274,7 +510,7 @@ function MessageBubble({
       <div className="msg-row msg-system">
         <div className="system-pill">
           <UiIcons.Compact />
-          <span>{renderFormattedText(message.content)}</span>
+          <span>{renderFormattedText(message.content, onOpenFile)}</span>
         </div>
       </div>
     );
@@ -292,7 +528,7 @@ function MessageBubble({
         {message.toolCalls && message.toolCalls.length > 0 && (
           <div className="tool-call-list">
             {message.toolCalls.map((tc) => (
-              <ToolCallCard key={tc.id} item={tc} />
+              <ToolCallCard key={tc.id} item={tc} onOpenFile={onOpenFile} />
             ))}
           </div>
         )}
@@ -309,13 +545,27 @@ function MessageBubble({
         )}
         {(message.content || message.isStreaming) && (
           <div className={`assistant-text ${message.isError ? "is-error" : ""}`}>
-            {renderFormattedText(message.content)}
+            {renderFormattedText(message.content, onOpenFile)}
             {message.isStreaming && <span className="stream-cursor" />}
           </div>
         )}
       </div>
     </div>
   );
+}
+
+function readFileAsBase64(file: File): Promise<{ base64: string; dataUrl: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = dataUrl.indexOf(",");
+      const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : "";
+      resolve({ base64, dataUrl });
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read file"));
+    reader.readAsDataURL(file);
+  });
 }
 
 export function ChatView({
@@ -326,28 +576,218 @@ export function ChatView({
   modelsLoading,
   onRefreshModels,
   onSend,
+  onSteer,
   onStop,
+  onChangeDraft,
+  onChangeDraftAttachments,
   onChangeHarness,
   onChangeApprovalMode,
   onChangeAllowedTools,
   onRespondPermission,
   onRebindProject,
+  onOpenFile,
 }: ChatViewProps) {
-  const [draft, setDraft] = useState("");
+  const draft = tab.draft ?? "";
+  const attachments = tab.draftAttachments ?? [];
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findMatchIdx, setFindMatchIdx] = useState(0);
+  const [findMatchCount, setFindMatchCount] = useState(0);
+  const streamRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const findRangesRef = useRef<Range[]>([]);
+  const isPinnedToBottomRef = useRef(true);
   const isBusy = tab.status === "running" || tab.status === "compacting";
 
+  // Open custom find bar on Ctrl+F (dispatched from App.tsx)
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
+    const onOpenFind = () => {
+      const sel = window.getSelection()?.toString().trim();
+      if (sel && !sel.includes("\n") && sel.length <= 120) {
+        setFindQuery(sel);
+      }
+      setFindOpen(true);
+      requestAnimationFrame(() => {
+        findInputRef.current?.focus();
+        findInputRef.current?.select();
+      });
+    };
+    window.addEventListener("zenith-open-find", onOpenFind);
+    return () => window.removeEventListener("zenith-open-find", onOpenFind);
+  }, []);
+
+  // Recompute text matches in .chat-stream using CSS Custom Highlight API (no DOM mutation)
+  useEffect(() => {
+    const cssAny = CSS as unknown as {
+      highlights?: Map<string, unknown>;
+    };
+    const HighlightCtor = (
+      window as unknown as { Highlight?: new (...ranges: Range[]) => unknown }
+    ).Highlight;
+
+    const clearHighlights = () => {
+      cssAny.highlights?.delete("chat-find");
+      cssAny.highlights?.delete("chat-find-active");
+    };
+
+    const needle = findOpen ? findQuery.trim().toLowerCase() : "";
+    const container = streamRef.current;
+    if (!needle || !container) {
+      findRangesRef.current = [];
+      setFindMatchCount(0);
+      setFindMatchIdx(0);
+      clearHighlights();
+      return;
+    }
+
+    const ranges: Range[] = [];
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      const text = node.textContent ?? "";
+      const lower = text.toLowerCase();
+      let from = 0;
+      while (from <= lower.length - needle.length) {
+        const idx = lower.indexOf(needle, from);
+        if (idx === -1) break;
+        const range = document.createRange();
+        range.setStart(node, idx);
+        range.setEnd(node, idx + needle.length);
+        ranges.push(range);
+        from = idx + needle.length;
+      }
+    }
+
+    findRangesRef.current = ranges;
+    setFindMatchCount(ranges.length);
+    const clampedIdx = ranges.length > 0 ? Math.min(findMatchIdx, ranges.length - 1) : 0;
+    if (clampedIdx !== findMatchIdx) {
+      setFindMatchIdx(clampedIdx);
+    }
+
+    if (cssAny.highlights && HighlightCtor) {
+      if (ranges.length > 0) {
+        cssAny.highlights.set("chat-find", new HighlightCtor(...ranges));
+        cssAny.highlights.set(
+          "chat-find-active",
+          new HighlightCtor(ranges[clampedIdx])
+        );
+      } else {
+        clearHighlights();
+      }
+    }
+
+    return clearHighlights;
+  }, [findOpen, findQuery, findMatchIdx, tab.messages]);
+
+  function scrollToFindMatch(index: number) {
+    const ranges = findRangesRef.current;
+    const container = streamRef.current;
+    if (!container || ranges.length === 0) return;
+    const safeIdx = ((index % ranges.length) + ranges.length) % ranges.length;
+    setFindMatchIdx(safeIdx);
+    const range = ranges[safeIdx];
+    const rect = range.getBoundingClientRect();
+    const cRect = container.getBoundingClientRect();
+    const targetTop =
+      container.scrollTop + (rect.top - cRect.top) - container.clientHeight / 2 + rect.height / 2;
+    container.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+  }
+
+  function stepFindMatch(delta: number) {
+    if (findRangesRef.current.length === 0) return;
+    scrollToFindMatch(findMatchIdx + delta);
+  }
+
+  // Only auto-scroll when the user is already near the bottom of the stream.
+  useEffect(() => {
+    if (!isPinnedToBottomRef.current) return;
+    endRef.current?.scrollIntoView({ behavior: "auto" });
   }, [tab.messages]);
+
+  // Auto-expand textarea vertically as draft text grows.
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const nextHeight = Math.min(Math.max(el.scrollHeight, 44), 240);
+    el.style.height = `${nextHeight}px`;
+  }, [draft, tab.id]);
+
+  function handleStreamScroll() {
+    const el = streamRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isPinnedToBottomRef.current = distanceFromBottom < 64;
+  }
+
+  async function ingestFiles(files: File[]) {
+    if (files.length === 0) return;
+    setAttachError(null);
+    const added: DraftAttachment[] = [];
+    for (const file of files) {
+      try {
+        const { base64, dataUrl } = await readFileAsBase64(file);
+        const ext = file.type.split("/")[1]?.split(";")[0] || "bin";
+        const fallbackName = `pasted-${Date.now()}.${ext}`;
+        const name = file.name && file.name !== "image.png" ? file.name : fallbackName;
+        const savedPath = await saveClipboardAttachment(name, base64);
+        const path = savedPath ?? name;
+        added.push({
+          id: makeId(),
+          name,
+          path,
+          mimeType: file.type || "application/octet-stream",
+          size: file.size,
+          previewDataUrl: file.type.startsWith("image/") ? dataUrl : undefined,
+        });
+      } catch (err) {
+        setAttachError(err instanceof Error ? err.message : String(err));
+      }
+    }
+    if (added.length > 0) {
+      onChangeDraftAttachments([...attachments, ...added]);
+    }
+  }
+
+  function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files: File[] = [];
+    if (dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i++) {
+        const f = dt.files[i];
+        if (f) files.push(f);
+      }
+    } else if (dt.items) {
+      for (let i = 0; i < dt.items.length; i++) {
+        const item = dt.items[i];
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      void ingestFiles(files);
+    }
+  }
 
   function submit() {
     const trimmed = draft.trim();
-    if (!trimmed || isBusy) return;
-    setDraft("");
-    onSend(trimmed);
+    if (!trimmed && attachments.length === 0) return;
+    if (tab.status === "compacting") return;
+    if (tab.status === "running") {
+      onSteer(trimmed, attachments);
+    } else {
+      onSend(trimmed, attachments);
+    }
     textareaRef.current?.focus();
   }
 
@@ -388,7 +828,69 @@ export function ChatView({
         </div>
       </div>
 
-      <div className="chat-stream">
+      {findOpen && (
+        <div className="chat-find-bar">
+          <input
+            ref={findInputRef}
+            type="text"
+            className="chat-find-input"
+            placeholder="Find in chat..."
+            value={findQuery}
+            onChange={(e) => {
+              setFindQuery(e.target.value);
+              setFindMatchIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setFindOpen(false);
+                textareaRef.current?.focus();
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                stepFindMatch(e.shiftKey ? -1 : 1);
+              }
+            }}
+          />
+          <span className="chat-find-count">
+            {findQuery.trim()
+              ? findMatchCount > 0
+                ? `${findMatchIdx + 1} / ${findMatchCount}`
+                : "0 / 0"
+              : ""}
+          </span>
+          <button
+            type="button"
+            className="chat-find-btn"
+            title="Previous match (Shift+Enter)"
+            disabled={findMatchCount === 0}
+            onClick={() => stepFindMatch(-1)}
+          >
+            ▲
+          </button>
+          <button
+            type="button"
+            className="chat-find-btn"
+            title="Next match (Enter)"
+            disabled={findMatchCount === 0}
+            onClick={() => stepFindMatch(1)}
+          >
+            ▼
+          </button>
+          <button
+            type="button"
+            className="chat-find-btn"
+            title="Close (Esc)"
+            onClick={() => {
+              setFindOpen(false);
+              textareaRef.current?.focus();
+            }}
+          >
+            <UiIcons.Close />
+          </button>
+        </div>
+      )}
+
+      <div className="chat-stream" ref={streamRef} onScroll={handleStreamScroll}>
         {tab.messages.length === 0 ? (
           <div className="chat-empty">
             <DecoratedAgentBadge decoration={tab.decoration} size={46} active />
@@ -420,6 +922,7 @@ export function ChatView({
               onRespondPermission={(reqId, decision) =>
                 onRespondPermission(msg.id, reqId, decision)
               }
+              onOpenFile={onOpenFile}
             />
           ))
         )}
@@ -427,17 +930,97 @@ export function ChatView({
       </div>
 
       <div className="composer-wrap">
-        <div className="composer">
+        <div
+          className={`composer ${dragOver ? "drag-over" : ""}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            const dropped = Array.from(e.dataTransfer.files ?? []);
+            if (dropped.length > 0) {
+              void ingestFiles(dropped);
+            }
+          }}
+        >
+          {attachments.length > 0 && (
+            <div className="composer-attachments">
+              {attachments.map((att) =>
+                att.previewDataUrl ? (
+                  <div key={att.id} className="attachment-tile" title={`Preview ${att.path}`}>
+                    <button
+                      type="button"
+                      className="attachment-tile-preview"
+                      onClick={() => onOpenFile?.({ path: att.path })}
+                    >
+                      <img
+                        src={att.previewDataUrl}
+                        alt={att.name}
+                        className="attachment-tile-img"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      className="attachment-tile-remove"
+                      title="Remove attachment"
+                      onClick={() =>
+                        onChangeDraftAttachments(
+                          attachments.filter((a) => a.id !== att.id)
+                        )
+                      }
+                    >
+                      <UiIcons.Close />
+                    </button>
+                  </div>
+                ) : (
+                  <div key={att.id} className="attachment-chip" title={att.path}>
+                    <button
+                      type="button"
+                      className="attachment-chip-open"
+                      onClick={() => onOpenFile?.({ path: att.path })}
+                    >
+                      <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                        <polyline points="14 2 14 8 20 8" />
+                      </svg>
+                      <span className="attachment-name">{att.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="attachment-remove"
+                      title="Remove attachment"
+                      onClick={() =>
+                        onChangeDraftAttachments(
+                          attachments.filter((a) => a.id !== att.id)
+                        )
+                      }
+                    >
+                      <UiIcons.Close />
+                    </button>
+                  </div>
+                )
+              )}
+            </div>
+          )}
+          {attachError && (
+            <div className="attachment-error">{attachError}</div>
+          )}
           <textarea
             ref={textareaRef}
-            rows={2}
+            rows={1}
             placeholder={
-              isBusy
-                ? "Running... press Esc or click Stop"
-                : `Message ${meta.label} in ${project.name}...`
+              tab.status === "compacting"
+                ? "Compacting conversation... press Esc or click Stop"
+                : tab.status === "running"
+                  ? "Running... type & press Enter to interrupt & steer, or Esc to stop"
+                  : `Message ${meta.label} in ${project.name}... (paste or drop files/images)`
             }
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => onChangeDraft(e.target.value)}
+            onPaste={handlePaste}
             onKeyDown={(e) => {
               if (e.key === "Escape" && isBusy) {
                 e.preventDefault();
@@ -520,19 +1103,33 @@ export function ChatView({
             </div>
             <div className="composer-actions">
               {isBusy ? (
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  onClick={onStop}
-                >
-                  <UiIcons.Stop />
-                  <span>Stop</span>
-                </button>
+                <>
+                  {tab.status === "running" && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={!draft.trim() && attachments.length === 0}
+                      title="Interrupt current run and immediately send this prompt"
+                      onClick={submit}
+                    >
+                      <UiIcons.Send />
+                      <span>Steer</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={onStop}
+                  >
+                    <UiIcons.Stop />
+                    <span>Stop</span>
+                  </button>
+                </>
               ) : (
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  disabled={!draft.trim()}
+                  disabled={!draft.trim() && attachments.length === 0}
                   onClick={submit}
                 >
                   <UiIcons.Send />

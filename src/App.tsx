@@ -5,6 +5,8 @@ import {
   HARNESS_META,
   type AgentDecoration,
   type ApprovalMode,
+  type DraftAttachment,
+  type FilePreviewTarget,
   type HarnessAvailability,
   type HarnessKind,
   type LastModelSelection,
@@ -50,6 +52,8 @@ import { DecoratedAgentBadge, UiIcons } from "./icons";
 import { ProjectSelector } from "./components/ProjectSelector";
 import { ChatView } from "./components/ChatView";
 import { RightSidebar } from "./components/RightSidebar";
+import { FileTreeSidebar } from "./components/FileTreeSidebar";
+import { FilePreviewPane } from "./components/FilePreviewPane";
 
 function formatShortTokens(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
@@ -149,6 +153,8 @@ export function App() {
     loadLastSelection()
   );
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
+  const [previewTarget, setPreviewTarget] = useState<FilePreviewTarget | null>(null);
   const [rcOpen, setRcOpen] = useState(false);
   const [importingProjects, setImportingProjects] = useState(false);
   const rcRef = useRef<HTMLDivElement | null>(null);
@@ -197,6 +203,17 @@ export function App() {
       note: HARNESS_META.codex.note,
     },
   });
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("zenith-open-find"));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -797,16 +814,44 @@ export function App() {
     }
   }
 
-  async function handleSend(tabId: string, prompt: string) {
+  async function handleSend(
+    tabId: string,
+    prompt: string,
+    attachments?: DraftAttachment[],
+    opts?: { steer?: boolean }
+  ) {
     const tab = tabs.find((t) => t.id === tabId);
     if (!tab || !tab.projectId) return;
-    if (tab.status === "running" || tab.status === "compacting") return;
+    if (tab.status === "compacting") return;
+    if (tab.status === "running" && !opts?.steer) return;
     const project = projectsById[tab.projectId];
     if (!project) return;
 
-    if (prompt.trim().toLowerCase() === "/compact") {
+    const cleanAttachments = attachments ?? [];
+    const attachmentLines = cleanAttachments.map((att) => {
+      const label = att.mimeType.startsWith("image/")
+        ? "Attached image"
+        : "Attached file";
+      return `[${label}: ${att.path}]`;
+    });
+    const fullPrompt = [prompt.trim(), ...attachmentLines]
+      .filter(Boolean)
+      .join("\n\n");
+    if (!fullPrompt) return;
+
+    if (prompt.trim().toLowerCase() === "/compact" && cleanAttachments.length === 0 && !opts?.steer) {
+      updateTab(tabId, (t) => ({ ...t, draft: "", draftAttachments: [] }));
       await handleCompact(tabId);
       return;
+    }
+
+    if (opts?.steer && tab.status === "running") {
+      const existing = abortControllers.current.get(tabId);
+      if (existing) {
+        existing.abort();
+        abortControllers.current.delete(tabId);
+      }
+      await cancelCliRun(tabId);
     }
 
     const now = Date.now();
@@ -819,24 +864,39 @@ export function App() {
     const controller = new AbortController();
     abortControllers.current.set(tabId, controller);
 
+    const titleSeed = prompt.trim() || cleanAttachments[0]?.name || "Attachment";
     const shortTitle =
       tab.messages.length === 0
-        ? prompt.length > 26
-          ? `${prompt.slice(0, 26)}…`
-          : prompt
+        ? titleSeed.length > 26
+          ? `${titleSeed.slice(0, 26)}…`
+          : titleSeed
         : tab.title;
 
     updateTab(tabId, (t) => ({
       ...t,
       title: shortTitle,
+      draft: "",
+      draftAttachments: [],
       status: "running",
       updatedAt: Date.now(),
       messages: [
-        ...t.messages,
+        ...t.messages.map((m) =>
+          opts?.steer && m.isStreaming
+            ? {
+                ...m,
+                isStreaming: false,
+                toolCalls: m.toolCalls?.map((tc) =>
+                  tc.status === "running"
+                    ? { ...tc, status: "done" as const, output: tc.output ?? "(steered)" }
+                    : tc
+                ),
+              }
+            : m
+        ),
         {
           id: userMsgId,
           role: "user",
-          content: prompt,
+          content: fullPrompt,
           createdAt: Date.now(),
         },
         {
@@ -996,7 +1056,7 @@ export function App() {
           project,
           harness: tab.harness,
           model: tab.model,
-          prompt,
+          prompt: fullPrompt,
           sessionId: tab.cliSessionId,
           approvalMode: tab.approvalMode,
           allowedTools: tab.allowedTools,
@@ -1009,7 +1069,7 @@ export function App() {
           project,
           harness: tab.harness,
           model: tab.model,
-          prompt,
+          prompt: fullPrompt,
           currentUsage: tab.usage,
           signal: controller.signal,
           onEvent,
@@ -1028,6 +1088,17 @@ export function App() {
       }
     }
   }
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("zenith-open-find"));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -1124,9 +1195,28 @@ export function App() {
   const activeProject =
     activeTab && activeTab.projectId ? projectsById[activeTab.projectId] ?? null : null;
 
+  useEffect(() => {
+    if (!previewTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPreviewTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewTarget]);
+
   return (
     <div className="app-shell">
       <header className="app-header">
+        <button
+          type="button"
+          className={`icon-btn ${leftSidebarOpen ? "active" : ""}`}
+          title="Toggle file explorer"
+          onClick={() => setLeftSidebarOpen((v) => !v)}
+        >
+          <UiIcons.Folder size={15} />
+        </button>
         <div className="header-brand">
           <span className="brand-mark">
             <UiIcons.Sparkle />
@@ -1298,44 +1388,78 @@ export function App() {
       </header>
 
       <div className="app-body">
+        <div className={`left-sidebar-shell ${leftSidebarOpen ? "open" : "closed"}`}>
+          <FileTreeSidebar
+            project={activeProject}
+            selectedPath={previewTarget?.path ?? null}
+            onSelectFile={setPreviewTarget}
+          />
+        </div>
+
         <main className="center-pane">
-          {activeTab && !activeProject && (
-            <div key={`sel-${activeTab.id}`} className="pane-enter">
-              <ProjectSelector
-                projects={projects}
-                importing={importingProjects}
-                onSelectProject={(project) => handleSelectProject(activeTab.id, project)}
-                onAddProject={handleAddProject}
-                onRemoveProject={handleRemoveProject}
-                onImportProjects={handleImportLocalProjects}
-              />
+          <div className={`center-split ${previewTarget ? "has-preview" : ""}`}>
+            <div className="center-main">
+              {activeTab && !activeProject && (
+                <div key={`sel-${activeTab.id}`} className="pane-enter">
+                  <ProjectSelector
+                    projects={projects}
+                    importing={importingProjects}
+                    onSelectProject={(project) => handleSelectProject(activeTab.id, project)}
+                    onAddProject={handleAddProject}
+                    onRemoveProject={handleRemoveProject}
+                    onImportProjects={handleImportLocalProjects}
+                  />
+                </div>
+              )}
+              {activeTab && activeProject && (
+                <div key={`chat-${activeTab.id}`} className="pane-enter">
+                  <ChatView
+                    tab={activeTab}
+                    project={activeProject}
+                    availability={availability}
+                    modelsByHarness={modelsByHarness}
+                    modelsLoading={modelsLoading}
+                    onRefreshModels={refreshHarnessesAndModels}
+                    onSend={(prompt, attachments) =>
+                      handleSend(activeTab.id, prompt, attachments)
+                    }
+                    onSteer={(prompt, attachments) =>
+                      handleSend(activeTab.id, prompt, attachments, { steer: true })
+                    }
+                    onStop={() => handleStop(activeTab.id)}
+                    onChangeDraft={(draft) =>
+                      updateTab(activeTab.id, (t) => ({ ...t, draft }))
+                    }
+                    onChangeDraftAttachments={(draftAttachments) =>
+                      updateTab(activeTab.id, (t) => ({
+                        ...t,
+                        draftAttachments,
+                      }))
+                    }
+                    onChangeHarness={(h, m) => handleChangeHarness(activeTab.id, h, m)}
+                    onChangeApprovalMode={(mode) =>
+                      handleChangeApprovalMode(activeTab.id, mode)
+                    }
+                    onChangeAllowedTools={(tools) =>
+                      handleChangeAllowedTools(activeTab.id, tools)
+                    }
+                    onRespondPermission={(msgId, reqId, decision) =>
+                      handleRespondPermission(activeTab.id, msgId, reqId, decision)
+                    }
+                    onRebindProject={() => handleRebindProject(activeTab.id)}
+                    onOpenFile={setPreviewTarget}
+                  />
+                </div>
+              )}
             </div>
-          )}
-          {activeTab && activeProject && (
-            <div key={`chat-${activeTab.id}`} className="pane-enter">
-              <ChatView
-                tab={activeTab}
+            {previewTarget && (
+              <FilePreviewPane
                 project={activeProject}
-                availability={availability}
-                modelsByHarness={modelsByHarness}
-                modelsLoading={modelsLoading}
-                onRefreshModels={refreshHarnessesAndModels}
-                onSend={(prompt) => handleSend(activeTab.id, prompt)}
-                onStop={() => handleStop(activeTab.id)}
-                onChangeHarness={(h, m) => handleChangeHarness(activeTab.id, h, m)}
-                onChangeApprovalMode={(mode) =>
-                  handleChangeApprovalMode(activeTab.id, mode)
-                }
-                onChangeAllowedTools={(tools) =>
-                  handleChangeAllowedTools(activeTab.id, tools)
-                }
-                onRespondPermission={(msgId, reqId, decision) =>
-                  handleRespondPermission(activeTab.id, msgId, reqId, decision)
-                }
-                onRebindProject={() => handleRebindProject(activeTab.id)}
+                target={previewTarget}
+                onClose={() => setPreviewTarget(null)}
               />
-            </div>
-          )}
+            )}
+          </div>
         </main>
 
         <div className={`sidebar-shell ${sidebarOpen ? "open" : "closed"}`}>

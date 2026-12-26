@@ -26,7 +26,7 @@ if "%SKIP_BUILD%"=="0" (
     )
 ) else (
     echo.
-    echo [1/3] Skipping build (--skip-build).
+    echo [1/3] Skipping build ^(--skip-build^).
 )
 
 :: Find the newest NSIS setup installer
@@ -96,6 +96,10 @@ if "%RELAUNCH%"=="1" (
     timeout /t 3 >nul
 )
 
+if "%RELAUNCH%"=="1" (
+    endlocal
+    exit 0
+)
 endlocal
 exit /b 0
 

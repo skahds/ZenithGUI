@@ -3,7 +3,9 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isTauriRuntime } from "./platform";
 import type {
   ApprovalMode,
+  DirEntryItem,
   DiscoveredProject,
+  FilePreviewData,
   HarnessAvailability,
   HarnessKind,
   LocalUpdateInfo,
@@ -104,6 +106,17 @@ export async function cancelCliRun(tabId: string): Promise<void> {
   } catch {
     // ignore cancel failures when process already exited
   }
+}
+
+export async function saveClipboardAttachment(
+  filename: string,
+  dataBase64: string
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string>("save_clipboard_attachment", {
+    filename,
+    dataBase64,
+  });
 }
 
 export async function fetchRemoteControlStatus(): Promise<
@@ -370,4 +383,30 @@ export async function runCliCompact(opts: {
   });
 
   await donePromise;
+}
+
+export async function listProjectDir(
+  projectPath: string,
+  dirPath?: string
+): Promise<DirEntryItem[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<DirEntryItem[]>("list_project_dir", {
+    projectPath,
+    dirPath: dirPath ?? null,
+  });
+}
+
+export async function readFilePreview(
+  projectPath: string,
+  filePath: string
+): Promise<FilePreviewData> {
+  if (!isTauriRuntime()) {
+    throw new Error("File preview requires the ZenithGUI desktop app.");
+  }
+  return invoke<FilePreviewData>("read_file_preview", {
+    projectPath,
+    filePath,
+  });
 }

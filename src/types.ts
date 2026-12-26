@@ -158,6 +158,15 @@ export interface ChatMessage {
 
 export type SessionStatus = "idle" | "running" | "compacting" | "error";
 
+export interface DraftAttachment {
+  id: string;
+  name: string;
+  path: string;
+  mimeType: string;
+  size: number;
+  previewDataUrl?: string;
+}
+
 export interface TabSession {
   id: string;
   title: string;
@@ -168,6 +177,8 @@ export interface TabSession {
   allowedTools: string;
   decoration: AgentDecoration;
   messages: ChatMessage[];
+  draft?: string;
+  draftAttachments?: DraftAttachment[];
   status: SessionStatus;
   usage: UsageStats;
   cliSessionId?: string;
@@ -235,3 +246,30 @@ export const DEFAULT_USAGE: UsageStats = {
   contextLimit: HARNESS_CONTEXT_LIMITS.agy,
   costUsd: 0,
 };
+
+export interface DirEntryItem {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  ext: string;
+}
+
+export interface FilePreviewData {
+  path: string;
+  name: string;
+  ext: string;
+  kind: "text" | "image" | "audio" | "video" | "binary";
+  mime: string;
+  size: number;
+  content: string | null;
+  truncated: boolean;
+  language: string;
+  note: string | null;
+}
+
+export interface FilePreviewTarget {
+  path: string;
+  lineStart?: number;
+  lineEnd?: number;
+}

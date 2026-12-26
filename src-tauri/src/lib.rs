@@ -1,4 +1,5 @@
 mod adapters;
+mod files;
 
 use adapters::{
     agy, claude, detect_harnesses as detect_harnesses_impl,
@@ -9,6 +10,7 @@ use adapters::{
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -445,6 +447,78 @@ fn save_app_state(app: AppHandle, json: String) -> Result<(), String> {
     Ok(())
 }
 
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("Invalid base64 character in attachment".to_string()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn save_clipboard_attachment(
+    app: AppHandle,
+    filename: String,
+    data_base64: String,
+) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data dir: {}", e))?
+        .join("attachments");
+    if !dir.exists() {
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create attachments dir '{}': {}", dir.display(), e))?;
+    }
+
+    let safe_name: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        "pasted-file.bin".to_string()
+    } else {
+        safe_name
+    };
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dest = dir.join(format!("{}-{}", ts, safe_name));
+    let bytes = decode_base64(&data_base64)?;
+    fs::write(&dest, &bytes)
+        .map_err(|e| format!("Failed to write attachment '{}': {}", dest.display(), e))?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LocalUpdateInfo {
@@ -489,6 +563,39 @@ fn latest_mtime(path: &Path) -> Option<SystemTime> {
         }
     }
     latest
+}
+
+fn files_equal(a: &Path, b: &Path) -> bool {
+    let (Ok(meta_a), Ok(meta_b)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if meta_a.len() != meta_b.len() {
+        return false;
+    }
+    let (Ok(mut file_a), Ok(mut file_b)) = (fs::File::open(a), fs::File::open(b)) else {
+        return false;
+    };
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let Ok(n_a) = file_a.read(&mut buf_a) else {
+            return false;
+        };
+        if n_a == 0 {
+            return true;
+        }
+        let mut filled = 0;
+        while filled < n_a {
+            match file_b.read(&mut buf_b[filled..n_a]) {
+                Ok(0) => return false,
+                Ok(n_b) => filled += n_b,
+                Err(_) => return false,
+            }
+        }
+        if buf_a[..n_a] != buf_b[..n_a] {
+            return false;
+        }
+    }
 }
 
 fn find_newest_installer(repo_root: &Path) -> Option<(PathBuf, SystemTime)> {
@@ -570,8 +677,9 @@ fn check_local_update_impl() -> LocalUpdateInfo {
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(str::to_string));
 
-    let exe_mtime = std::env::current_exe()
-        .ok()
+    let running_exe = std::env::current_exe().ok();
+    let exe_mtime = running_exe
+        .as_deref()
         .and_then(|p| fs::metadata(p).ok())
         .and_then(|m| m.modified().ok());
 
@@ -607,14 +715,32 @@ fn check_local_update_impl() -> LocalUpdateInfo {
         _ => false,
     };
 
-    let has_newer_installer = match (find_newest_installer(&repo_root), exe_mtime) {
-        (Some((_, inst_t)), Some(exe_t)) => {
-            inst_t
-                .duration_since(exe_t)
-                .map(|d| d.as_secs() > 5)
-                .unwrap_or(false)
+    let release_exe = repo_root
+        .join("src-tauri")
+        .join("target")
+        .join("release")
+        .join(if cfg!(windows) {
+            "local-gui-harness.exe"
+        } else {
+            "local-gui-harness"
+        });
+    let same_as_release = running_exe
+        .as_deref()
+        .map(|cur| release_exe.is_file() && files_equal(cur, &release_exe))
+        .unwrap_or(false);
+
+    let has_newer_installer = if same_as_release {
+        false
+    } else {
+        match (find_newest_installer(&repo_root), exe_mtime) {
+            (Some((_, inst_t)), Some(exe_t)) => {
+                inst_t
+                    .duration_since(exe_t)
+                    .map(|d| d.as_secs() > 120)
+                    .unwrap_or(false)
+            }
+            _ => false,
         }
-        _ => false,
     };
 
     let summary = if has_newer_version {
@@ -694,9 +820,12 @@ pub fn run() {
             stop_remote_control,
             load_app_state,
             save_app_state,
+            save_clipboard_attachment,
             discover_local_projects,
             check_local_update,
-            run_local_update
+            run_local_update,
+            files::list_project_dir,
+            files::read_file_preview
         ])
         .build(tauri::generate_context!())
         .expect("error while building ZenithGUI");
