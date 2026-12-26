@@ -2,6 +2,7 @@ use serde::Serialize;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const MAX_TEXT_BYTES: usize = 512 * 1024; // 512 KB
 const MAX_MEDIA_BYTES: u64 = 25 * 1024 * 1024; // 25 MB
@@ -310,6 +311,53 @@ pub fn read_file_preview(
             None
         },
     })
+}
+
+#[tauri::command]
+pub fn reveal_in_explorer(project_path: String, file_path: String) -> Result<(), String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("File path cannot be empty.".to_string());
+    }
+
+    let candidate = PathBuf::from(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        PathBuf::from(&project_path).join(candidate)
+    };
+
+    let canonical = fs::canonicalize(&resolved)
+        .map_err(|e| format!("File not found '{}': {}", resolved.display(), e))?;
+    let display_path = normalize_display_path(&canonical);
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(format!("/select,{}", display_path))
+            .spawn()
+            .map_err(|e| format!("Failed to open File Explorer: {}", e))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-R", &display_path])
+            .spawn()
+            .map_err(|e| format!("Failed to open Finder: {}", e))?;
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = canonical.parent().unwrap_or(&canonical);
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open file manager: {}", e))?;
+        return Ok(());
+    }
 }
 
 #[cfg(test)]

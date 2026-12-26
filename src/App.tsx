@@ -54,6 +54,39 @@ import { ChatView } from "./components/ChatView";
 import { RightSidebar } from "./components/RightSidebar";
 import { FileTreeSidebar } from "./components/FileTreeSidebar";
 import { FilePreviewPane } from "./components/FilePreviewPane";
+import { ImagePopupModal } from "./components/ImagePopupModal";
+import {
+  buildPeerBadgesForProject,
+  buildPeerContextHeader,
+  extractFileTouchFromToolUse,
+  findPeerCollision,
+  type CollisionNotice,
+} from "./sessionAwareness";
+
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif"]);
+
+function isImageFilePath(filePath: string): boolean {
+  const clean = filePath.split(/[?#]/)[0];
+  const dot = clean.lastIndexOf(".");
+  if (dot < 0) return false;
+  return IMAGE_EXTS.has(clean.slice(dot + 1).toLowerCase());
+}
+
+function clampNumber(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+function loadSavedWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const n = Number(raw);
+    if (Number.isFinite(n)) return clampNumber(n, min, max);
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
 
 function formatShortTokens(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
@@ -155,8 +188,31 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
   const [previewTarget, setPreviewTarget] = useState<FilePreviewTarget | null>(null);
+  const [imagePopupTarget, setImagePopupTarget] = useState<FilePreviewTarget | null>(null);
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState<number>(() =>
+    loadSavedWidth("zenith.leftSidebarWidth", 244, 160, 520)
+  );
+  const [rightSidebarWidth, setRightSidebarWidth] = useState<number>(() =>
+    loadSavedWidth("zenith.rightSidebarWidth", 268, 200, 520)
+  );
+  const [previewWidth, setPreviewWidth] = useState<number>(() =>
+    loadSavedWidth("zenith.previewWidth", 440, 260, 880)
+  );
+  const [resizingPanel, setResizingPanel] = useState<"left" | "right" | "preview" | null>(null);
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    tabId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const tabStripRef = useRef<HTMLDivElement | null>(null);
+  const suppressTabClickRef = useRef(false);
   const [rcOpen, setRcOpen] = useState(false);
   const [importingProjects, setImportingProjects] = useState(false);
+  const [collisionNotices, setCollisionNotices] = useState<CollisionNotice[]>([]);
+  const tabsRef = useRef<TabSession[]>(tabs);
+  tabsRef.current = tabs;
+  const lastCollisionAlertRef = useRef<Map<string, number>>(new Map());
   const rcRef = useRef<HTMLDivElement | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<LocalUpdateInfo | null>(null);
@@ -214,6 +270,39 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+    };
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => window.removeEventListener("contextmenu", onContextMenu);
+  }, []);
+
+  useEffect(() => {
+    if (!tabContextMenu) return;
+    const close = () => setTabContextMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("blur", close);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [tabContextMenu]);
 
   useEffect(() => {
     let mounted = true;
@@ -423,25 +512,175 @@ export function App() {
     setActiveTabId(tab.id);
   }
 
-  function handleCloseTab(tabId: string) {
-    abortControllers.current.get(tabId)?.abort();
-    abortControllers.current.delete(tabId);
-    void cancelCliRun(tabId);
+  function closeTabsByIds(idsToClose: string[]) {
+    if (idsToClose.length === 0) return;
+    const closeSet = new Set(idsToClose);
+    for (const id of idsToClose) {
+      abortControllers.current.get(id)?.abort();
+      abortControllers.current.delete(id);
+      void cancelCliRun(id);
+    }
     setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === tabId);
-      const next = prev.filter((t) => t.id !== tabId);
+      const firstClosedIdx = prev.findIndex((t) => closeSet.has(t.id));
+      const next = prev.filter((t) => !closeSet.has(t.id));
       if (next.length === 0) {
         const fresh = createNewTab({ index: 0 });
         setActiveTabId(fresh.id);
         return [fresh];
       }
       setActiveTabId((cur) => {
-        if (cur !== tabId) return cur;
-        const fallbackIdx = Math.max(0, Math.min(idx - 1, next.length - 1));
+        if (!closeSet.has(cur)) return cur;
+        const fallbackIdx = Math.max(
+          0,
+          Math.min(firstClosedIdx - 1, next.length - 1)
+        );
         return next[fallbackIdx].id;
       });
       return next;
     });
+  }
+
+  function handleCloseTab(tabId: string) {
+    closeTabsByIds([tabId]);
+  }
+
+  function handleCloseOtherTabs(tabId: string) {
+    closeTabsByIds(tabs.filter((t) => t.id !== tabId).map((t) => t.id));
+  }
+
+  function handleCloseTabsToLeft(tabId: string) {
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx <= 0) return;
+    closeTabsByIds(tabs.slice(0, idx).map((t) => t.id));
+  }
+
+  function handleCloseTabsToRight(tabId: string) {
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx < 0 || idx >= tabs.length - 1) return;
+    closeTabsByIds(tabs.slice(idx + 1).map((t) => t.id));
+  }
+
+  function handleOpenFileFromChat(target: FilePreviewTarget) {
+    if (isImageFilePath(target.path)) {
+      setImagePopupTarget(target);
+      return;
+    }
+    setPreviewTarget(target);
+  }
+
+  function startResize(panel: "left" | "right" | "preview", e: React.PointerEvent) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const initialWidth =
+      panel === "left"
+        ? leftSidebarWidth
+        : panel === "right"
+          ? rightSidebarWidth
+          : previewWidth;
+    let latestWidth = initialWidth;
+
+    setResizingPanel(panel);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      if (panel === "left") {
+        latestWidth = clampNumber(initialWidth + dx, 160, 520);
+        setLeftSidebarWidth(latestWidth);
+      } else if (panel === "preview") {
+        latestWidth = clampNumber(initialWidth + dx, 260, 880);
+        setPreviewWidth(latestWidth);
+      } else {
+        latestWidth = clampNumber(initialWidth - dx, 200, 520);
+        setRightSidebarWidth(latestWidth);
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      setResizingPanel(null);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      try {
+        const key =
+          panel === "left"
+            ? "zenith.leftSidebarWidth"
+            : panel === "right"
+              ? "zenith.rightSidebarWidth"
+              : "zenith.previewWidth";
+        window.localStorage.setItem(key, String(Math.round(latestWidth)));
+      } catch {
+        // ignore
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  function handleTabPointerDown(e: React.PointerEvent, tabId: string) {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest(".tab-close")) return;
+
+    const startX = e.clientX;
+    let moved = false;
+    suppressTabClickRef.current = false;
+
+    const onMove = (ev: PointerEvent) => {
+      if (!moved && Math.abs(ev.clientX - startX) > 5) {
+        moved = true;
+        suppressTabClickRef.current = true;
+        setDraggingTabId(tabId);
+        document.body.style.cursor = "grabbing";
+        document.body.style.userSelect = "none";
+      }
+      if (!moved || !tabStripRef.current) return;
+
+      const tabEls = Array.from(
+        tabStripRef.current.querySelectorAll<HTMLElement>(".tab-item[data-tab-id]")
+      );
+      for (const el of tabEls) {
+        const targetId = el.dataset.tabId;
+        if (!targetId || targetId === tabId) continue;
+        const rect = el.getBoundingClientRect();
+        const midX = rect.left + rect.width / 2;
+        setTabs((prev) => {
+          const fromIdx = prev.findIndex((t) => t.id === tabId);
+          const toIdx = prev.findIndex((t) => t.id === targetId);
+          if (fromIdx < 0 || toIdx < 0) return prev;
+          const movingRight = fromIdx < toIdx && ev.clientX > midX;
+          const movingLeft = fromIdx > toIdx && ev.clientX < midX;
+          if (!movingRight && !movingLeft) return prev;
+          const next = prev.slice();
+          const [item] = next.splice(fromIdx, 1);
+          next.splice(toIdx, 0, item);
+          return next;
+        });
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      setDraggingTabId(null);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      if (moved) {
+        window.setTimeout(() => {
+          suppressTabClickRef.current = false;
+        }, 0);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   }
 
   function handleAddProject(project: Project) {
@@ -915,7 +1154,37 @@ export function App() {
         case "init":
           updateTab(tabId, (t) => ({ ...t, cliSessionId: event.sessionId }));
           break;
-        case "tool_use":
+        case "tool_use": {
+          const touch = extractFileTouchFromToolUse(
+            event.name,
+            event.input,
+            project.path
+          );
+          if (touch) {
+            const collision = findPeerCollision(
+              tabId,
+              touch.relPath,
+              touch.mode,
+              tabsRef.current,
+              project
+            );
+            if (collision) {
+              const nowTs = Date.now();
+              const prevAt = lastCollisionAlertRef.current.get(collision.id) ?? 0;
+              if (nowTs - prevAt > 60_000) {
+                lastCollisionAlertRef.current.set(collision.id, nowTs);
+                setCollisionNotices((prev) => [
+                  ...prev.filter((n) => n.id !== collision.id).slice(-2),
+                  collision,
+                ]);
+                window.setTimeout(() => {
+                  setCollisionNotices((prev) =>
+                    prev.filter((n) => n.createdAt !== collision.createdAt)
+                  );
+                }, 9000);
+              }
+            }
+          }
           updateTab(tabId, (t) => ({
             ...t,
             messages: t.messages.map((m) =>
@@ -936,6 +1205,7 @@ export function App() {
             ),
           }));
           break;
+        }
         case "tool_result":
           updateTab(tabId, (t) => ({
             ...t,
@@ -1049,6 +1319,9 @@ export function App() {
       }
     };
 
+    const peerHeader = buildPeerContextHeader(tab, tabsRef.current, project);
+    const cliPrompt = peerHeader ? `${peerHeader}\n\n${fullPrompt}` : fullPrompt;
+
     try {
       if (tab.harness === "agy" || tab.harness === "claude") {
         await runCliStream({
@@ -1056,7 +1329,7 @@ export function App() {
           project,
           harness: tab.harness,
           model: tab.model,
-          prompt: fullPrompt,
+          prompt: cliPrompt,
           sessionId: tab.cliSessionId,
           approvalMode: tab.approvalMode,
           allowedTools: tab.allowedTools,
@@ -1069,7 +1342,7 @@ export function App() {
           project,
           harness: tab.harness,
           model: tab.model,
-          prompt: fullPrompt,
+          prompt: cliPrompt,
           currentUsage: tab.usage,
           signal: controller.signal,
           onEvent,
@@ -1099,6 +1372,39 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+    };
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => window.removeEventListener("contextmenu", onContextMenu);
+  }, []);
+
+  useEffect(() => {
+    if (!tabContextMenu) return;
+    const close = () => setTabContextMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("blur", close);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [tabContextMenu]);
 
   useEffect(() => {
     let mounted = true;
@@ -1230,14 +1536,29 @@ export function App() {
           </span>
         </div>
 
-        <div className="tab-strip">
+        <div className="tab-strip" ref={tabStripRef}>
           {tabs.map((tab) => {
             const isActive = activeTab?.id === tab.id;
+            const isDragging = draggingTabId === tab.id;
             return (
               <div
                 key={tab.id}
-                className={`tab-item ${isActive ? "active" : ""}`}
-                onClick={() => setActiveTabId(tab.id)}
+                data-tab-id={tab.id}
+                className={`tab-item ${isActive ? "active" : ""} ${isDragging ? "dragging" : ""}`}
+                onPointerDown={(e) => handleTabPointerDown(e, tab.id)}
+                onClick={() => {
+                  if (suppressTabClickRef.current) return;
+                  setActiveTabId(tab.id);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setTabContextMenu({
+                    tabId: tab.id,
+                    x: Math.min(e.clientX, window.innerWidth - 210),
+                    y: Math.min(e.clientY, window.innerHeight - 170),
+                  });
+                }}
               >
                 <DecoratedAgentBadge decoration={tab.decoration} size={18} active={isActive} />
                 <span className="tab-title">{tab.title}</span>
@@ -1388,16 +1709,51 @@ export function App() {
       </header>
 
       <div className="app-body">
-        <div className={`left-sidebar-shell ${leftSidebarOpen ? "open" : "closed"}`}>
+        <div
+          className={`left-sidebar-shell ${leftSidebarOpen ? "open" : "closed"} ${resizingPanel === "left" ? "resizing" : ""}`}
+          style={
+            leftSidebarOpen
+              ? { width: leftSidebarWidth, minWidth: leftSidebarWidth }
+              : undefined
+          }
+        >
           <FileTreeSidebar
             project={activeProject}
             selectedPath={previewTarget?.path ?? null}
+            peerBadges={buildPeerBadgesForProject(
+              activeProject,
+              tabs,
+              activeTab?.id ?? null
+            )}
             onSelectFile={setPreviewTarget}
           />
         </div>
+        {leftSidebarOpen && (
+          <div
+            className={`resize-handle ${resizingPanel === "left" ? "active" : ""}`}
+            onPointerDown={(e) => startResize("left", e)}
+            title="Drag to resize file explorer"
+          />
+        )}
 
         <main className="center-pane">
           <div className={`center-split ${previewTarget ? "has-preview" : ""}`}>
+            {previewTarget && (
+              <>
+                <FilePreviewPane
+                  project={activeProject}
+                  target={previewTarget}
+                  width={previewWidth}
+                  isResizing={resizingPanel === "preview"}
+                  onClose={() => setPreviewTarget(null)}
+                />
+                <div
+                  className={`resize-handle ${resizingPanel === "preview" ? "active" : ""}`}
+                  onPointerDown={(e) => startResize("preview", e)}
+                  title="Drag to resize preview"
+                />
+              </>
+            )}
             <div className="center-main">
               {activeTab && !activeProject && (
                 <div key={`sel-${activeTab.id}`} className="pane-enter">
@@ -1447,22 +1803,29 @@ export function App() {
                       handleRespondPermission(activeTab.id, msgId, reqId, decision)
                     }
                     onRebindProject={() => handleRebindProject(activeTab.id)}
-                    onOpenFile={setPreviewTarget}
+                    onOpenFile={handleOpenFileFromChat}
                   />
                 </div>
               )}
             </div>
-            {previewTarget && (
-              <FilePreviewPane
-                project={activeProject}
-                target={previewTarget}
-                onClose={() => setPreviewTarget(null)}
-              />
-            )}
           </div>
         </main>
 
-        <div className={`sidebar-shell ${sidebarOpen ? "open" : "closed"}`}>
+        {sidebarOpen && (
+          <div
+            className={`resize-handle ${resizingPanel === "right" ? "active" : ""}`}
+            onPointerDown={(e) => startResize("right", e)}
+            title="Drag to resize right sidebar"
+          />
+        )}
+        <div
+          className={`sidebar-shell ${sidebarOpen ? "open" : "closed"} ${resizingPanel === "right" ? "resizing" : ""}`}
+          style={
+            sidebarOpen
+              ? { width: rightSidebarWidth, minWidth: rightSidebarWidth }
+              : undefined
+          }
+        >
           <RightSidebar
             tabs={tabs}
             activeTab={activeTab}
@@ -1474,6 +1837,123 @@ export function App() {
           />
         </div>
       </div>
+
+      {tabContextMenu && (
+        <div
+          className="tab-context-menu"
+          style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
+          role="menu"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          {(() => {
+            const idx = tabs.findIndex((t) => t.id === tabContextMenu.tabId);
+            const hasOthers = tabs.length > 1;
+            const hasLeft = idx > 0;
+            const hasRight = idx >= 0 && idx < tabs.length - 1;
+            return (
+              <>
+                <button
+                  type="button"
+                  className="tab-context-item"
+                  onClick={() => {
+                    handleCloseTab(tabContextMenu.tabId);
+                    setTabContextMenu(null);
+                  }}
+                >
+                  Close Session
+                </button>
+                <div className="tab-context-sep" />
+                <button
+                  type="button"
+                  className="tab-context-item"
+                  disabled={!hasOthers}
+                  onClick={() => {
+                    handleCloseOtherTabs(tabContextMenu.tabId);
+                    setTabContextMenu(null);
+                  }}
+                >
+                  Close All Other Sessions
+                </button>
+                <button
+                  type="button"
+                  className="tab-context-item"
+                  disabled={!hasLeft}
+                  onClick={() => {
+                    handleCloseTabsToLeft(tabContextMenu.tabId);
+                    setTabContextMenu(null);
+                  }}
+                >
+                  Close to the Left
+                </button>
+                <button
+                  type="button"
+                  className="tab-context-item"
+                  disabled={!hasRight}
+                  onClick={() => {
+                    handleCloseTabsToRight(tabContextMenu.tabId);
+                    setTabContextMenu(null);
+                  }}
+                >
+                  Close to the Right
+                </button>
+              </>
+            );
+          })()}
+        </div>
+      )}
+
+      <ImagePopupModal
+        project={activeProject}
+        target={imagePopupTarget}
+        onClose={() => setImagePopupTarget(null)}
+        onOpenInPreview={(target) => setPreviewTarget(target)}
+      />
+
+      {collisionNotices.length > 0 && (
+        <div className="collision-toast-stack" role="status" aria-live="polite">
+          {collisionNotices.map((notice) => (
+            <div key={notice.createdAt} className="collision-toast">
+              <span
+                className="collision-toast-dot"
+                style={{ backgroundColor: notice.otherColor }}
+              />
+              <div className="collision-toast-body">
+                <div className="collision-toast-title">
+                  File overlap: <code>{notice.relPath}</code>
+                </div>
+                <div className="collision-toast-sub">
+                  Also {notice.otherMode === "write" ? "edited" : "read"} by{" "}
+                  <strong>{notice.otherTabTitle}</strong>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="collision-toast-btn"
+                onClick={() => {
+                  setActiveTabId(notice.otherTabId);
+                  setCollisionNotices((prev) =>
+                    prev.filter((n) => n.createdAt !== notice.createdAt)
+                  );
+                }}
+              >
+                View
+              </button>
+              <button
+                type="button"
+                className="collision-toast-close"
+                title="Dismiss"
+                onClick={() =>
+                  setCollisionNotices((prev) =>
+                    prev.filter((n) => n.createdAt !== notice.createdAt)
+                  )
+                }
+              >
+                <UiIcons.Close />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

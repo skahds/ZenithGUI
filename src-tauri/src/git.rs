@@ -1,0 +1,353 @@
+use crate::adapters::{has_cli, run_quick_command_in_dir};
+use serde::Serialize;
+use std::path::Path;
+use std::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusSummary {
+    pub is_repo: bool,
+    pub branch: String,
+    pub dirty_count: usize,
+    pub ahead_count: usize,
+    pub behind_count: usize,
+    pub has_remote: bool,
+    pub changed_files: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitActionResult {
+    pub ok: bool,
+    pub summary: String,
+}
+
+fn run_git(project_path: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    let dir = Path::new(project_path);
+    if !dir.is_dir() {
+        return Err(format!("Project directory does not exist: {}", project_path));
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(dir);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output()
+        .map_err(|e| format!("Failed to run git: {}", e))
+}
+
+#[tauri::command]
+pub async fn git_status_summary(project_path: String) -> Result<GitStatusSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let top = run_git(&project_path, &["rev-parse", "--is-inside-work-tree"])?;
+        if !top.status.success() {
+            return Ok(GitStatusSummary {
+                is_repo: false,
+                branch: String::new(),
+                dirty_count: 0,
+                ahead_count: 0,
+                behind_count: 0,
+                has_remote: false,
+                changed_files: Vec::new(),
+            });
+        }
+
+        let status_out = run_git(&project_path, &["status", "--porcelain=v2", "--branch"])?;
+        if !status_out.status.success() {
+            let err = String::from_utf8_lossy(&status_out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "Failed to read git status".to_string()
+            } else {
+                err
+            });
+        }
+
+        let text = String::from_utf8_lossy(&status_out.stdout);
+        let mut branch = String::from("HEAD");
+        let mut ahead_count = 0usize;
+        let mut behind_count = 0usize;
+        let mut has_remote = false;
+        let mut changed_files = Vec::new();
+        let mut dirty_count = 0usize;
+
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# branch.head ") {
+                branch = rest.trim().to_string();
+            } else if line.starts_with("# branch.upstream ") {
+                has_remote = true;
+            } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+                for part in rest.split_whitespace() {
+                    if let Some(n) = part.strip_prefix('+') {
+                        ahead_count = n.parse::<usize>().unwrap_or(0);
+                    } else if let Some(n) = part.strip_prefix('-') {
+                        behind_count = n.parse::<usize>().unwrap_or(0);
+                    }
+                }
+            } else if !line.starts_with('#') && !line.trim().is_empty() {
+                dirty_count += 1;
+                if changed_files.len() < 30 {
+                    // Porcelain v2: untracked lines start with "? <path>", renamed with "2 ...", ordinary with "1 ..."
+                    let file_path = if let Some(p) = line.strip_prefix("? ") {
+                        p.trim().to_string()
+                    } else if let Some(p) = line.strip_prefix("! ") {
+                        p.trim().to_string()
+                    } else {
+                        // Ordinary/changed: 8 space-separated fields, then path (or tab-separated for rename)
+                        let parts: Vec<&str> = line.splitn(9, ' ').collect();
+                        if parts.len() == 9 {
+                            parts[8].split('\t').next().unwrap_or("").trim().to_string()
+                        } else {
+                            line.trim().to_string()
+                        }
+                    };
+                    if !file_path.is_empty() {
+                        changed_files.push(file_path);
+                    }
+                }
+            }
+        }
+
+        if !has_remote {
+            if let Ok(rem) = run_git(&project_path, &["remote"]) {
+                if rem.status.success() {
+                    has_remote = !String::from_utf8_lossy(&rem.stdout).trim().is_empty();
+                }
+            }
+        }
+
+        Ok(GitStatusSummary {
+            is_repo: true,
+            branch,
+            dirty_count,
+            ahead_count,
+            behind_count,
+            has_remote,
+            changed_files,
+        })
+    })
+    .await
+    .map_err(|e| format!("Git status task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn git_commit_all(
+    project_path: String,
+    message: String,
+) -> Result<GitActionResult, String> {
+    let trimmed = message.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Commit message cannot be empty.".to_string());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let add_out = run_git(&project_path, &["add", "-A"])?;
+        if !add_out.status.success() {
+            let err = String::from_utf8_lossy(&add_out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "git add failed".to_string()
+            } else {
+                err
+            });
+        }
+
+        let commit_out = run_git(&project_path, &["commit", "-m", &trimmed])?;
+        let stdout = String::from_utf8_lossy(&commit_out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&commit_out.stderr).trim().to_string();
+        if !commit_out.status.success() {
+            let msg = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(if msg.is_empty() {
+                "git commit failed".to_string()
+            } else {
+                msg
+            });
+        }
+
+        let summary = stdout
+            .lines()
+            .next()
+            .unwrap_or("Committed changes")
+            .to_string();
+        Ok(GitActionResult { ok: true, summary })
+    })
+    .await
+    .map_err(|e| format!("Git commit task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn git_push(project_path: String) -> Result<GitActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let push_out = run_git(&project_path, &["push"])?;
+        if push_out.status.success() {
+            let stderr = String::from_utf8_lossy(&push_out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&push_out.stdout).trim().to_string();
+            let summary = if !stderr.is_empty() {
+                stderr.lines().last().unwrap_or("Pushed").to_string()
+            } else if !stdout.is_empty() {
+                stdout.lines().last().unwrap_or("Pushed").to_string()
+            } else {
+                "Pushed to remote".to_string()
+            };
+            return Ok(GitActionResult { ok: true, summary });
+        }
+
+        let stderr = String::from_utf8_lossy(&push_out.stderr).trim().to_string();
+        if stderr.contains("has no upstream branch") {
+            let branch_out = run_git(&project_path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+            let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
+            if !branch.is_empty() && branch != "HEAD" {
+                let upstream_out =
+                    run_git(&project_path, &["push", "--set-upstream", "origin", &branch])?;
+                if upstream_out.status.success() {
+                    return Ok(GitActionResult {
+                        ok: true,
+                        summary: format!("Pushed & set upstream origin/{}", branch),
+                    });
+                }
+                let u_err = String::from_utf8_lossy(&upstream_out.stderr)
+                    .trim()
+                    .to_string();
+                return Err(if u_err.is_empty() {
+                    "git push failed".to_string()
+                } else {
+                    u_err
+                });
+            }
+        }
+
+        Err(if stderr.is_empty() {
+            "git push failed".to_string()
+        } else {
+            stderr
+        })
+    })
+    .await
+    .map_err(|e| format!("Git push task failed: {}", e))?
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push_str("\n...[truncated]");
+    out
+}
+
+fn clean_generated_commit_msg(raw: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty() && !l.starts_with("```"))
+        .unwrap_or("")
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .trim();
+    if first_line.chars().count() > 100 {
+        first_line.chars().take(100).collect()
+    } else {
+        first_line.to_string()
+    }
+}
+
+#[tauri::command]
+pub async fn git_generate_commit_message(
+    project_path: String,
+    preferred_harness: Option<String>,
+    task_hint: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let status_out = run_git(&project_path, &["status", "--short"])?;
+        let status_text = String::from_utf8_lossy(&status_out.stdout).trim().to_string();
+        if status_text.is_empty() {
+            return Err("No uncommitted changes to summarize.".to_string());
+        }
+
+        let diff_stat = run_git(&project_path, &["diff", "HEAD", "--stat"])
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+
+        let diff_body = run_git(&project_path, &["diff", "HEAD"])
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                run_git(&project_path, &["diff"])
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default()
+            });
+
+        let mut prompt = String::from(
+            "Write a single-line git commit message (<= 72 chars, imperative mood, no quotes or markdown) for these changes.\n",
+        );
+        if let Some(hint) = task_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            prompt.push_str(&format!("Task context: {}\n", truncate_chars(hint, 140)));
+        }
+        prompt.push_str(&format!("\nChanged files:\n{}\n", truncate_chars(&status_text, 800)));
+        if !diff_stat.is_empty() {
+            prompt.push_str(&format!("\nDiff stat:\n{}\n", truncate_chars(&diff_stat, 600)));
+        }
+        if !diff_body.is_empty() {
+            prompt.push_str(&format!("\nDiff:\n{}\n", truncate_chars(&diff_body, 2200)));
+        }
+
+        let prefer = preferred_harness.unwrap_or_default();
+        let use_claude = if prefer == "agy" && has_cli("agy") {
+            false
+        } else if has_cli("claude") {
+            true
+        } else if has_cli("agy") {
+            false
+        } else {
+            return Err("No supported CLI (claude or agy) found to generate commit summary.".to_string());
+        };
+
+        let dir = Path::new(&project_path);
+        let raw = if use_claude {
+            run_quick_command_in_dir(
+                "claude",
+                &[
+                    "-p".to_string(),
+                    prompt,
+                    "--model".to_string(),
+                    "haiku".to_string(),
+                    "--tools".to_string(),
+                    String::new(),
+                    "--output-format".to_string(),
+                    "text".to_string(),
+                    "--no-session-persistence".to_string(),
+                ],
+                dir,
+            )?
+        } else {
+            run_quick_command_in_dir(
+                "agy",
+                &[
+                    "-p".to_string(),
+                    prompt,
+                    "--model".to_string(),
+                    "gemini-helium-low".to_string(),
+                    "--output-format".to_string(),
+                    "text".to_string(),
+                ],
+                dir,
+            )?
+        };
+
+        let cleaned = clean_generated_commit_msg(&raw);
+        if cleaned.is_empty() {
+            Err("CLI returned an empty commit message.".to_string())
+        } else {
+            Ok(cleaned)
+        }
+    })
+    .await
+    .map_err(|e| format!("Commit summary task failed: {}", e))?
+}

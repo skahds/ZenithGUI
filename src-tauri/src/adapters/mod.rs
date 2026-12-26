@@ -729,10 +729,17 @@ pub fn spawn_stream_run(
     Ok(())
 }
 
-pub fn run_quick_command(binary: &str, args: &[String]) -> Result<String, String> {
+pub fn has_cli(binary: &str) -> bool {
+    resolve_cli(binary).is_some()
+}
+
+pub fn run_quick_command_in_dir(
+    binary: &str,
+    args: &[String],
+    cwd: &Path,
+) -> Result<String, String> {
     let exe = resolve_cli(binary).ok_or_else(|| format!("CLI '{}' not found.", binary))?;
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let output = build_command(&exe, args, &cwd)
+    let output = build_command(&exe, args, cwd)
         .output()
         .map_err(|e| format!("Failed to run '{}': {}", binary, e))?;
 
@@ -743,6 +750,11 @@ pub fn run_quick_command(binary: &str, args: &[String]) -> Result<String, String
     } else {
         Err(if !stderr.is_empty() { stderr } else { stdout })
     }
+}
+
+pub fn run_quick_command(binary: &str, args: &[String]) -> Result<String, String> {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    run_quick_command_in_dir(binary, args, &cwd)
 }
 
 pub fn list_harness_models(harness: &str) -> Result<Vec<ModelOption>, String> {

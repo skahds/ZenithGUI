@@ -8,6 +8,8 @@ import type { FilePreviewData, FilePreviewTarget, Project } from "../types";
 interface FilePreviewPaneProps {
   project: Project | null;
   target: FilePreviewTarget | null;
+  width?: number;
+  isResizing?: boolean;
   onClose: () => void;
 }
 
@@ -20,6 +22,8 @@ function formatBytes(bytes: number): string {
 export function FilePreviewPane({
   project,
   target,
+  width,
+  isResizing,
   onClose,
 }: FilePreviewPaneProps) {
   const [data, setData] = useState<FilePreviewData | null>(null);
@@ -86,7 +90,11 @@ export function FilePreviewPane({
   }
 
   return (
-    <section className="preview-pane" aria-label="File preview">
+    <section
+      className={`preview-pane ${isResizing ? "resizing" : ""}`}
+      style={width ? { width, minWidth: width, maxWidth: width } : undefined}
+      aria-label="File preview"
+    >
       <div className="preview-header">
         <div className="preview-title-wrap" title={displayPath}>
           <FileTypeIcon name={fileName} ext={fileExt} isDir={false} size={15} />

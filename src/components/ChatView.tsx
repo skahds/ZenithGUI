@@ -16,7 +16,8 @@ import {
 } from "../types";
 import { DecoratedAgentBadge, UiIcons } from "../icons";
 import { makeId } from "../store";
-import { saveClipboardAttachment } from "../cliAdapter";
+import { readFilePreview, saveClipboardAttachment } from "../cliAdapter";
+import { GitActions } from "./GitActions";
 import { ModelPicker } from "./ModelPicker";
 
 interface ChatViewProps {
@@ -433,14 +434,158 @@ function parseUserMessageContent(content: string): {
   };
 }
 
+const IMAGE_THUMB_CACHE = new Map<string, string>();
+const IMAGE_THUMB_IN_FLIGHT = new Map<string, Promise<string | null>>();
+
+function loadImageThumbnail(projectPath: string, filePath: string): Promise<string | null> {
+  const key = `${projectPath}::${filePath}`;
+  const cached = IMAGE_THUMB_CACHE.get(key);
+  if (cached) return Promise.resolve(cached);
+
+  const pending = IMAGE_THUMB_IN_FLIGHT.get(key);
+  if (pending) return pending;
+
+  const job = readFilePreview(projectPath, filePath)
+    .then(
+      (res) =>
+        new Promise<string | null>((resolve) => {
+          if (res.kind !== "image" || !res.content) {
+            resolve(null);
+            return;
+          }
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const size = 56;
+              const canvas = document.createElement("canvas");
+              canvas.width = size;
+              canvas.height = size;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) {
+                resolve(null);
+                return;
+              }
+              const scale = Math.max(size / img.naturalWidth, size / img.naturalHeight);
+              const w = img.naturalWidth * scale;
+              const h = img.naturalHeight * scale;
+              ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+              const thumb = canvas.toDataURL("image/webp", 0.72);
+              if (IMAGE_THUMB_CACHE.size >= 200) {
+                const firstKey = IMAGE_THUMB_CACHE.keys().next().value;
+                if (firstKey !== undefined) IMAGE_THUMB_CACHE.delete(firstKey);
+              }
+              IMAGE_THUMB_CACHE.set(key, thumb);
+              resolve(thumb);
+            } catch {
+              resolve(null);
+            }
+          };
+          img.onerror = () => resolve(null);
+          img.src = res.content;
+        })
+    )
+    .catch(() => null)
+    .finally(() => {
+      IMAGE_THUMB_IN_FLIGHT.delete(key);
+    });
+
+  IMAGE_THUMB_IN_FLIGHT.set(key, job);
+  return job;
+}
+
+function UserImageThumb({
+  projectPath,
+  filePath,
+  name,
+}: {
+  projectPath: string;
+  filePath: string;
+  name: string;
+}) {
+  const key = `${projectPath}::${filePath}`;
+  const [thumb, setThumb] = useState<string | null>(() => IMAGE_THUMB_CACHE.get(key) ?? null);
+  const holderRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    const cached = IMAGE_THUMB_CACHE.get(key);
+    if (cached) {
+      setThumb(cached);
+      return;
+    }
+    setThumb(null);
+    const el = holderRef.current;
+    if (!el) return;
+
+    let cancelled = false;
+    const startLoad = () => {
+      void loadImageThumbnail(projectPath, filePath).then((url) => {
+        if (!cancelled && url) setThumb(url);
+      });
+    };
+
+    if (typeof IntersectionObserver === "undefined") {
+      startLoad();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          observer.disconnect();
+          startLoad();
+        }
+      },
+      { rootMargin: "120px" }
+    );
+    observer.observe(el);
+
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+    };
+  }, [key, projectPath, filePath]);
+
+  return (
+    <span ref={holderRef} className="user-attachment-thumb-wrap">
+      {thumb ? (
+        <img
+          src={thumb}
+          alt={name}
+          className="user-attachment-thumb"
+          decoding="async"
+        />
+      ) : (
+        <svg
+          width="15"
+          height="15"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <rect x="3" y="3" width="18" height="18" rx="2" />
+          <circle cx="8.5" cy="8.5" r="1.5" />
+          <path d="M21 15l-5-5L5 21" />
+        </svg>
+      )}
+    </span>
+  );
+}
+
 function MessageBubble({
   message,
   tab,
+  projectPath,
   onRespondPermission,
   onOpenFile,
 }: {
   message: ChatMessage;
   tab: TabSession;
+  projectPath: string;
   onRespondPermission: (
     requestId: string,
     decision: "allow" | "always_allow" | "deny"
@@ -464,20 +609,11 @@ function MessageBubble({
                   onClick={() => onOpenFile?.({ path: att.path })}
                 >
                   {att.kind === "image" ? (
-                    <svg
-                      width="15"
-                      height="15"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.9"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <rect x="3" y="3" width="18" height="18" rx="2" />
-                      <circle cx="8.5" cy="8.5" r="1.5" />
-                      <path d="M21 15l-5-5L5 21" />
-                    </svg>
+                    <UserImageThumb
+                      projectPath={projectPath}
+                      filePath={att.path}
+                      name={att.name}
+                    />
                   ) : (
                     <svg
                       width="14"
@@ -593,6 +729,7 @@ export function ChatView({
   const [dragOver, setDragOver] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [findOpen, setFindOpen] = useState(false);
+  const [sessionIdExpanded, setSessionIdExpanded] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findMatchIdx, setFindMatchIdx] = useState(0);
   const [findMatchCount, setFindMatchCount] = useState(0);
@@ -810,6 +947,12 @@ export function ChatView({
           <span className="cwd-path">{project.path}</span>
         </button>
         <div className="subbar-meta">
+          <GitActions
+            projectPath={project.path}
+            sessionStatus={tab.status}
+            harness={tab.harness}
+            taskHint={tab.title}
+          />
           <span className={`status-pill status-${tab.status}`}>
             <span className="status-dot" />
             {tab.status === "running"
@@ -821,9 +964,20 @@ export function ChatView({
                   : "Ready"}
           </span>
           {tab.cliSessionId && (
-            <span className="session-id-chip" title="CLI Session ID">
-              {tab.cliSessionId}
-            </span>
+            <button
+              type="button"
+              className={`session-id-chip ${sessionIdExpanded ? "is-expanded" : "is-collapsed"}`}
+              title={
+                sessionIdExpanded
+                  ? `CLI Session ID: ${tab.cliSessionId} (click to collapse)`
+                  : `CLI Session ID: ${tab.cliSessionId} (click to expand)`
+              }
+              onClick={() => setSessionIdExpanded((v) => !v)}
+            >
+              {sessionIdExpanded
+                ? tab.cliSessionId
+                : `${tab.cliSessionId.slice(0, 8)}…`}
+            </button>
           )}
         </div>
       </div>
@@ -919,6 +1073,7 @@ export function ChatView({
               key={msg.id}
               message={msg}
               tab={tab}
+              projectPath={project.path}
               onRespondPermission={(reqId, decision) =>
                 onRespondPermission(msg.id, reqId, decision)
               }

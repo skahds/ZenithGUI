@@ -6,6 +6,8 @@ import type {
   DirEntryItem,
   DiscoveredProject,
   FilePreviewData,
+  GitActionResult,
+  GitStatusSummary,
   HarnessAvailability,
   HarnessKind,
   LocalUpdateInfo,
@@ -156,6 +158,49 @@ export async function checkLocalUpdate(): Promise<LocalUpdateInfo | null> {
   } catch {
     return null;
   }
+}
+
+export async function fetchGitStatus(
+  projectPath: string
+): Promise<GitStatusSummary | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<GitStatusSummary>("git_status_summary", { projectPath });
+  } catch {
+    return null;
+  }
+}
+
+export async function commitAllGit(
+  projectPath: string,
+  message: string
+): Promise<GitActionResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Git actions require the Tauri desktop runtime.");
+  }
+  return invoke<GitActionResult>("git_commit_all", { projectPath, message });
+}
+
+export async function pushGit(projectPath: string): Promise<GitActionResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Git actions require the Tauri desktop runtime.");
+  }
+  return invoke<GitActionResult>("git_push", { projectPath });
+}
+
+export async function generateCommitMessage(
+  projectPath: string,
+  preferredHarness?: HarnessKind,
+  taskHint?: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("AI commit summary requires the Tauri desktop runtime.");
+  }
+  return invoke<string>("git_generate_commit_message", {
+    projectPath,
+    preferredHarness: preferredHarness ?? null,
+    taskHint: taskHint ?? null,
+  });
 }
 
 export async function runLocalUpdate(): Promise<void> {
@@ -406,6 +451,19 @@ export async function readFilePreview(
     throw new Error("File preview requires the ZenithGUI desktop app.");
   }
   return invoke<FilePreviewData>("read_file_preview", {
+    projectPath,
+    filePath,
+  });
+}
+
+export async function revealInExplorer(
+  projectPath: string,
+  filePath: string
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("Opening File Explorer requires the ZenithGUI desktop app.");
+  }
+  await invoke("reveal_in_explorer", {
     projectPath,
     filePath,
   });

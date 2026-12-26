@@ -2,17 +2,24 @@ import { useCallback, useEffect, useState } from "react";
 import { listProjectDir } from "../cliAdapter";
 import { FileTypeIcon } from "../fileIcons";
 import { UiIcons } from "../icons";
+import {
+  normalizePathKey,
+  toProjectRelativePath,
+  type PeerFileBadge,
+} from "../sessionAwareness";
 import type { DirEntryItem, FilePreviewTarget, Project } from "../types";
 
 interface FileTreeSidebarProps {
   project: Project | null;
   selectedPath: string | null;
+  peerBadges?: Record<string, PeerFileBadge[]>;
   onSelectFile: (target: FilePreviewTarget) => void;
 }
 
 export function FileTreeSidebar({
   project,
   selectedPath,
+  peerBadges,
   onSelectFile,
 }: FileTreeSidebarProps) {
   const [childrenByDir, setChildrenByDir] = useState<Record<string, DirEntryItem[]>>({});
@@ -89,13 +96,24 @@ export function FileTreeSidebar({
     return items.map((item) => {
       const isOpen = Boolean(expanded[item.path]);
       const isSelected = !item.isDir && selectedPath === item.path;
+      const relKey =
+        !item.isDir && project && peerBadges
+          ? normalizePathKey(toProjectRelativePath(item.path, project.path))
+          : "";
+      const filePeers = relKey && peerBadges ? peerBadges[relKey] : undefined;
       return (
         <div key={item.path}>
           <button
             type="button"
             className={`tree-row ${isSelected ? "is-selected" : ""}`}
             style={{ paddingLeft: 8 + depth * 14 }}
-            title={item.path}
+            title={
+              filePeers && filePeers.length > 0
+                ? `${item.path}\n${filePeers
+                    .map((p) => `${p.mode === "write" ? "Editing" : "Reading"}: ${p.tabTitle}`)
+                    .join("\n")}`
+                : item.path
+            }
             onClick={() => {
               if (item.isDir) {
                 handleToggleDir(item.path);
@@ -117,6 +135,17 @@ export function FileTreeSidebar({
               />
             </span>
             <span className="tree-name">{item.name}</span>
+            {filePeers && filePeers.length > 0 && (
+              <span className="tree-peer-dots" aria-hidden="true">
+                {filePeers.slice(0, 3).map((peer) => (
+                  <span
+                    key={peer.tabId}
+                    className={`tree-peer-dot ${peer.mode === "write" ? "is-write" : "is-read"} ${peer.isRunning ? "is-running" : ""}`}
+                    style={{ backgroundColor: peer.color }}
+                  />
+                ))}
+              </span>
+            )}
           </button>
           {item.isDir && isOpen && renderEntries(item.path, depth + 1)}
         </div>

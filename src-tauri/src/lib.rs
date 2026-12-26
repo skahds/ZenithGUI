@@ -1,5 +1,6 @@
 mod adapters;
 mod files;
+mod git;
 
 use adapters::{
     agy, claude, detect_harnesses as detect_harnesses_impl,
@@ -825,7 +826,12 @@ pub fn run() {
             check_local_update,
             run_local_update,
             files::list_project_dir,
-            files::read_file_preview
+            files::read_file_preview,
+            files::reveal_in_explorer,
+            git::git_status_summary,
+            git::git_commit_all,
+            git::git_push,
+            git::git_generate_commit_message
         ])
         .build(tauri::generate_context!())
         .expect("error while building ZenithGUI");

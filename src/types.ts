@@ -273,3 +273,18 @@ export interface FilePreviewTarget {
   lineStart?: number;
   lineEnd?: number;
 }
+
+export interface GitStatusSummary {
+  isRepo: boolean;
+  branch: string;
+  dirtyCount: number;
+  aheadCount: number;
+  behindCount: number;
+  hasRemote: boolean;
+  changedFiles: string[];
+}
+
+export interface GitActionResult {
+  ok: boolean;
+  summary: string;
+}
