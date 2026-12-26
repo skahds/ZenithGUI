@@ -18,7 +18,7 @@ import {
 import { DecoratedAgentBadge, UiIcons } from "../icons";
 import { makeId } from "../store";
 import { isTauriRuntime } from "../platform";
-import { readFilePreview, saveClipboardAttachment } from "../cliAdapter";
+import { saveClipboardAttachment } from "../cliAdapter";
 import { GitActions } from "./GitActions";
 import { ModelPicker } from "./ModelPicker";
 
@@ -361,7 +361,7 @@ const ThinkingCard = memo(function ThinkingCard({
       </div>
     </div>
   );
-}
+});
 
 const PermissionCard = memo(function PermissionCard({
   item,

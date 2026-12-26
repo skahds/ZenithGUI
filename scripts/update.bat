@@ -9,9 +9,59 @@ cd /d "%REPO_ROOT%"
 
 set "RELAUNCH=0"
 set "SKIP_BUILD=0"
+set "FAST_SWAP=0"
 for %%A in (%*) do (
     if /i "%%~A"=="--relaunch" set "RELAUNCH=1"
     if /i "%%~A"=="--skip-build" set "SKIP_BUILD=1"
+    if /i "%%~A"=="--fast" set "FAST_SWAP=1"
+)
+
+if "%FAST_SWAP%"=="1" (
+    if "%SKIP_BUILD%"=="0" (
+        echo.
+        echo [1/3] Fast-building ZenithGUI ^(no NSIS bundle^) in %REPO_ROOT% ...
+        call npm run tauri build -- --no-bundle
+        if errorlevel 1 (
+            echo.
+            echo [ERROR] Build failed. Press any key to close.
+            pause >nul
+            exit /b 1
+        )
+    ) else (
+        echo.
+        echo [1/3] Skipping build ^(--skip-build^).
+    )
+    set "RELEASE_EXE=%REPO_ROOT%\src-tauri\target\release\local-gui-harness.exe"
+    if not exist "!RELEASE_EXE!" (
+        echo.
+        echo [ERROR] Could not find !RELEASE_EXE!
+        pause >nul
+        exit /b 1
+    )
+    echo.
+    echo [2/3] Closing running ZenithGUI ^(if open^)...
+    call :kill_and_wait
+
+    set "INSTALL_DIR="
+    if exist "%LOCALAPPDATA%\ZenithGUI\local-gui-harness.exe" set "INSTALL_DIR=%LOCALAPPDATA%\ZenithGUI"
+    if not defined INSTALL_DIR if exist "%ProgramFiles%\ZenithGUI\local-gui-harness.exe" set "INSTALL_DIR=%ProgramFiles%\ZenithGUI"
+    if not defined INSTALL_DIR if exist "%LOCALAPPDATA%\Local GUI Harness\local-gui-harness.exe" set "INSTALL_DIR=%LOCALAPPDATA%\Local GUI Harness"
+    if not defined INSTALL_DIR if exist "%ProgramFiles%\Local GUI Harness\local-gui-harness.exe" set "INSTALL_DIR=%ProgramFiles%\Local GUI Harness"
+
+    if not defined INSTALL_DIR (
+        echo [WARN] No existing install found; falling back to full NSIS installer.
+        set "FAST_SWAP=0"
+    ) else (
+        echo.
+        echo [3/3] Swapping executable into !INSTALL_DIR! ...
+        copy /Y "!RELEASE_EXE!" "!INSTALL_DIR!\local-gui-harness.exe" >nul
+        if errorlevel 1 (
+            echo [ERROR] Failed to copy executable to !INSTALL_DIR!.
+            pause >nul
+            exit /b 1
+        )
+        goto install_ok
+    )
 )
 
 if "%SKIP_BUILD%"=="0" (
