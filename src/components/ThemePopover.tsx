@@ -150,7 +150,7 @@ export function ThemePopover({
         </select>
         {catalog.backgrounds.length === 0 && (
           <div className="theme-hint">
-            Drop images or loops into <code>backgrounds\</code> to use them here.
+            Add images to <code>backgrounds\</code>
           </div>
         )}
         {settings.backgroundPath && (

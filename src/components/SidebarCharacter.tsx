@@ -23,16 +23,19 @@ export function SidebarCharacter({
   const prevStatusRef = useRef<SessionStatus>(status);
   const idleSinceRef = useRef<number>(Date.now());
 
+  const hasCharacter = Boolean(character && isTauriRuntime());
+
   useEffect(() => {
     const el = slotRef.current;
-    if (!el) return;
+    if (!el || !hasCharacter) return;
+    setSlotHeight(el.getBoundingClientRect().height);
     const ro = new ResizeObserver((entries) => {
       const h = entries[0]?.contentRect.height ?? 0;
       setSlotHeight(h);
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [hasCharacter]);
 
   useEffect(() => {
     const prev = prevStatusRef.current;

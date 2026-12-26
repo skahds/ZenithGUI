@@ -226,10 +226,12 @@ export function HistoryPopover({
                   <div className="history-item-body">
                     <div className="history-item-title">{rec.tab.title}</div>
                     <div className="history-item-meta">
-                      <span>{HARNESS_META[rec.tab.harness].shortLabel}</span>
+                      <span className="history-item-date">
+                        {formatRelativeTime(rec.closedAt)}
+                      </span>
+                      <span>· {HARNESS_META[rec.tab.harness].shortLabel}</span>
                       {projName && <span>· {projName}</span>}
                       <span>· {msgCount} msg{msgCount === 1 ? "" : "s"}</span>
-                      <span>· {formatRelativeTime(rec.closedAt)}</span>
                     </div>
                   </div>
                   <button
@@ -270,11 +272,15 @@ export function HistoryPopover({
                 }}
               >
                 <div className="history-item-body">
-                  <div className="history-item-title">{item.title}</div>
+                  <div className="history-item-title" title={item.title}>
+                    {item.title}
+                  </div>
                   <div className="history-item-meta">
-                    <span>{item.harness === "claude" ? "Claude" : "agy"}</span>
+                    <span className="history-item-date">
+                      {formatRelativeTime(item.updatedAt, item.ageLabel)}
+                    </span>
+                    <span>· {item.harness === "claude" ? "Claude" : "agy"}</span>
                     {folderName && <span>· {folderName}</span>}
-                    <span>· {formatRelativeTime(item.updatedAt, item.ageLabel)}</span>
                   </div>
                 </div>
               </div>

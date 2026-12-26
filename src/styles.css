@@ -2475,12 +2475,22 @@ code {
 .history-item-meta {
   display: flex;
   flex-wrap: nowrap;
-  gap: 4px;
+  align-items: center;
+  gap: 5px;
   font-size: 10.5px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.history-item-date {
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
+  flex-shrink: 0;
 }
 
 .history-item-remove {

@@ -314,6 +314,48 @@ fn looks_like_uuid(token: &str) -> bool {
             .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
+fn is_date_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_time_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    (b.len() == 5 || b.len() == 8)
+        && b[2] == b':'
+        && b[..2].iter().all(u8::is_ascii_digit)
+        && b[3..5].iter().all(u8::is_ascii_digit)
+        && (b.len() == 5 || (b[5] == b':' && b[6..8].iter().all(u8::is_ascii_digit)))
+}
+
+fn is_numeric_size_token(tok: &str) -> bool {
+    let tl = tok.to_ascii_lowercase();
+    if tl.ends_with("mb") || tl.ends_with("kb") || tl.ends_with("gb") {
+        let num = &tl[..tl.len() - 2];
+        return !num.is_empty() && num.chars().all(|c| c.is_ascii_digit() || c == '.');
+    }
+    if tl.ends_with('b') && tl.len() > 1 {
+        let num = &tl[..tl.len() - 1];
+        return num.chars().all(|c| c.is_ascii_digit() || c == '.');
+    }
+    // Plain numeric column like "480.0" or "3.2"
+    !tl.is_empty()
+        && tl.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && tl.contains('.')
+}
+
+fn is_status_token(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "idle" | "running" | "active" | "waiting" | "done" | "error" | "paused" | "completed"
+    )
+}
+
 pub fn parse_agy_conversations_output(output: &str, now_ms: u64) -> Vec<PastConversation> {
     let mut items = Vec::new();
     let mut order_idx: u64 = 0;
@@ -328,59 +370,76 @@ pub fn parse_agy_conversations_output(output: &str, now_ms: u64) -> Vec<PastConv
             continue;
         }
 
-        // Support tab-separated or multi-space table lines containing a UUID.
-        let cols: Vec<&str> = if trimmed.contains('\t') {
-            trimmed.split('\t').map(str::trim).filter(|s| !s.is_empty()).collect()
-        } else {
-            trimmed.split_whitespace().collect()
-        };
+        // Split into whitespace tokens so we handle both fixed-width table and TSV rows.
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
 
         let Some(uuid_pos) = cols.iter().position(|c| looks_like_uuid(c)) else {
             continue;
         };
         let id = cols[uuid_pos].to_string();
 
-        // Collect remaining columns after/before UUID as metadata or title.
-        let rest: Vec<&str> = if trimmed.contains('\t') {
-            cols.iter()
-                .enumerate()
-                .filter(|(i, _)| *i != uuid_pos)
-                .map(|(_, s)| *s)
-                .collect()
-        } else {
+        // Collect all tokens after the UUID first (standard table layout: ID SIZE DATE TIME STATUS TITLE...).
+        let rest: Vec<&str> = if uuid_pos + 1 < cols.len() {
             cols[uuid_pos + 1..].to_vec()
+        } else {
+            cols[..uuid_pos].to_vec()
         };
 
+        let mut i = 0usize;
+        let mut date_part: Option<&str> = None;
+        let mut time_part: Option<&str> = None;
         let mut age_label: Option<String> = None;
-        let mut title_parts: Vec<&str> = Vec::new();
-        for tok in rest {
-            let tl = tok.to_ascii_lowercase();
-            if age_label.is_none()
-                && (tl == "ago"
-                    || tl.ends_with("mb")
-                    || tl.ends_with("kb")
-                    || tl.ends_with("gb")
-                    || (tl.ends_with('b') && tl[..tl.len() - 1].chars().all(|c| c.is_ascii_digit())))
-            {
-                if tl == "ago" {
-                    if let Some(prev) = title_parts.pop() {
-                        age_label = Some(format!("{} ago", prev));
-                    }
-                    continue;
-                }
+
+        // Parse leading structured columns (size, date, time, relative age, status) before the title.
+        while i < rest.len() {
+            let tok = rest[i];
+            if is_numeric_size_token(tok) {
+                i += 1;
                 continue;
             }
-            title_parts.push(tok);
+            if date_part.is_none() && is_date_token(tok) {
+                date_part = Some(tok);
+                i += 1;
+                continue;
+            }
+            if time_part.is_none() && is_time_token(tok) {
+                time_part = Some(tok);
+                i += 1;
+                continue;
+            }
+            if is_status_token(tok) {
+                i += 1;
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("ago") {
+                i += 1;
+                continue;
+            }
+            if i + 1 < rest.len() && rest[i + 1].eq_ignore_ascii_case("ago") {
+                age_label = Some(format!("{} ago", tok));
+                i += 2;
+                continue;
+            }
+            break;
         }
 
-        let title_raw = title_parts.join(" ");
+        if age_label.is_none() {
+            age_label = match (date_part, time_part) {
+                (Some(d), Some(t)) => Some(format!("{} {}", d, t)),
+                (Some(d), None) => Some(d.to_string()),
+                (None, Some(t)) => Some(t.to_string()),
+                (None, None) => None,
+            };
+        }
+
+        let title_raw = rest[i..].join(" ");
         let title = if title_raw.trim().is_empty() {
             format!("agy {}", &id[..id.len().min(8)])
         } else {
-            truncate_title(&title_raw, 64)
+            truncate_title(&title_raw, 80)
         };
 
-        // Preserve CLI sort order when exact timestamps aren't provided.
+        // Preserve CLI sort order when exact timestamps aren't parsed.
         let synthetic_ts = now_ms.saturating_sub(order_idx);
         order_idx += 1;
 
@@ -556,13 +615,16 @@ mod tests {
         let sample = "\
 ID\tSIZE\tAGE\tTITLE
 12345678-1234-1234-1234-1234567890ab\t12KB\t2h ago\tFix sidebar layout
-abcdef01-2345-6789-abcd-ef0123456789\t4KB\t1d ago\tRefactor themes
+abcdef01-2345-6789-abcd-ef0123456789\t480.0\t2026-12-26 19:01\tidle\tReply with JSON
 ";
         let items = parse_agy_conversations_output(sample, 1_000_000);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, "12345678-1234-1234-1234-1234567890ab");
-        assert!(items[0].title.contains("Fix sidebar layout"));
+        assert_eq!(items[0].title, "Fix sidebar layout");
+        assert_eq!(items[0].age_label.as_deref(), Some("2h ago"));
         assert_eq!(items[1].id, "abcdef01-2345-6789-abcd-ef0123456789");
+        assert_eq!(items[1].title, "Reply with JSON");
+        assert_eq!(items[1].age_label.as_deref(), Some("2026-12-26 19:01"));
     }
 
     #[test]
