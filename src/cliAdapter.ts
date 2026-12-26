@@ -1,0 +1,373 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { isTauriRuntime } from "./platform";
+import type {
+  ApprovalMode,
+  DiscoveredProject,
+  HarnessAvailability,
+  HarnessKind,
+  LocalUpdateInfo,
+  ModelOption,
+  NormalizedEvent,
+  Project,
+  RemoteControlStatus,
+} from "./types";
+
+interface CliEventPayload {
+  tabId: string;
+  runId: string;
+  event: NormalizedEvent;
+}
+
+interface StartRunResult {
+  runId: string;
+}
+
+export async function detectHarnesses(): Promise<HarnessAvailability[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        harness: "mock",
+        available: true,
+        path: "builtin",
+        note: "Simulated JSONL stream (browser preview)",
+      },
+      {
+        harness: "agy",
+        available: false,
+        path: null,
+        note: "Run inside Tauri desktop app to invoke agy",
+      },
+      {
+        harness: "claude",
+        available: false,
+        path: null,
+        note: "Run inside Tauri desktop app to invoke claude",
+      },
+      {
+        harness: "codex",
+        available: false,
+        path: null,
+        note: "Future pluggable adapter",
+      },
+    ];
+  }
+  return invoke<HarnessAvailability[]>("detect_harnesses");
+}
+
+export async function fetchHarnessModels(
+  harness: HarnessKind
+): Promise<ModelOption[] | null> {
+  if (!isTauriRuntime() || (harness !== "agy" && harness !== "claude")) return null;
+  try {
+    const models = await invoke<ModelOption[]>("list_harness_models", { harness });
+    return Array.isArray(models) && models.length > 0 ? models : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchHarnessAccountUsage(
+  harness: HarnessKind
+): Promise<string | null> {
+  if (!isTauriRuntime() || (harness !== "agy" && harness !== "claude")) {
+    return null;
+  }
+  try {
+    return await invoke<string>("get_harness_usage", { harness });
+  } catch {
+    return null;
+  }
+}
+
+export async function respondPermission(opts: {
+  tabId: string;
+  harness: HarnessKind;
+  requestId: string;
+  decision: "allow" | "always_allow" | "deny";
+  input: Record<string, unknown>;
+}): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("respond_permission", {
+    tabId: opts.tabId,
+    harness: opts.harness,
+    requestId: opts.requestId,
+    decision: opts.decision,
+    input: opts.input,
+  });
+}
+
+export async function cancelCliRun(tabId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<boolean>("cancel_cli_run", { tabId });
+  } catch {
+    // ignore cancel failures when process already exited
+  }
+}
+
+export async function fetchRemoteControlStatus(): Promise<
+  RemoteControlStatus[]
+> {
+  if (!isTauriRuntime()) {
+    return [
+      { harness: "agy", running: false, pid: null, lastLine: null, error: null },
+      { harness: "claude", running: false, pid: null, lastLine: null, error: null },
+    ];
+  }
+  return invoke<RemoteControlStatus[]>("get_remote_control_status");
+}
+
+export async function startRemoteControl(
+  harness: HarnessKind,
+  projectPath?: string | null
+): Promise<RemoteControlStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("Remote Control requires the Tauri desktop runtime.");
+  }
+  return invoke<RemoteControlStatus>("start_remote_control", {
+    harness,
+    projectPath: projectPath ?? null,
+  });
+}
+
+export async function stopRemoteControl(harness: HarnessKind): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("stop_remote_control", { harness });
+}
+
+export async function checkLocalUpdate(): Promise<LocalUpdateInfo | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<LocalUpdateInfo>("check_local_update");
+  } catch {
+    return null;
+  }
+}
+
+export async function runLocalUpdate(): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("Local updater requires the Tauri desktop runtime.");
+  }
+  await invoke("run_local_update");
+}
+
+export async function discoverLocalProjects(): Promise<DiscoveredProject[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  try {
+    return await invoke<DiscoveredProject[]>("discover_local_projects");
+  } catch {
+    return [];
+  }
+}
+
+export async function runCliStream(opts: {
+  tabId: string;
+  project: Project;
+  harness: HarnessKind;
+  model: string;
+  prompt: string;
+  sessionId?: string;
+  approvalMode?: ApprovalMode;
+  allowedTools?: string;
+  signal: AbortSignal;
+  onEvent: (event: NormalizedEvent) => void;
+}): Promise<void> {
+  const {
+    tabId,
+    project,
+    harness,
+    model,
+    prompt,
+    sessionId,
+    approvalMode,
+    allowedTools,
+    signal,
+    onEvent,
+  } = opts;
+
+  if (!isTauriRuntime()) {
+    throw new Error(
+      `Real CLI adapter '${harness}' requires the Tauri desktop runtime.`
+    );
+  }
+
+  let unlisten: UnlistenFn | null = null;
+  let activeRunId: string | null = null;
+  let pendingEvents: CliEventPayload[] = [];
+  let settled = false;
+
+  const donePromise = new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+      pendingEvents = [];
+    };
+
+    const handlePayload = (payload: CliEventPayload) => {
+      if (settled) return;
+      onEvent(payload.event);
+      if (payload.event.type === "done") {
+        settled = true;
+        cleanup();
+        resolve();
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      void cancelCliRun(tabId);
+      cleanup();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    listen<CliEventPayload>("cli-event", (msg) => {
+      const payload = msg.payload;
+      if (!payload || payload.tabId !== tabId || settled) return;
+      if (!activeRunId) {
+        pendingEvents.push(payload);
+        return;
+      }
+      if (payload.runId !== activeRunId) return;
+      handlePayload(payload);
+    })
+      .then((fn) => {
+        unlisten = fn;
+        return invoke<StartRunResult>("start_cli_run", {
+          tabId,
+          harness,
+          model,
+          projectPath: project.path,
+          prompt,
+          sessionId: sessionId ?? null,
+          approvalMode: approvalMode ?? "ask",
+          allowedTools: allowedTools?.trim() ? allowedTools.trim() : null,
+        });
+      })
+      .then((res) => {
+        activeRunId = res.runId;
+        if (signal.aborted && !settled) {
+          onAbort();
+          return;
+        }
+        const buffered = pendingEvents.filter((p) => p.runId === activeRunId);
+        pendingEvents = [];
+        for (const payload of buffered) {
+          handlePayload(payload);
+          if (settled) break;
+        }
+      })
+      .catch((err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      });
+  });
+
+  await donePromise;
+}
+
+export async function runCliCompact(opts: {
+  tabId: string;
+  project: Project;
+  harness: HarnessKind;
+  model: string;
+  sessionId?: string;
+  signal: AbortSignal;
+  onEvent: (event: NormalizedEvent) => void;
+}): Promise<void> {
+  const { tabId, project, harness, model, sessionId, signal, onEvent } = opts;
+
+  if (!isTauriRuntime()) {
+    throw new Error(
+      `Real CLI compaction for '${harness}' requires the Tauri desktop runtime.`
+    );
+  }
+
+  let unlisten: UnlistenFn | null = null;
+  let activeRunId: string | null = null;
+  let pendingEvents: CliEventPayload[] = [];
+  let settled = false;
+
+  const donePromise = new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+      pendingEvents = [];
+    };
+
+    const handlePayload = (payload: CliEventPayload) => {
+      if (settled) return;
+      onEvent(payload.event);
+      if (payload.event.type === "done") {
+        settled = true;
+        cleanup();
+        resolve();
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      void cancelCliRun(tabId);
+      cleanup();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    listen<CliEventPayload>("cli-event", (msg) => {
+      const payload = msg.payload;
+      if (!payload || payload.tabId !== tabId || settled) return;
+      if (!activeRunId) {
+        pendingEvents.push(payload);
+        return;
+      }
+      if (payload.runId !== activeRunId) return;
+      handlePayload(payload);
+    })
+      .then((fn) => {
+        unlisten = fn;
+        return invoke<StartRunResult>("start_cli_compact", {
+          tabId,
+          harness,
+          model,
+          projectPath: project.path,
+          sessionId: sessionId ?? null,
+        });
+      })
+      .then((res) => {
+        activeRunId = res.runId;
+        if (signal.aborted && !settled) {
+          onAbort();
+          return;
+        }
+        const buffered = pendingEvents.filter((p) => p.runId === activeRunId);
+        pendingEvents = [];
+        for (const payload of buffered) {
+          handlePayload(payload);
+          if (settled) break;
+        }
+      })
+      .catch((err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      });
+  });
+
+  await donePromise;
+}

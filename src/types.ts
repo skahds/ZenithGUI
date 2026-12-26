@@ -1,0 +1,237 @@
+export type HarnessKind = "mock" | "agy" | "claude" | "codex";
+
+export type ApprovalMode = "ask" | "plan" | "auto_edit" | "auto" | "bypass";
+
+export const APPROVAL_MODE_META: Record<
+  ApprovalMode,
+  { label: string; shortLabel: string; description: string }
+> = {
+  ask: {
+    label: "Ask (Default)",
+    shortLabel: "Ask",
+    description: "Prompt before edits or shell commands",
+  },
+  plan: {
+    label: "Plan Only",
+    shortLabel: "Plan",
+    description: "Read-only planning without modifying files",
+  },
+  auto_edit: {
+    label: "Auto-Edit",
+    shortLabel: "Auto-Edit",
+    description: "Automatically accept file edits",
+  },
+  auto: {
+    label: "Auto",
+    shortLabel: "Auto",
+    description: "Automatically run edits and commands the agent deems safe",
+  },
+  bypass: {
+    label: "Bypass Prompts",
+    shortLabel: "Bypass",
+    description: "Allow actions without interactive confirmation (use carefully)",
+  },
+};
+
+export interface RemoteControlStatus {
+  harness: HarnessKind;
+  running: boolean;
+  pid: number | null;
+  lastLine: string | null;
+  error: string | null;
+}
+
+export interface LastModelSelection {
+  harness: HarnessKind;
+  model: string;
+}
+
+export interface PersistedState {
+  version: number;
+  projects: Project[];
+  tabs: TabSession[];
+  activeTabId: string | null;
+  lastSelection?: LastModelSelection | null;
+}
+
+export interface LocalUpdateInfo {
+  repoAvailable: boolean;
+  currentVersion: string;
+  repoVersion: string | null;
+  hasNewerVersion: boolean;
+  hasNewerSources: boolean;
+  hasNewerInstaller: boolean;
+  scriptPath: string | null;
+  summary: string;
+}
+
+export type AgentIconId =
+  | "spark"
+  | "terminal"
+  | "orbit"
+  | "shield"
+  | "bolt"
+  | "cpu"
+  | "leaf"
+  | "layers";
+
+export type AgentFrameStyle = "none" | "ring" | "glow" | "corner";
+
+export interface AgentDecoration {
+  icon: AgentIconId;
+  color: string;
+  frame: AgentFrameStyle;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  path: string;
+  icon?: AgentIconId;
+  color?: string;
+  defaultHarness?: HarnessKind;
+  defaultModel?: string;
+  lastUsedAt: number;
+}
+
+export interface DiscoveredProject {
+  name: string;
+  path: string;
+  lastUsedAt: number;
+  source: string;
+}
+
+export interface UsageStats {
+  inputTokens: number;
+  outputTokens: number;
+  contextUsed: number;
+  contextLimit: number;
+  costUsd: number;
+}
+
+export type NormalizedEvent =
+  | { type: "init"; sessionId: string; harness: HarnessKind; model: string; cwd: string }
+  | { type: "message_delta"; text: string }
+  | { type: "thinking_delta"; text: string }
+  | { type: "message_done"; text: string }
+  | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
+  | { type: "tool_result"; id: string; name: string; output: string; isError?: boolean }
+  | {
+      type: "permission_request";
+      requestId: string;
+      toolName: string;
+      input: Record<string, unknown>;
+      reason?: string;
+    }
+  | { type: "usage"; stats: Partial<UsageStats> }
+  | { type: "error"; message: string }
+  | { type: "done" };
+
+export interface PermissionRequestItem {
+  requestId: string;
+  toolName: string;
+  input: Record<string, unknown>;
+  reason?: string;
+  status: "pending" | "allowed" | "always_allowed" | "denied";
+}
+
+export interface ToolCallItem {
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+  output?: string;
+  status: "running" | "done" | "error";
+  isError?: boolean;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  thinking?: string;
+  createdAt: number;
+  toolCalls?: ToolCallItem[];
+  permissionRequests?: PermissionRequestItem[];
+  isStreaming?: boolean;
+  isError?: boolean;
+}
+
+export type SessionStatus = "idle" | "running" | "compacting" | "error";
+
+export interface TabSession {
+  id: string;
+  title: string;
+  projectId: string | null; // null shows the Project Selector before first message
+  harness: HarnessKind;
+  model: string;
+  approvalMode: ApprovalMode;
+  allowedTools: string;
+  decoration: AgentDecoration;
+  messages: ChatMessage[];
+  status: SessionStatus;
+  usage: UsageStats;
+  cliSessionId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface HarnessAvailability {
+  harness: HarnessKind;
+  available: boolean;
+  path: string | null;
+  note: string;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+}
+
+export const HARNESS_META: Record<
+  HarnessKind,
+  { label: string; shortLabel: string; models: string[]; available: boolean; note: string }
+> = {
+  mock: {
+    label: "Mock",
+    shortLabel: "Mock",
+    models: ["mock-echo-1", "mock-stream-fast"],
+    available: true,
+    note: "Simulated JSONL stream for offline UI testing",
+  },
+  agy: {
+    label: "Antigravity (agy)",
+    shortLabel: "Gemini / agy",
+    models: [],
+    available: true,
+    note: "Local agy CLI (models fetched dynamically)",
+  },
+  claude: {
+    label: "Claude Code",
+    shortLabel: "Claude",
+    models: ["sonnet", "opus", "haiku"],
+    available: true,
+    note: "Local claude CLI (aliases always target latest model)",
+  },
+  codex: {
+    label: "Codex",
+    shortLabel: "Codex",
+    models: ["codex-default"],
+    available: false,
+    note: "Future pluggable adapter",
+  },
+};
+
+export const HARNESS_CONTEXT_LIMITS: Record<HarnessKind, number> = {
+  mock: 128000,
+  agy: 500000,
+  claude: 300000,
+  codex: 200000,
+};
+
+export const DEFAULT_USAGE: UsageStats = {
+  inputTokens: 0,
+  outputTokens: 0,
+  contextUsed: 0,
+  contextLimit: HARNESS_CONTEXT_LIMITS.agy,
+  costUsd: 0,
+};

@@ -1,0 +1,804 @@
+pub mod agy;
+pub mod claude;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::env;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use tauri::{AppHandle, Emitter};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UsagePatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NormalizedEvent {
+    Init {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        harness: String,
+        model: String,
+        cwd: String,
+    },
+    MessageDelta {
+        text: String,
+    },
+    ThinkingDelta {
+        text: String,
+    },
+    MessageDone {
+        text: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        id: String,
+        name: String,
+        output: String,
+        #[serde(rename = "isError", skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
+    },
+    PermissionRequest {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        #[serde(rename = "toolName")]
+        tool_name: String,
+        input: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Usage {
+        stats: UsagePatch,
+    },
+    Error {
+        message: String,
+    },
+    Done,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliEventPayload {
+    pub tab_id: String,
+    pub run_id: String,
+    pub event: NormalizedEvent,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessStatus {
+    pub harness: String,
+    pub available: bool,
+    pub path: Option<String>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartRunResult {
+    pub run_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteControlStatus {
+    pub harness: String,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub last_line: Option<String>,
+    pub error: Option<String>,
+}
+
+struct RemoteControlEntry {
+    pid: u32,
+    last_line: Option<String>,
+    error: Option<String>,
+    stopped: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub struct RemoteControlManager {
+    procs: Arc<Mutex<HashMap<String, RemoteControlEntry>>>,
+}
+
+impl RemoteControlManager {
+    pub fn statuses(&self) -> Vec<RemoteControlStatus> {
+        let guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        ["agy", "claude"]
+            .iter()
+            .map(|h| match guard.get(*h) {
+                Some(entry) => RemoteControlStatus {
+                    harness: (*h).to_string(),
+                    running: !entry.stopped.load(Ordering::SeqCst),
+                    pid: if entry.stopped.load(Ordering::SeqCst) {
+                        None
+                    } else {
+                        Some(entry.pid)
+                    },
+                    last_line: entry.last_line.clone(),
+                    error: entry.error.clone(),
+                },
+                None => RemoteControlStatus {
+                    harness: (*h).to_string(),
+                    running: false,
+                    pid: None,
+                    last_line: None,
+                    error: None,
+                },
+            })
+            .collect()
+    }
+
+    pub fn start(&self, harness: &str, project_path: Option<&str>) -> Result<RemoteControlStatus, String> {
+        let args: Vec<String> = match harness {
+            "agy" => vec!["remote-control".to_string(), "start".to_string()],
+            "claude" => vec!["remote-control".to_string()],
+            other => {
+                return Err(format!(
+                    "Remote control is not supported for harness '{}'.",
+                    other
+                ))
+            }
+        };
+
+        let exe = resolve_cli(harness)
+            .ok_or_else(|| format!("CLI '{}' not found on PATH or standard install locations.", harness))?;
+
+        let cwd = if let Some(p) = project_path.filter(|s| !s.trim().is_empty()) {
+            validate_cwd(p)?
+        } else {
+            env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+
+        // Stop any existing remote-control process for this harness first.
+        self.stop(harness);
+
+        let mut child = build_command(&exe, &args, &cwd)
+            .spawn()
+            .map_err(|e| format!("Failed to start '{}' remote control: {}", harness, e))?;
+
+        let pid = child.id();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        {
+            let mut guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                harness.to_string(),
+                RemoteControlEntry {
+                    pid,
+                    last_line: Some(format!("Starting {} remote-control...", harness)),
+                    error: None,
+                    stopped: Arc::clone(&stopped),
+                },
+            );
+        }
+
+        let procs_stdout = Arc::clone(&self.procs);
+        let harness_stdout = harness.to_string();
+        if let Some(out_pipe) = stdout {
+            thread::spawn(move || {
+                let reader = BufReader::new(out_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let mut guard = procs_stdout.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = guard.get_mut(&harness_stdout) {
+                            if entry.pid == pid {
+                                entry.last_line = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let procs_stderr = Arc::clone(&self.procs);
+        let harness_stderr = harness.to_string();
+        if let Some(err_pipe) = stderr {
+            thread::spawn(move || {
+                let reader = BufReader::new(err_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let mut guard = procs_stderr.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = guard.get_mut(&harness_stderr) {
+                            if entry.pid == pid {
+                                entry.error = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let procs_wait = Arc::clone(&self.procs);
+        let harness_wait = harness.to_string();
+        let stopped_wait = Arc::clone(&stopped);
+        thread::spawn(move || {
+            let status = child.wait();
+            stopped_wait.store(true, Ordering::SeqCst);
+            let mut guard = procs_wait.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&harness_wait) {
+                if entry.pid == pid {
+                    if let Ok(exit) = status {
+                        if !exit.success() && entry.error.is_none() {
+                            entry.error = Some(format!("Exited with status {}", exit));
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(RemoteControlStatus {
+            harness: harness.to_string(),
+            running: true,
+            pid: Some(pid),
+            last_line: Some(format!("Starting {} remote-control...", harness)),
+            error: None,
+        })
+    }
+
+    pub fn stop(&self, harness: &str) -> bool {
+        let entry = {
+            let guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(harness).map(|e| (e.pid, Arc::clone(&e.stopped)))
+        };
+        if let Some((pid, stopped)) = entry {
+            let was_running = !stopped.swap(true, Ordering::SeqCst);
+            if was_running {
+                kill_process_tree(pid);
+            }
+            if harness == "agy" {
+                let _ = run_quick_command("agy", &["remote-control".to_string(), "stop".to_string()]);
+            }
+            let mut guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(harness);
+            was_running
+        } else {
+            false
+        }
+    }
+
+    pub fn stop_all(&self) {
+        let keys: Vec<String> = {
+            let guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.keys().cloned().collect()
+        };
+        for key in keys {
+            self.stop(&key);
+        }
+    }
+}
+
+struct RunningProcess {
+    run_id: String,
+    pid: u32,
+    cancelled: Arc<AtomicBool>,
+    stdin: Option<Arc<Mutex<ChildStdin>>>,
+}
+
+#[derive(Default)]
+pub struct SubprocessManager {
+    procs: Mutex<HashMap<String, RunningProcess>>,
+}
+
+impl SubprocessManager {
+    pub fn cancel(&self, tab_id: &str) -> bool {
+        let entry = {
+            let guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(tab_id).map(|p| (p.pid, Arc::clone(&p.cancelled)))
+        };
+        if let Some((pid, cancelled)) = entry {
+            cancelled.store(true, Ordering::SeqCst);
+            kill_process_tree(pid);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn send_stdin_line(&self, tab_id: &str, line: &str) -> Result<(), String> {
+        let stdin_arc = {
+            let guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(tab_id)
+                .and_then(|p| p.stdin.as_ref().map(Arc::clone))
+        }
+        .ok_or_else(|| format!("No active interactive stdin for tab '{}'.", tab_id))?;
+
+        let mut stdin = stdin_arc.lock().unwrap_or_else(|e| e.into_inner());
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("Failed to write to CLI stdin: {}", e))
+    }
+
+    pub fn close_stdin(&self, tab_id: &str, run_id: &str) {
+        let mut guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(proc_entry) = guard.get_mut(tab_id) {
+            if proc_entry.run_id == run_id {
+                proc_entry.stdin.take();
+            }
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        let entries: Vec<(u32, Arc<AtomicBool>)> = {
+            let guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .map(|p| (p.pid, Arc::clone(&p.cancelled)))
+                .collect()
+        };
+        for (pid, cancelled) in entries {
+            cancelled.store(true, Ordering::SeqCst);
+            kill_process_tree(pid);
+        }
+    }
+
+    fn register(
+        &self,
+        tab_id: &str,
+        run_id: String,
+        pid: u32,
+        cancelled: Arc<AtomicBool>,
+        stdin: Option<Arc<Mutex<ChildStdin>>>,
+    ) {
+        let mut guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            tab_id.to_string(),
+            RunningProcess {
+                run_id,
+                pid,
+                cancelled,
+                stdin,
+            },
+        );
+    }
+
+    fn unregister_if_match(&self, tab_id: &str, run_id: &str) {
+        let mut guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.get(tab_id).map(|p| p.run_id.as_str()) == Some(run_id) {
+            guard.remove(tab_id);
+        }
+    }
+}
+
+pub fn emit_event(app: &AppHandle, tab_id: &str, run_id: &str, event: NormalizedEvent) {
+    let payload = CliEventPayload {
+        tab_id: tab_id.to_string(),
+        run_id: run_id.to_string(),
+        event,
+    };
+    let _ = app.emit("cli-event", payload);
+}
+
+pub fn resolve_cli(binary: &str) -> Option<PathBuf> {
+    let candidates: Vec<String> = if cfg!(windows) {
+        vec![
+            format!("{binary}.exe"),
+            format!("{binary}.cmd"),
+            format!("{binary}.bat"),
+            binary.to_string(),
+        ]
+    } else {
+        vec![binary.to_string()]
+    };
+
+    // 1. Search PATH
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            for name in &candidates {
+                let full = dir.join(name);
+                if full.is_file() {
+                    return Some(full);
+                }
+            }
+        }
+    }
+
+    // 2. Check common Windows install directories (handles GUI launches with minimal PATH)
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        match binary {
+            "agy" => {
+                if let Ok(local) = env::var("LOCALAPPDATA") {
+                    extra_dirs.push(PathBuf::from(local).join("agy").join("bin"));
+                }
+                if let Ok(home) = env::var("USERPROFILE") {
+                    extra_dirs.push(PathBuf::from(home).join(".local").join("bin"));
+                }
+            }
+            "claude" => {
+                if let Ok(appdata) = env::var("APPDATA") {
+                    extra_dirs.push(PathBuf::from(appdata).join("npm"));
+                }
+                if let Ok(home) = env::var("USERPROFILE") {
+                    let h = PathBuf::from(home);
+                    extra_dirs.push(h.join(".local").join("bin"));
+                    extra_dirs.push(h.join(".claude").join("local"));
+                }
+            }
+            "codex" => {
+                if let Ok(appdata) = env::var("APPDATA") {
+                    extra_dirs.push(PathBuf::from(appdata).join("npm"));
+                }
+            }
+            _ => {}
+        }
+    } else if let Ok(home) = env::var("HOME") {
+        let h = PathBuf::from(home);
+        extra_dirs.push(h.join(".local").join("bin"));
+        extra_dirs.push(h.join(".npm-global").join("bin"));
+        extra_dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+
+    for dir in extra_dirs {
+        for name in &candidates {
+            let full = dir.join(name);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn build_command(exe: &Path, args: &[String], cwd: &Path) -> Command {
+    let ext = exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let mut cmd = if cfg!(windows) && (ext == "cmd" || ext == "bat") {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/D").arg("/C").arg(exe).args(args);
+        c
+    } else {
+        let mut c = Command::new(exe);
+        c.args(args);
+        c
+    };
+
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    cmd
+}
+
+pub fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+}
+
+pub fn detect_harnesses() -> Vec<HarnessStatus> {
+    let agy_path = resolve_cli("agy");
+    let claude_path = resolve_cli("claude");
+    let codex_path = resolve_cli("codex");
+
+    vec![
+        HarnessStatus {
+            harness: "mock".to_string(),
+            available: true,
+            path: Some("builtin".to_string()),
+            note: "Simulated JSONL stream for offline UI testing".to_string(),
+        },
+        HarnessStatus {
+            harness: "agy".to_string(),
+            available: agy_path.is_some(),
+            path: agy_path.map(|p| p.to_string_lossy().to_string()),
+            note: "Antigravity CLI (stream-json)".to_string(),
+        },
+        HarnessStatus {
+            harness: "claude".to_string(),
+            available: claude_path.is_some(),
+            path: claude_path.map(|p| p.to_string_lossy().to_string()),
+            note: "Claude Code CLI (stream-json)".to_string(),
+        },
+        HarnessStatus {
+            harness: "codex".to_string(),
+            available: codex_path.is_some(),
+            path: codex_path.map(|p| p.to_string_lossy().to_string()),
+            note: "Future pluggable adapter".to_string(),
+        },
+    ]
+}
+
+pub fn validate_cwd(project_path: &str) -> Result<PathBuf, String> {
+    let trimmed = project_path.trim();
+    if trimmed.is_empty() {
+        return Err("Project path cannot be empty.".to_string());
+    }
+    let dir = PathBuf::from(trimmed);
+    if !dir.is_absolute() {
+        return Err("Project path must be an absolute directory path.".to_string());
+    }
+    if !dir.is_dir() {
+        return Err(format!("Project directory does not exist: {}", trimmed));
+    }
+    Ok(dir)
+}
+
+pub fn spawn_stream_run(
+    app: AppHandle,
+    tab_id: String,
+    run_id: String,
+    harness: String,
+    model: String,
+    project_path: String,
+    args: Vec<String>,
+    initial_stdin_line: Option<String>,
+) -> Result<(), String> {
+    let cwd = validate_cwd(&project_path)?;
+    let exe = resolve_cli(&harness)
+        .ok_or_else(|| format!("CLI '{}' not found on PATH or standard install locations.", harness))?;
+
+    // Cancel any existing process on this tab before starting a new one.
+    let manager: tauri::State<'_, SubprocessManager> = tauri::Manager::state(&app);
+    manager.cancel(&tab_id);
+
+    let mut cmd = build_command(&exe, &args, &cwd);
+    if initial_stdin_line.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn '{}': {}", exe.display(), e))?;
+
+    let stdin_arc = child.stdin.take().map(|mut s| {
+        if let Some(ref line) = initial_stdin_line {
+            let _ = s.write_all(line.as_bytes());
+            let _ = s.write_all(b"\n");
+            let _ = s.flush();
+        }
+        Arc::new(Mutex::new(s))
+    });
+
+    let pid = child.id();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    manager.register(&tab_id, run_id.clone(), pid, Arc::clone(&cancelled), stdin_arc);
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let app_clone = app.clone();
+    let tab_clone = tab_id.clone();
+    let run_clone = run_id.clone();
+    let harness_clone = harness.clone();
+    let model_clone = model.clone();
+    let cwd_str = cwd.to_string_lossy().to_string();
+    let cancelled_clone = Arc::clone(&cancelled);
+
+    thread::spawn(move || {
+        // Collect stderr in parallel so the child never deadlocks on a full pipe.
+        let stderr_handle = stderr.map(|err_pipe| {
+            thread::spawn(move || {
+                let reader = BufReader::new(err_pipe);
+                let mut lines = Vec::new();
+                for line in reader.lines().map_while(Result::ok) {
+                    if !line.trim().is_empty() {
+                        lines.push(line);
+                    }
+                    if lines.len() > 200 {
+                        lines.remove(0);
+                    }
+                }
+                lines.join("\n")
+            })
+        });
+
+        let mut emitted_init = false;
+        let mut emitted_error = false;
+        let mut agy_state = agy::AgyParseState::new(&model_clone, &cwd_str);
+        let mut claude_state = claude::ClaudeParseState::new(&model_clone, &cwd_str);
+
+        if let Some(out_pipe) = stdout {
+            let reader = BufReader::new(out_pipe);
+            for line_res in reader.lines() {
+                if cancelled_clone.load(Ordering::SeqCst) {
+                    break;
+                }
+                let line = match line_res {
+                    Ok(l) => l,
+                    Err(_) => break,
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let events = match harness_clone.as_str() {
+                    "claude" => claude::parse_line(&line, &mut claude_state),
+                    "agy" => agy::parse_line(&line, &mut agy_state),
+                    _ => vec![NormalizedEvent::Error {
+                        message: format!("Unsupported CLI harness: {}", harness_clone),
+                    }],
+                };
+                for ev in events {
+                    if matches!(ev, NormalizedEvent::Init { .. }) {
+                        emitted_init = true;
+                    }
+                    if matches!(ev, NormalizedEvent::Error { .. }) {
+                        emitted_error = true;
+                    }
+                    emit_event(&app_clone, &tab_clone, &run_clone, ev);
+                }
+                if harness_clone == "claude" && claude::is_result_line(&line) {
+                    let manager: tauri::State<'_, SubprocessManager> =
+                        tauri::Manager::state(&app_clone);
+                    manager.close_stdin(&tab_clone, &run_clone);
+                }
+            }
+        }
+
+        let status = child.wait();
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        let was_cancelled = cancelled_clone.load(Ordering::SeqCst);
+        let manager: tauri::State<'_, SubprocessManager> = tauri::Manager::state(&app_clone);
+        manager.unregister_if_match(&tab_clone, &run_clone);
+
+        if !was_cancelled {
+            if let Ok(exit) = status {
+                if !exit.success() && !emitted_error {
+                    let msg = if !stderr_text.trim().is_empty() {
+                        format!("{} exited ({}):\n{}", harness_clone, exit, stderr_text.trim())
+                    } else {
+                        format!("{} exited with status {}", harness_clone, exit)
+                    };
+                    emit_event(
+                        &app_clone,
+                        &tab_clone,
+                        &run_clone,
+                        NormalizedEvent::Error { message: msg },
+                    );
+                } else if !emitted_init && !stderr_text.trim().is_empty() && !exit.success() {
+                    emit_event(
+                        &app_clone,
+                        &tab_clone,
+                        &run_clone,
+                        NormalizedEvent::Error {
+                            message: stderr_text.trim().to_string(),
+                        },
+                    );
+                }
+            }
+            emit_event(&app_clone, &tab_clone, &run_clone, NormalizedEvent::Done);
+        }
+    });
+
+    Ok(())
+}
+
+pub fn run_quick_command(binary: &str, args: &[String]) -> Result<String, String> {
+    let exe = resolve_cli(binary).ok_or_else(|| format!("CLI '{}' not found.", binary))?;
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let output = build_command(&exe, args, &cwd)
+        .output()
+        .map_err(|e| format!("Failed to run '{}': {}", binary, e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.success() {
+        Ok(if !stdout.is_empty() { stdout } else { stderr })
+    } else {
+        Err(if !stderr.is_empty() { stderr } else { stdout })
+    }
+}
+
+pub fn list_harness_models(harness: &str) -> Result<Vec<ModelOption>, String> {
+    match harness {
+        "agy" => {
+            let output = run_quick_command("agy", &["models".to_string()])?;
+            let models = agy::parse_models_output(&output);
+            if models.is_empty() {
+                Err("No models returned by 'agy models'.".to_string())
+            } else {
+                Ok(models)
+            }
+        }
+        "claude" => {
+            let aliases = ["opus", "sonnet", "haiku"];
+            let handles: Vec<_> = aliases
+                .iter()
+                .map(|alias| {
+                    let alias_str = (*alias).to_string();
+                    thread::spawn(move || {
+                        let args = vec![
+                            "-p".to_string(),
+                            "/model".to_string(),
+                            "--output-format".to_string(),
+                            "stream-json".to_string(),
+                            "--verbose".to_string(),
+                            "--model".to_string(),
+                            alias_str.clone(),
+                        ];
+                        let out = run_quick_command("claude", &args).ok()?;
+                        let model_id = claude::extract_init_model(&out)?;
+                        Some(ModelOption {
+                            label: claude::format_model_label(&model_id),
+                            id: model_id,
+                        })
+                    })
+                })
+                .collect();
+
+            let mut models = Vec::new();
+            for h in handles {
+                if let Ok(Some(opt)) = h.join() {
+                    if !models.iter().any(|m: &ModelOption| m.id == opt.id) {
+                        models.push(opt);
+                    }
+                }
+            }
+            if models.is_empty() {
+                Err("No models resolved from 'claude' CLI.".to_string())
+            } else {
+                Ok(models)
+            }
+        }
+        other => Err(format!(
+            "Dynamic model listing is not supported by '{}'.",
+            other
+        )),
+    }
+}

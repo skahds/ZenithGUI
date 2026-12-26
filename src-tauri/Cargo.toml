@@ -1,0 +1,22 @@
+[package]
+name = "local-gui-harness"
+version = "0.1.0"
+description = "Lightweight desktop GUI wrapping local AI coding CLIs"
+authors = ["local"]
+edition = "2021"
+
+[lib]
+name = "local_gui_harness_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev]
+debug = "line-tables-only"
