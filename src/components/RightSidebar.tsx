@@ -35,6 +35,7 @@ interface RightSidebarProps {
   onAskPeerReview: (tabId: string) => void;
   character?: ThemeCharacter | null;
   characterScale?: number;
+  harnessIconSrcs?: Partial<Record<string, string>>;
 }
 
 function formatTokens(n: number): string {
@@ -64,6 +65,7 @@ export const RightSidebar = memo(function RightSidebar({
   onAskPeerReview,
   character = null,
   characterScale = 1,
+  harnessIconSrcs = {},
 }: RightSidebarProps) {
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -227,6 +229,7 @@ export const RightSidebar = memo(function RightSidebar({
                     decoration={t.decoration}
                     size={22}
                     active={isActive}
+                    customIconSrc={harnessIconSrcs[t.harness] ?? null}
                   />
                 </button>
                 <div className="agent-item-body">

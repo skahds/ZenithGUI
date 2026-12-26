@@ -54,6 +54,7 @@ interface ChatViewProps {
   ) => void;
   onRebindProject: () => void;
   onOpenFile?: (target: FilePreviewTarget) => void;
+  customIconSrc?: string | null;
 }
 
 const KNOWN_FILE_EXTS = new Set([
@@ -525,6 +526,7 @@ const MessageBubble = memo(function MessageBubble({
   projectPath,
   onRespondPermission,
   onOpenFile,
+  customIconSrc = null,
 }: {
   message: ChatMessage;
   decoration: TabSession["decoration"];
@@ -535,6 +537,7 @@ const MessageBubble = memo(function MessageBubble({
     decision: "allow" | "always_allow" | "deny"
   ) => void;
   onOpenFile?: (target: FilePreviewTarget) => void;
+  customIconSrc?: string | null;
 }) {
   const parsedUser = useMemo(
     () => (message.role === "user" ? parseUserMessageContent(message.content) : null),
@@ -610,7 +613,11 @@ const MessageBubble = memo(function MessageBubble({
   return (
     <div className="msg-row msg-assistant">
       <div className="msg-avatar">
-        <DecoratedAgentBadge decoration={decoration} size={26} />
+        <DecoratedAgentBadge
+          decoration={decoration}
+          size={26}
+          customIconSrc={customIconSrc}
+        />
       </div>
       <div className="msg-assistant-body">
         {message.thinking && (
@@ -682,6 +689,7 @@ export function ChatView({
   onRespondPermission,
   onRebindProject,
   onOpenFile,
+  customIconSrc = null,
 }: ChatViewProps) {
   const draft = tab.draft ?? "";
   const attachments = tab.draftAttachments ?? [];
@@ -1156,7 +1164,12 @@ export function ChatView({
       <div className="chat-stream" ref={streamRef} onScroll={handleStreamScroll}>
         {tab.messages.length === 0 ? (
           <div className="chat-empty">
-            <DecoratedAgentBadge decoration={tab.decoration} size={46} active />
+            <DecoratedAgentBadge
+              decoration={tab.decoration}
+              size={46}
+              active
+              customIconSrc={customIconSrc}
+            />
             <h3>{project.name}</h3>
             <p className="chat-empty-path">{project.path}</p>
             <div className="quick-prompts">
@@ -1185,6 +1198,7 @@ export function ChatView({
               projectPath={project.path}
               onRespondPermission={onRespondPermission}
               onOpenFile={onOpenFile}
+              customIconSrc={customIconSrc}
             />
           ))
         )}
@@ -1310,9 +1324,10 @@ export function ChatView({
           {voiceError && (
             <div className="attachment-error">{voiceError}</div>
           )}
-          <textarea
-            ref={textareaRef}
-            rows={1}
+          <div className="composer-input-row">
+            <textarea
+              ref={textareaRef}
+              rows={1}
             placeholder={
               tab.status === "compacting"
                 ? "Compacting conversation... press Esc or click Stop"
@@ -1339,7 +1354,32 @@ export function ChatView({
                 submit();
               }
             }}
-          />
+            />
+            <button
+              type="button"
+              className={`mic-btn composer-mic-inline ${voiceState === "recording" ? "is-recording" : ""}`}
+              disabled={voiceState === "transcribing"}
+              aria-label={
+                voiceState === "recording"
+                  ? "Stop recording and transcribe"
+                  : voiceState === "transcribing"
+                    ? "Transcribing audio"
+                    : "Voice input (local Whisper)"
+              }
+              title={
+                voiceState === "recording"
+                  ? "Stop recording and insert transcript"
+                  : voiceState === "transcribing"
+                    ? "Transcribing..."
+                    : whisperStatus?.available
+                      ? `Dictate with local Whisper (${whisperStatus.modelName ?? "ready"})`
+                      : whisperStatus?.note ?? "Dictate with local Whisper"
+              }
+              onClick={() => void toggleVoiceRecording()}
+            >
+              {voiceState === "recording" ? <UiIcons.Stop /> : <UiIcons.Mic />}
+            </button>
+          </div>
           {voiceState !== "idle" && (
             <div className="voice-preview-bar" aria-live="polite">
               <span
@@ -1421,30 +1461,6 @@ export function ChatView({
               )}
             </div>
             <div className="composer-actions">
-              <button
-                type="button"
-                className={`mic-btn ${voiceState === "recording" ? "is-recording" : ""}`}
-                disabled={voiceState === "transcribing"}
-                aria-label={
-                  voiceState === "recording"
-                    ? "Stop recording and transcribe"
-                    : voiceState === "transcribing"
-                      ? "Transcribing audio"
-                      : "Voice input (local Whisper)"
-                }
-                title={
-                  voiceState === "recording"
-                    ? "Stop recording and insert transcript"
-                    : voiceState === "transcribing"
-                      ? "Transcribing..."
-                      : whisperStatus?.available
-                        ? `Dictate with local Whisper (${whisperStatus.modelName ?? "ready"})`
-                        : whisperStatus?.note ?? "Dictate with local Whisper"
-                }
-                onClick={() => void toggleVoiceRecording()}
-              >
-                {voiceState === "recording" ? <UiIcons.Stop /> : <UiIcons.Mic />}
-              </button>
               {isBusy ? (
                 <>
                   {tab.status === "running" && (

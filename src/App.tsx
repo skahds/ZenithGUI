@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   DEFAULT_USAGE,
   HARNESS_CONTEXT_LIMITS,
@@ -1990,6 +1991,19 @@ export function App() {
     [themeCatalog.characters, themeSettings.characterId]
   );
 
+  const harnessIconSrcs = useMemo(() => {
+    const map: Partial<Record<string, string>> = {};
+    if (!isTauriRuntime()) return map;
+    for (const icon of themeCatalog.icons) {
+      const id = icon.id.toLowerCase();
+      const src = convertFileSrc(icon.path);
+      if (id === "agy" || id === "gemini") map.agy = src;
+      else if (id === "claude") map.claude = src;
+      else if (id === "codex" || id === "gpt") map.codex = src;
+    }
+    return map;
+  }, [themeCatalog.icons]);
+
   async function reloadThemes(folderOverride?: string) {
     const targetFolder = (folderOverride ?? themeSettings.folder).trim();
     if (!targetFolder) return;
@@ -2059,8 +2073,20 @@ export function App() {
           <UiIcons.Folder size={15} />
         </button>
         <div className="header-brand">
-          <span className="brand-mark">
-            <UiIcons.Sparkle />
+          <span className="brand-mark" aria-label="ZenithGUI">
+            <svg width="16" height="16" viewBox="0 0 220 220" fill="none" aria-hidden="true">
+              <defs>
+                <mask id="zenith-z-cut">
+                  <rect width="220" height="220" fill="white" />
+                  <polygon points="117.5,14 136.5,14 102.5,206 83.5,206" fill="black" />
+                </mask>
+              </defs>
+              <polygon
+                points="38,44 182,44 182,68 78,152 182,152 182,176 38,176 38,152 142,68 38,68"
+                fill="currentColor"
+                mask="url(#zenith-z-cut)"
+              />
+            </svg>
           </span>
           <span className="brand-title">ZenithGUI</span>
           <span
@@ -2074,7 +2100,12 @@ export function App() {
         <div className="header-active-info">
           {activeTab && (
             <>
-              <DecoratedAgentBadge decoration={activeTab.decoration} size={18} active />
+              <DecoratedAgentBadge
+                decoration={activeTab.decoration}
+                size={20}
+                active
+                customIconSrc={harnessIconSrcs[activeTab.harness] ?? null}
+              />
               <span className="header-active-title">{activeTab.title}</span>
               {activeProject && (
                 <span className="header-active-project">{activeProject.name}</span>
@@ -2335,6 +2366,7 @@ export function App() {
                     }
                     onRebindProject={() => handleRebindProject(activeTab.id)}
                     onOpenFile={handleOpenFileFromChat}
+                    customIconSrc={harnessIconSrcs[activeTab.harness] ?? null}
                   />
                 </div>
               )}
@@ -2379,6 +2411,7 @@ export function App() {
             onAskPeerReview={(id) => void handleAskPeerReview(id)}
             character={activeCharacter}
             characterScale={themeSettings.characterScale}
+            harnessIconSrcs={harnessIconSrcs}
           />
         </div>
       </div>

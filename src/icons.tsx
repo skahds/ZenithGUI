@@ -111,10 +111,12 @@ export function DecoratedAgentBadge({
   decoration,
   size = 28,
   active = false,
+  customIconSrc = null,
 }: {
   decoration: AgentDecoration;
   size?: number;
   active?: boolean;
+  customIconSrc?: string | null;
 }) {
   const iconSize = Math.round(size * 0.56);
   const frameClass =
@@ -128,7 +130,7 @@ export function DecoratedAgentBadge({
 
   return (
     <span
-      className={`agent-badge ${frameClass} ${active ? "is-active" : ""}`}
+      className={`agent-badge ${frameClass} ${active ? "is-active" : ""} ${customIconSrc ? "has-custom-img" : ""}`}
       style={{
         width: size,
         height: size,
@@ -136,7 +138,16 @@ export function DecoratedAgentBadge({
         ["--badge-color" as string]: decoration.color,
       }}
     >
-      <AgentIconSvg icon={decoration.icon} size={iconSize} />
+      {customIconSrc ? (
+        <img
+          src={customIconSrc}
+          alt=""
+          className="agent-badge-img"
+          draggable={false}
+        />
+      ) : (
+        <AgentIconSvg icon={decoration.icon} size={iconSize} />
+      )}
       {decoration.frame === "corner" && <span className="badge-dot" />}
     </span>
   );

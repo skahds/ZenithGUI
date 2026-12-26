@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { SessionStatus } from "../types";
 import type { ThemeCharacter } from "../themes";
@@ -12,89 +12,126 @@ interface SidebarCharacterProps {
 
 export function SidebarCharacter({
   character,
-  status,
   scale = 1,
 }: SidebarCharacterProps) {
   const slotRef = useRef<HTMLDivElement | null>(null);
-  const [slotHeight, setSlotHeight] = useState(0);
+  const [slotSize, setSlotSize] = useState({ width: 0, height: 0 });
+  const [posX, setPosX] = useState(0.5); // 0..1 normalized along floor
+  const [facingRight, setFacingRight] = useState(true);
+  const [isWalking, setIsWalking] = useState(false);
   const [frameIdx, setFrameIdx] = useState(0);
-  const [showDone, setShowDone] = useState(false);
-  const [sleeping, setSleeping] = useState(false);
-  const prevStatusRef = useRef<SessionStatus>(status);
-  const idleSinceRef = useRef<number>(Date.now());
 
   const hasCharacter = Boolean(character && isTauriRuntime());
 
   useEffect(() => {
     const el = slotRef.current;
     if (!el || !hasCharacter) return;
-    setSlotHeight(el.getBoundingClientRect().height);
+    const rect = el.getBoundingClientRect();
+    setSlotSize({ width: rect.width, height: rect.height });
     const ro = new ResizeObserver((entries) => {
-      const h = entries[0]?.contentRect.height ?? 0;
-      setSlotHeight(h);
+      const cr = entries[0]?.contentRect;
+      if (cr) setSlotSize({ width: cr.width, height: cr.height });
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, [hasCharacter]);
 
+  const walkFrames = character?.states.walk?.length
+    ? character.states.walk
+    : character?.states.idle ?? [];
+  const idleFrames = character?.states.idle?.length
+    ? character.states.idle
+    : walkFrames;
+
+  // Walk <-> stand patrol along the line above "All tabs"
   useEffect(() => {
-    const prev = prevStatusRef.current;
-    prevStatusRef.current = status;
+    if (!hasCharacter || walkFrames.length === 0) return;
 
-    if (status === "running" || status === "compacting") {
-      setSleeping(false);
-      setShowDone(false);
-      return;
-    }
+    let cancelled = false;
+    let timer = 0;
+    let raf = 0;
+    let currentX = 0.5;
 
-    idleSinceRef.current = Date.now();
-    if ((prev === "running" || prev === "compacting") && status === "idle") {
-      setSleeping(false);
-      setShowDone(true);
-      const hold = character?.doneHoldMs ?? 3200;
-      const timer = window.setTimeout(() => setShowDone(false), hold);
-      return () => window.clearTimeout(timer);
-    }
-  }, [status, character?.doneHoldMs]);
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const shouldWalk = Math.random() < 0.65;
+      if (!shouldWalk) {
+        setIsWalking(false);
+        const pauseMs = 1600 + Math.random() * 2400;
+        timer = window.setTimeout(scheduleNext, pauseMs);
+        return;
+      }
 
-  useEffect(() => {
-    if (!character || status !== "idle" || showDone) return;
-    const sleepAfter = character.sleepAfterMs ?? 180_000;
-    const remaining = Math.max(1000, sleepAfter - (Date.now() - idleSinceRef.current));
-    const timer = window.setTimeout(() => setSleeping(true), remaining);
-    return () => window.clearTimeout(timer);
-  }, [character, status, showDone]);
+      // Pick a new horizontal target between 10% and 90% of the sidebar width
+      let targetX = 0.1 + Math.random() * 0.8;
+      if (Math.abs(targetX - currentX) < 0.18) {
+        targetX = currentX > 0.5 ? 0.14 : 0.86;
+      }
+      setFacingRight(targetX > currentX);
+      setIsWalking(true);
 
-  const effectiveState = useMemo(() => {
-    if (!character) return "idle";
-    if (status === "error" && character.states.error?.length) return "error";
-    if (status === "compacting" && character.states.compacting?.length) return "compacting";
-    if (status === "running" && character.states.running?.length) return "running";
-    if (showDone && character.states.done?.length) return "done";
-    if (sleeping && character.states.sleep?.length) return "sleep";
-    return character.states.idle?.length ? "idle" : Object.keys(character.states)[0] ?? "idle";
-  }, [character, status, showDone, sleeping]);
+      const startX = currentX;
+      const dist = Math.abs(targetX - startX);
+      const durationMs = Math.max(1200, dist * 5200);
+      const startTime = performance.now();
 
-  const frames = character?.states[effectiveState] ?? [];
+      const step = (now: number) => {
+        if (cancelled) return;
+        if (document.hidden) {
+          currentX = targetX;
+          setPosX(targetX);
+          setIsWalking(false);
+          timer = window.setTimeout(scheduleNext, 1200);
+          return;
+        }
+        const t = Math.min(1, (now - startTime) / durationMs);
+        currentX = startX + (targetX - startX) * t;
+        setPosX(currentX);
+        if (t < 1) {
+          raf = window.requestAnimationFrame(step);
+        } else {
+          setIsWalking(false);
+          timer = window.setTimeout(scheduleNext, 1400 + Math.random() * 2000);
+        }
+      };
+      raf = window.requestAnimationFrame(step);
+    };
+
+    timer = window.setTimeout(scheduleNext, 900);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      window.cancelAnimationFrame(raf);
+    };
+  }, [hasCharacter, walkFrames.length]);
+
+  const activeFrames = isWalking ? walkFrames : idleFrames;
 
   useEffect(() => {
     setFrameIdx(0);
-    if (frames.length <= 1) return;
+    if (!isWalking || activeFrames.length <= 1) return;
     const interval = window.setInterval(
-      () => setFrameIdx((i) => (i + 1) % frames.length),
-      Math.max(220, character?.frameMs ?? 420)
+      () => setFrameIdx((i) => (i + 1) % activeFrames.length),
+      Math.max(180, character?.frameMs ?? 280)
     );
     return () => window.clearInterval(interval);
-  }, [effectiveState, frames.length, character?.frameMs]);
+  }, [isWalking, activeFrames.length, character?.frameMs]);
 
-  if (!character || !isTauriRuntime() || frames.length === 0) {
+  if (!character || !isTauriRuntime() || activeFrames.length === 0) {
     return null;
   }
 
-  const enoughSpace = slotHeight >= 86;
-  const activePath = frames[frameIdx % frames.length];
+  const enoughSpace = slotSize.height >= 64;
+  const activePath = activeFrames[frameIdx % activeFrames.length];
   const src = convertFileSrc(activePath);
-  const maxPx = Math.min(220, Math.max(72, slotHeight - 16)) * scale;
+
+  // Crisp half-size height (well below native 240px so no resolution crunch)
+  const heightPx = Math.round(
+    Math.min(104, Math.max(52, slotSize.height - 10)) * scale
+  );
+  const approxSpriteWidth = heightPx * 0.72;
+  const travelRange = Math.max(0, slotSize.width - approxSpriteWidth - 12);
+  const leftPx = Math.round(6 + posX * travelRange);
 
   return (
     <div
@@ -106,9 +143,13 @@ export function SidebarCharacter({
         <img
           src={src}
           alt={character.label}
-          title={`${character.label} (${effectiveState})`}
-          className={`sidebar-character-img state-${effectiveState}`}
-          style={{ maxHeight: `${Math.round(maxPx)}px` }}
+          title={character.label}
+          className="sidebar-character-img"
+          style={{
+            height: `${heightPx}px`,
+            left: `${leftPx}px`,
+            transform: facingRight ? "scaleX(-1)" : "scaleX(1)",
+          }}
           draggable={false}
         />
       )}
