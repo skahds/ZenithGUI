@@ -19,7 +19,7 @@ export interface PeerFileBadge {
 
 export interface CollisionNotice {
   id: string;
-  relPath: string;
+  relPaths: string[];
   otherTabId: string;
   otherTabTitle: string;
   otherColor: string;
@@ -238,15 +238,12 @@ export function findPeerCollision(
     if (!hit) continue;
 
     const age = now - hit.lastAt;
-    const isCollision =
-      hit.mode === "write"
-        ? age <= COLLISION_WINDOW_MS
-        : peer.status === "running" && age <= COLLISION_WINDOW_MS;
+    const isCollision = hit.mode === "write" && age <= COLLISION_WINDOW_MS;
 
     if (isCollision) {
       return {
-        id: `${currentTabId}:${peer.id}:${targetKey}`,
-        relPath,
+        id: `${currentTabId}:${peer.id}`,
+        relPaths: [relPath],
         otherTabId: peer.id,
         otherTabTitle: peer.title,
         otherColor: peer.decoration.color,

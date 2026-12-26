@@ -218,6 +218,7 @@ export function App() {
   const tabsRef = useRef<TabSession[]>(tabs);
   tabsRef.current = tabs;
   const lastCollisionAlertRef = useRef<Map<string, number>>(new Map());
+  const collisionTimersRef = useRef<Map<string, number>>(new Map());
   const rcRef = useRef<HTMLDivElement | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<LocalUpdateInfo | null>(null);
@@ -1316,18 +1317,47 @@ export function App() {
             );
             if (collision) {
               const nowTs = Date.now();
-              const prevAt = lastCollisionAlertRef.current.get(collision.id) ?? 0;
+              const cooldownKey = `${collision.id}:${touch.relPath.replace(/\\/g, "/").toLowerCase()}`;
+              const prevAt = lastCollisionAlertRef.current.get(cooldownKey) ?? 0;
               if (nowTs - prevAt > 60_000) {
-                lastCollisionAlertRef.current.set(collision.id, nowTs);
-                setCollisionNotices((prev) => [
-                  ...prev.filter((n) => n.id !== collision.id).slice(-2),
-                  collision,
-                ]);
-                window.setTimeout(() => {
+                lastCollisionAlertRef.current.set(cooldownKey, nowTs);
+                setCollisionNotices((prev) => {
+                  const existing = prev.find((n) => n.id === collision.id);
+                  if (existing) {
+                    const mergedPaths = existing.relPaths.some(
+                      (p) =>
+                        p.replace(/\\/g, "/").toLowerCase() ===
+                        touch.relPath.replace(/\\/g, "/").toLowerCase()
+                    )
+                      ? existing.relPaths
+                      : [...existing.relPaths, touch.relPath];
+                    return [
+                      ...prev.filter((n) => n.id !== collision.id),
+                      {
+                        ...existing,
+                        relPaths: mergedPaths,
+                        otherTabTitle: collision.otherTabTitle,
+                        otherColor: collision.otherColor,
+                        createdAt: nowTs,
+                      },
+                    ];
+                  }
+                  return [
+                    ...prev.slice(-1),
+                    { ...collision, createdAt: nowTs },
+                  ];
+                });
+                const prevTimer = collisionTimersRef.current.get(collision.id);
+                if (prevTimer !== undefined) {
+                  window.clearTimeout(prevTimer);
+                }
+                const timerId = window.setTimeout(() => {
+                  collisionTimersRef.current.delete(collision.id);
                   setCollisionNotices((prev) =>
-                    prev.filter((n) => n.createdAt !== collision.createdAt)
+                    prev.filter((n) => n.id !== collision.id)
                   );
                 }, 9000);
+                collisionTimersRef.current.set(collision.id, timerId);
               }
             }
           }
@@ -2007,47 +2037,58 @@ export function App() {
 
       {collisionNotices.length > 0 && (
         <div className="collision-toast-stack" role="status" aria-live="polite">
-          {collisionNotices.map((notice) => (
-            <div key={notice.createdAt} className="collision-toast">
-              <span
-                className="collision-toast-dot"
-                style={{ backgroundColor: notice.otherColor }}
-              />
-              <div className="collision-toast-body">
-                <div className="collision-toast-title">
-                  File overlap: <code>{notice.relPath}</code>
+          {collisionNotices.map((notice) => {
+            const count = notice.relPaths.length;
+            const fileLabel = count === 1 ? notice.relPaths[0] : `${count} files`;
+            const dismiss = () => {
+              const timerId = collisionTimersRef.current.get(notice.id);
+              if (timerId !== undefined) {
+                window.clearTimeout(timerId);
+                collisionTimersRef.current.delete(notice.id);
+              }
+              setCollisionNotices((prev) =>
+                prev.filter((n) => n.id !== notice.id)
+              );
+            };
+            return (
+              <div
+                key={notice.id}
+                className="collision-toast"
+                title={notice.relPaths.join("\n")}
+              >
+                <span
+                  className="collision-toast-dot"
+                  style={{ backgroundColor: notice.otherColor }}
+                />
+                <div className="collision-toast-body">
+                  <div className="collision-toast-title">
+                    Write conflict: <code>{fileLabel}</code>
+                  </div>
+                  <div className="collision-toast-sub">
+                    Also edited by <strong>{notice.otherTabTitle}</strong>
+                  </div>
                 </div>
-                <div className="collision-toast-sub">
-                  Also {notice.otherMode === "write" ? "edited" : "read"} by{" "}
-                  <strong>{notice.otherTabTitle}</strong>
-                </div>
+                <button
+                  type="button"
+                  className="collision-toast-btn"
+                  onClick={() => {
+                    setActiveTabId(notice.otherTabId);
+                    dismiss();
+                  }}
+                >
+                  View
+                </button>
+                <button
+                  type="button"
+                  className="collision-toast-close"
+                  title="Dismiss"
+                  onClick={dismiss}
+                >
+                  <UiIcons.Close />
+                </button>
               </div>
-              <button
-                type="button"
-                className="collision-toast-btn"
-                onClick={() => {
-                  setActiveTabId(notice.otherTabId);
-                  setCollisionNotices((prev) =>
-                    prev.filter((n) => n.createdAt !== notice.createdAt)
-                  );
-                }}
-              >
-                View
-              </button>
-              <button
-                type="button"
-                className="collision-toast-close"
-                title="Dismiss"
-                onClick={() =>
-                  setCollisionNotices((prev) =>
-                    prev.filter((n) => n.createdAt !== notice.createdAt)
-                  )
-                }
-              >
-                <UiIcons.Close />
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
