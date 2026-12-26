@@ -36,6 +36,9 @@ pnpm-debug.log*
 .claude/
 .gemini/
 
+# Local whisper.cpp binaries & models (bundled into release installers via Tauri resources)
+src-tauri/resources/whisper/
+
 # Editor / OS
 .vscode/
 .idea/

@@ -1,6 +1,7 @@
 mod adapters;
 mod files;
 mod git;
+mod whisper;
 mod window_state;
 
 use adapters::{
@@ -918,7 +919,9 @@ pub fn run() {
             git::git_push,
             git::git_generate_commit_message,
             git::git_diff_summary,
-            generate_session_title
+            generate_session_title,
+            whisper::get_whisper_status,
+            whisper::transcribe_audio
         ])
         .build(tauri::generate_context!())
         .expect("error while building ZenithGUI");

@@ -32,6 +32,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": [
+      "resources/whisper"
+    ],
     "icon": [
       "icons/icon.ico",
       "icons/icon.png"

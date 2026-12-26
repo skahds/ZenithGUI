@@ -19,6 +19,13 @@ import { DecoratedAgentBadge, UiIcons } from "../icons";
 import { makeId } from "../store";
 import { isTauriRuntime } from "../platform";
 import { saveClipboardAttachment } from "../cliAdapter";
+import {
+  VoiceRecorder,
+  buildWhisperContextPrompt,
+  getWhisperStatus,
+  transcribeAudio,
+  type WhisperStatus,
+} from "../whisper";
 import { GitActions } from "./GitActions";
 import { ModelPicker } from "./ModelPicker";
 
@@ -678,6 +685,10 @@ export function ChatView({
   const [toolsOpen, setToolsOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
+  const [whisperStatus, setWhisperStatus] = useState<WhisperStatus | null>(null);
+  const [voiceState, setVoiceState] = useState<"idle" | "recording" | "transcribing">("idle");
+  const [voicePreview, setVoicePreview] = useState("");
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [sessionIdExpanded, setSessionIdExpanded] = useState(false);
   const [findQuery, setFindQuery] = useState("");
@@ -689,7 +700,137 @@ export function ChatView({
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const findRangesRef = useRef<Range[]>([]);
   const isPinnedToBottomRef = useRef(true);
+  const recorderRef = useRef<VoiceRecorder | null>(null);
+  const previewTimerRef = useRef<number | null>(null);
+  const previewInFlightRef = useRef(false);
+  const draftRef = useRef(draft);
   const isBusy = tab.status === "running" || tab.status === "compacting";
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getWhisperStatus()
+      .then((status) => {
+        if (!cancelled) setWhisperStatus(status);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWhisperStatus({
+            available: false,
+            binaryPath: null,
+            modelPath: null,
+            modelName: null,
+            note: "Failed to check local Whisper status.",
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+      if (previewTimerRef.current !== null) {
+        window.clearInterval(previewTimerRef.current);
+        previewTimerRef.current = null;
+      }
+      if (recorderRef.current) {
+        void recorderRef.current.stop();
+        recorderRef.current = null;
+      }
+    };
+  }, []);
+
+  const stopPreviewLoop = () => {
+    if (previewTimerRef.current !== null) {
+      window.clearInterval(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+  };
+
+  const toggleVoiceRecording = async () => {
+    setVoiceError(null);
+
+    if (voiceState === "transcribing") return;
+
+    if (voiceState === "recording") {
+      stopPreviewLoop();
+      const recorder = recorderRef.current;
+      recorderRef.current = null;
+      setVoiceState("transcribing");
+      try {
+        const wav = recorder ? await recorder.stop() : null;
+        if (wav) {
+          const contextPrompt = buildWhisperContextPrompt(
+            tab.messages,
+            project.name,
+            draftRef.current
+          );
+          const text = await transcribeAudio(wav, contextPrompt);
+          if (text) {
+            const current = draftRef.current;
+            const sep = current.trim().length === 0 ? "" : current.endsWith(" ") ? "" : " ";
+            onChangeDraft(`${current}${sep}${text}`);
+            requestAnimationFrame(() => textareaRef.current?.focus());
+          }
+        }
+      } catch (err) {
+        setVoiceError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setVoicePreview("");
+        setVoiceState("idle");
+      }
+      return;
+    }
+
+    // Start recording
+    const status = whisperStatus ?? (await getWhisperStatus().catch(() => null));
+    if (status) setWhisperStatus(status);
+    if (!status?.available) {
+      setVoiceError(
+        status?.note ?? "Local whisper.cpp is not installed. Run scripts/download-whisper.ps1."
+      );
+      return;
+    }
+
+    const recorder = new VoiceRecorder();
+    try {
+      await recorder.start();
+    } catch (err) {
+      setVoiceError(
+        err instanceof Error ? `Mic access failed: ${err.message}` : "Mic access failed."
+      );
+      return;
+    }
+
+    recorderRef.current = recorder;
+    setVoicePreview("");
+    setVoiceState("recording");
+
+    // Live transparent preview: transcribe the rolling audio window every ~1.8s
+    previewTimerRef.current = window.setInterval(() => {
+      if (!recorderRef.current || previewInFlightRef.current) return;
+      const wav = recorderRef.current.snapshotWavBase64(12);
+      if (!wav) return;
+      previewInFlightRef.current = true;
+      const contextPrompt = buildWhisperContextPrompt(
+        tab.messages,
+        project.name,
+        draftRef.current
+      );
+      void transcribeAudio(wav, contextPrompt)
+        .then((partial) => {
+          if (recorderRef.current && partial) {
+            setVoicePreview(partial);
+          }
+        })
+        .catch(() => {
+          // Keep recording even if a transient preview chunk fails
+        })
+        .finally(() => {
+          previewInFlightRef.current = false;
+        });
+    }, 1800);
+  };
 
   // Open custom find bar on Ctrl+F (dispatched from App.tsx)
   useEffect(() => {
@@ -1163,6 +1304,9 @@ export function ChatView({
           {attachError && (
             <div className="attachment-error">{attachError}</div>
           )}
+          {voiceError && (
+            <div className="attachment-error">{voiceError}</div>
+          )}
           <textarea
             ref={textareaRef}
             rows={1}
@@ -1193,6 +1337,18 @@ export function ChatView({
               }
             }}
           />
+          {voiceState !== "idle" && (
+            <div className="voice-preview-bar" aria-live="polite">
+              <span
+                className={`voice-preview-dot ${voiceState === "transcribing" ? "is-processing" : ""}`}
+              />
+              <span className="voice-preview-text">
+                {voiceState === "transcribing"
+                  ? voicePreview || "Finishing transcription..."
+                  : voicePreview || "Listening..."}
+              </span>
+            </div>
+          )}
           {toolsOpen && (
             <div className="allowed-tools-bar">
               <label htmlFor={`tools-${tab.id}`}>Allowed tools</label>
@@ -1262,6 +1418,30 @@ export function ChatView({
               )}
             </div>
             <div className="composer-actions">
+              <button
+                type="button"
+                className={`mic-btn ${voiceState === "recording" ? "is-recording" : ""}`}
+                disabled={voiceState === "transcribing"}
+                aria-label={
+                  voiceState === "recording"
+                    ? "Stop recording and transcribe"
+                    : voiceState === "transcribing"
+                      ? "Transcribing audio"
+                      : "Voice input (local Whisper)"
+                }
+                title={
+                  voiceState === "recording"
+                    ? "Stop recording and insert transcript"
+                    : voiceState === "transcribing"
+                      ? "Transcribing..."
+                      : whisperStatus?.available
+                        ? `Dictate with local Whisper (${whisperStatus.modelName ?? "ready"})`
+                        : whisperStatus?.note ?? "Dictate with local Whisper"
+                }
+                onClick={() => void toggleVoiceRecording()}
+              >
+                {voiceState === "recording" ? <UiIcons.Stop /> : <UiIcons.Mic />}
+              </button>
               {isBusy ? (
                 <>
                   {tab.status === "running" && (
