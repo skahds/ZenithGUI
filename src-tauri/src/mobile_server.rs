@@ -1,0 +1,997 @@
+use crate::adapters::{
+    self, agy, claude, RemoteControlManager, SubprocessManager,
+};
+use crate::{
+    compile_time_repo_root, discover_local_projects_impl, ensure_project_dir, git, history,
+    load_app_state, next_run_id, save_app_state, save_clipboard_attachment,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager};
+
+const DEFAULT_PORT: u16 = 4177;
+const IMAGE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico", "avif",
+];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileServerStatus {
+    pub running: bool,
+    pub port: u16,
+    pub token: String,
+    pub urls: Vec<String>,
+    pub lan_ip: Option<String>,
+    pub tailscale_ip: Option<String>,
+    pub client_count: usize,
+    pub error: Option<String>,
+}
+
+struct ServerInner {
+    running: bool,
+    port: u16,
+    token: String,
+    error: Option<String>,
+    stop_flag: Option<Arc<AtomicBool>>,
+    active_theme: Option<Value>,
+}
+
+#[derive(Clone)]
+pub struct MobileServerManager {
+    inner: Arc<Mutex<ServerInner>>,
+    sse_clients: Arc<Mutex<Vec<Sender<String>>>>,
+}
+
+impl Default for MobileServerManager {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ServerInner {
+                running: false,
+                port: DEFAULT_PORT,
+                token: String::new(),
+                error: None,
+                stop_flag: None,
+                active_theme: None,
+            })),
+            sse_clients: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+fn generate_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let mut parts = Vec::with_capacity(4);
+    for i in 0u64..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(nanos);
+        h.write_u64(pid);
+        h.write_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        parts.push(format!("{:08x}", h.finish() as u32));
+    }
+    parts.join("")
+}
+
+fn token_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
+    if !dir.exists() {
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create app data dir: {}", e))?;
+    }
+    Ok(dir.join("mobile_token.txt"))
+}
+
+fn load_or_create_token(app: &AppHandle) -> String {
+    if let Ok(path) = token_file_path(app) {
+        if let Ok(existing) = fs::read_to_string(&path) {
+            let trimmed = existing.trim();
+            if trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                return trimmed.to_string();
+            }
+        }
+        let fresh = generate_token();
+        let _ = fs::write(&path, &fresh);
+        return fresh;
+    }
+    generate_token()
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_tailscale_ip(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    // Tailscale uses CGNAT range 100.64.0.0/10
+    octets[0] == 100 && (octets[1] >= 64 && octets[1] <= 127)
+}
+
+fn detect_network_ips() -> (Option<String>, Option<String>) {
+    let mut lan_ip: Option<String> = None;
+    let mut tailscale_ip: Option<String> = None;
+
+    // Best-effort primary LAN IP via UDP route lookup (no packets sent)
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("1.1.1.1:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                if let std::net::IpAddr::V4(v4) = addr.ip() {
+                    if !v4.is_loopback() && !v4.is_unspecified() {
+                        if is_tailscale_ip(v4) {
+                            tailscale_ip = Some(v4.to_string());
+                        } else {
+                            lan_ip = Some(v4.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also parse Windows `ipconfig` / Unix `ip` or `hostname -I` for Tailscale 100.64.x.x
+    if tailscale_ip.is_none() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new("ipconfig");
+            cmd.creation_flags(0x0800_0000);
+            if let Ok(out) = cmd.output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some((_, rest)) = line.split_once(':') {
+                        let candidate = rest.trim();
+                        if let Ok(ip) = candidate.parse::<Ipv4Addr>() {
+                            if is_tailscale_ip(ip) {
+                                tailscale_ip = Some(ip.to_string());
+                            } else if lan_ip.is_none() && ip.is_private() {
+                                lan_ip = Some(ip.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(out) = std::process::Command::new("hostname").arg("-I").output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for tok in text.split_whitespace() {
+                    if let Ok(ip) = tok.parse::<Ipv4Addr>() {
+                        if is_tailscale_ip(ip) {
+                            tailscale_ip = Some(ip.to_string());
+                        } else if lan_ip.is_none() && ip.is_private() {
+                            lan_ip = Some(ip.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (lan_ip, tailscale_ip)
+}
+
+fn build_status(inner: &ServerInner, client_count: usize) -> MobileServerStatus {
+    let (lan_ip, tailscale_ip) = if inner.running {
+        detect_network_ips()
+    } else {
+        (None, None)
+    };
+    let mut urls = Vec::new();
+    if inner.running {
+        if let Some(ref ts) = tailscale_ip {
+            urls.push(format!("http://{}:{}/?mobile=1&token={}", ts, inner.port, inner.token));
+        }
+        if let Some(ref lan) = lan_ip {
+            urls.push(format!("http://{}:{}/?mobile=1&token={}", lan, inner.port, inner.token));
+        }
+        urls.push(format!("http://127.0.0.1:{}/?mobile=1&token={}", inner.port, inner.token));
+    }
+    MobileServerStatus {
+        running: inner.running,
+        port: inner.port,
+        token: inner.token.clone(),
+        urls,
+        lan_ip,
+        tailscale_ip,
+        client_count,
+        error: inner.error.clone(),
+    }
+}
+
+impl MobileServerManager {
+    pub fn status(&self, app: &AppHandle) -> MobileServerStatus {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.token.is_empty() {
+            inner.token = load_or_create_token(app);
+        }
+        let clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner()).len();
+        build_status(&inner, clients)
+    }
+
+    pub fn set_active_theme(&self, palette: Option<Value>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.active_theme = palette.clone();
+        drop(inner);
+        self.broadcast_event("theme-updated", &json!({ "palette": palette }));
+    }
+
+    pub fn get_active_theme(&self) -> Option<Value> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_theme
+            .clone()
+    }
+
+    pub fn regenerate_token(&self, app: &AppHandle) -> MobileServerStatus {
+        let fresh = generate_token();
+        if let Ok(path) = token_file_path(app) {
+            let _ = fs::write(&path, &fresh);
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.token = fresh;
+        // Disconnect existing SSE clients so they must re-pair
+        let mut clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
+        clients.clear();
+        build_status(&inner, 0)
+    }
+
+    pub fn broadcast_event(&self, event_name: &str, data: &Value) {
+        let Ok(json_str) = serde_json::to_string(data) else {
+            return;
+        };
+        let frame = format!("event: {}\ndata: {}\n\n", event_name, json_str);
+        let mut clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
+        clients.retain(|tx| tx.send(frame.clone()).is_ok());
+    }
+
+    pub fn start(&self, app: AppHandle, port: Option<u16>) -> Result<MobileServerStatus, String> {
+        let target_port = port.unwrap_or(DEFAULT_PORT);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.token.is_empty() {
+                inner.token = load_or_create_token(&app);
+            }
+            if inner.running {
+                let clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner()).len();
+                return Ok(build_status(&inner, clients));
+            }
+            inner.error = None;
+        }
+
+        let listener = TcpListener::bind(("0.0.0.0", target_port)).map_err(|e| {
+            let msg = format!("Failed to bind mobile server on port {}: {}", target_port, e);
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.error = Some(msg.clone());
+            msg
+        })?;
+        let _ = listener.set_nonblocking(true);
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.running = true;
+            inner.port = target_port;
+            inner.stop_flag = Some(Arc::clone(&stop_flag));
+        }
+
+        let manager = self.clone();
+        let app_for_thread = app.clone();
+        thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _addr)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mgr = manager.clone();
+                        let app_clone = app_for_thread.clone();
+                        thread::spawn(move || {
+                            handle_connection(stream, app_clone, mgr);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(80));
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+            let mut inner = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.running = false;
+            inner.stop_flag = None;
+        });
+
+        Ok(self.status(&app))
+    }
+
+    pub fn stop(&self) {
+        let stop_flag = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.running = false;
+            inner.stop_flag.take()
+        };
+        if let Some(flag) = stop_flag {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let mut clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
+        clients.clear();
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_query(qs: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in qs.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("webmanifest") => "application/manifest+json; charset=utf-8",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
+        Some("avif") => "image/avif",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        _ => "application/octet-stream",
+    }
+}
+
+fn find_dist_dir(app: &AppHandle) -> Option<PathBuf> {
+    if let Some(root) = compile_time_repo_root() {
+        let d = root.join("dist");
+        if d.join("index.html").is_file() {
+            return Some(d);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let d = dir.join("dist");
+            if d.join("index.html").is_file() {
+                return Some(d);
+            }
+        }
+    }
+    if let Ok(res) = app.path().resource_dir() {
+        let d = res.join("dist");
+        if d.join("index.html").is_file() {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    let header = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+        status,
+        content_type,
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn write_json(stream: &mut TcpStream, status: &str, value: &Value) {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    write_response(stream, status, "application/json; charset=utf-8", &body);
+}
+
+fn write_error(stream: &mut TcpStream, status: &str, message: &str) {
+    write_json(stream, status, &json!({ "error": message }));
+}
+
+fn handle_sse(mut stream: TcpStream, manager: MobileServerManager) {
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\nX-Accel-Buffering: no\r\n\r\n";
+    if stream.write_all(header.as_bytes()).is_err() {
+        return;
+    }
+    let _ = stream.write_all(b": connected\n\n");
+    let _ = stream.flush();
+
+    let (tx, rx) = mpsc::channel::<String>();
+    {
+        let mut clients = manager.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
+        clients.push(tx);
+    }
+
+    loop {
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(frame) => {
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerManager) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+    let mut out = stream;
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        write_error(&mut out, "400 Bad Request", "Malformed request line");
+        return;
+    }
+    let method = parts[0].to_string();
+    let raw_target = parts[1].to_string();
+    let (path, qs) = raw_target.split_once('?').unwrap_or((&raw_target, ""));
+    let path = path.to_string();
+    let query = parse_query(qs);
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            Err(_) => return,
+        }
+    }
+
+    if method == "OPTIONS" {
+        write_response(&mut out, "204 No Content", "text/plain", b"");
+        return;
+    }
+
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    // Cap body at 25 MB (plenty for state JSON + image uploads)
+    if content_length > 25 * 1024 * 1024 {
+        write_error(&mut out, "413 Payload Too Large", "Request body too large");
+        return;
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body).is_err() {
+        write_error(&mut out, "400 Bad Request", "Failed to read request body");
+        return;
+    }
+
+    // Dynamic PWA manifest (public, no secrets)
+    if path == "/manifest.webmanifest" {
+        let manifest = json!({
+            "name": "ZenithGUI Mobile",
+            "short_name": "ZenithGUI",
+            "start_url": "/?mobile=1",
+            "display": "standalone",
+            "background_color": "#1e1f1c",
+            "theme_color": "#1e1f1c",
+            "orientation": "portrait-primary"
+        });
+        write_response(
+            &mut out,
+            "200 OK",
+            "application/manifest+json; charset=utf-8",
+            manifest.to_string().as_bytes(),
+        );
+        return;
+    }
+
+    // Authenticated API routes
+    if path.starts_with("/api/") {
+        let expected_token = {
+            let inner = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.token.clone()
+        };
+        let provided = headers
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .map(str::trim)
+            .or_else(|| query.get("token").map(String::as_str))
+            .unwrap_or("");
+
+        if !constant_time_eq(&expected_token, provided) {
+            write_error(&mut out, "401 Unauthorized", "Invalid or missing pairing token");
+            return;
+        }
+
+        handle_api(&mut out, &method, &path, &query, &body, &app, &manager);
+        return;
+    }
+
+    // Static assets / SPA fallback
+    let Some(dist_dir) = find_dist_dir(&app) else {
+        write_error(
+            &mut out,
+            "503 Service Unavailable",
+            "Built frontend (dist/) not found. Run npm run build first.",
+        );
+        return;
+    };
+
+    let rel = path.trim_start_matches('/');
+    let mut file_path = if rel.is_empty() {
+        dist_dir.join("index.html")
+    } else {
+        let candidate = dist_dir.join(rel);
+        // Prevent path traversal
+        if let (Ok(canon_dist), Ok(canon_cand)) = (dist_dir.canonicalize(), candidate.canonicalize()) {
+            if canon_cand.starts_with(&canon_dist) && canon_cand.is_file() {
+                canon_cand
+            } else {
+                dist_dir.join("index.html")
+            }
+        } else {
+            dist_dir.join("index.html")
+        }
+    };
+
+    if !file_path.is_file() {
+        file_path = dist_dir.join("index.html");
+    }
+
+    match fs::read(&file_path) {
+        Ok(bytes) => {
+            write_response(&mut out, "200 OK", mime_for_path(&file_path), &bytes);
+        }
+        Err(_) => {
+            write_error(&mut out, "404 Not Found", "Asset not found");
+        }
+    }
+}
+
+fn parse_json_body(body: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice(body).map_err(|e| format!("Invalid JSON body: {}", e))
+}
+
+fn handle_api(
+    out: &mut TcpStream,
+    method: &str,
+    path: &str,
+    query: &HashMap<String, String>,
+    body: &[u8],
+    app: &AppHandle,
+    manager: &MobileServerManager,
+) {
+    match (method, path) {
+        ("GET", "/api/ping") => {
+            write_json(out, "200 OK", &json!({ "ok": true }));
+        }
+        ("GET", "/api/events") => {
+            if let Ok(cloned) = out.try_clone() {
+                let _ = cloned.set_write_timeout(None);
+                handle_sse(cloned, manager.clone());
+            }
+        }
+        ("GET", "/api/theme") => {
+            write_json(out, "200 OK", &json!({ "palette": manager.get_active_theme() }));
+        }
+        ("GET", "/api/state") => match load_app_state(app.clone()) {
+            Ok(Some(raw)) => {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    write_json(out, "200 OK", &val);
+                } else {
+                    write_json(out, "200 OK", &Value::Null);
+                }
+            }
+            Ok(None) => write_json(out, "200 OK", &Value::Null),
+            Err(e) => write_error(out, "500 Internal Server Error", &e),
+        },
+        ("POST", "/api/state") => {
+            let Ok(raw) = std::str::from_utf8(body) else {
+                write_error(out, "400 Bad Request", "UTF-8 required");
+                return;
+            };
+            let parsed: Value = match serde_json::from_str(raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_error(out, "400 Bad Request", &format!("Invalid JSON: {}", e));
+                    return;
+                }
+            };
+            match save_app_state(app.clone(), raw.to_string()) {
+                Ok(()) => {
+                    let _ = app.emit("mobile-state-updated", &parsed);
+                    manager.broadcast_event("state-updated", &parsed);
+                    write_json(out, "200 OK", &json!({ "ok": true }));
+                }
+                Err(e) => write_error(out, "500 Internal Server Error", &e),
+            }
+        }
+        ("GET", "/api/harnesses") => {
+            let list = adapters::detect_harnesses();
+            write_json(out, "200 OK", &serde_json::to_value(list).unwrap_or(json!([])));
+        }
+        ("GET", "/api/models") => {
+            let harness = query.get("harness").cloned().unwrap_or_default();
+            match adapters::list_harness_models(&harness) {
+                Ok(models) => {
+                    write_json(out, "200 OK", &serde_json::to_value(models).unwrap_or(json!([])));
+                }
+                Err(e) => write_error(out, "400 Bad Request", &e),
+            }
+        }
+        ("GET", "/api/usage") => {
+            let harness = query.get("harness").cloned().unwrap_or_default();
+            let res = match harness.as_str() {
+                "agy" => adapters::run_quick_command("agy", &["usage".to_string()]),
+                "claude" => adapters::run_quick_command(
+                    "claude",
+                    &[
+                        "-p".to_string(),
+                        "/usage".to_string(),
+                        "--output-format".to_string(),
+                        "text".to_string(),
+                    ],
+                ),
+                _ => Err(format!("Usage not supported for '{}'.", harness)),
+            };
+            match res {
+                Ok(text) => write_json(out, "200 OK", &json!({ "text": text })),
+                Err(e) => write_error(out, "400 Bad Request", &e),
+            }
+        }
+        ("GET", "/api/projects/discover") => {
+            let list = discover_local_projects_impl();
+            write_json(out, "200 OK", &serde_json::to_value(list).unwrap_or(json!([])));
+        }
+        ("POST", "/api/projects/ensure") => {
+            let Ok(v) = parse_json_body(body) else {
+                write_error(out, "400 Bad Request", "Invalid JSON");
+                return;
+            };
+            let p = v.get("path").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            match ensure_project_dir(p) {
+                Ok(norm) => write_json(out, "200 OK", &json!({ "path": norm })),
+                Err(e) => write_error(out, "400 Bad Request", &e),
+            }
+        }
+        ("POST", "/api/runs/start") => {
+            let Ok(v) = parse_json_body(body) else {
+                write_error(out, "400 Bad Request", "Invalid JSON");
+                return;
+            };
+            let tab_id = v.get("tabId").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let harness = v.get("harness").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let model = v.get("model").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let project_path = v.get("projectPath").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let prompt = v.get("prompt").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let session_id = v.get("sessionId").and_then(|s| s.as_str()).map(str::to_string);
+            let approval_mode = v.get("approvalMode").and_then(|s| s.as_str()).map(str::to_string);
+            let allowed_tools = v.get("allowedTools").and_then(|s| s.as_str()).map(str::to_string);
+
+            let (args, stdin_line) = match harness.as_str() {
+                "agy" => (
+                    agy::build_run_args(
+                        &prompt,
+                        &model,
+                        session_id.as_deref(),
+                        approval_mode.as_deref(),
+                        allowed_tools.as_deref(),
+                    ),
+                    None,
+                ),
+                "claude" => (
+                    claude::build_run_args(
+                        &prompt,
+                        &model,
+                        session_id.as_deref(),
+                        approval_mode.as_deref(),
+                        allowed_tools.as_deref(),
+                    ),
+                    Some(claude::build_interactive_user_message(&prompt)),
+                ),
+                other => {
+                    write_error(out, "400 Bad Request", &format!("Unsupported harness '{}'", other));
+                    return;
+                }
+            };
+
+            let run_id = next_run_id(&tab_id);
+            match adapters::spawn_stream_run(
+                app.clone(),
+                tab_id.clone(),
+                run_id.clone(),
+                harness,
+                model,
+                project_path,
+                args,
+                stdin_line,
+            ) {
+                Ok(()) => {
+                    write_json(out, "200 OK", &json!({ "runId": run_id }));
+                }
+                Err(e) => write_error(out, "500 Internal Server Error", &e),
+            }
+        }
+        ("POST", "/api/runs/compact") => {
+            let Ok(v) = parse_json_body(body) else {
+                write_error(out, "400 Bad Request", "Invalid JSON");
+                return;
+            };
+            let tab_id = v.get("tabId").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let harness = v.get("harness").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let model = v.get("model").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let project_path = v.get("projectPath").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let session_id = v.get("sessionId").and_then(|s| s.as_str()).map(str::to_string);
+
+            let args = match harness.as_str() {
+                "agy" => agy::build_compact_args(&model, session_id.as_deref()),
+                "claude" => claude::build_compact_args(&model, session_id.as_deref()),
+                other => {
+                    write_error(out, "400 Bad Request", &format!("Compaction not supported for '{}'", other));
+                    return;
+                }
+            };
+
+            let run_id = next_run_id(&tab_id);
+            match adapters::spawn_stream_run(
+                app.clone(),
+                tab_id,
+                run_id.clone(),
+                harness,
+                model,
+                project_path,
+                args,
+                None,
+            ) {
+                Ok(()) => write_json(out, "200 OK", &json!({ "runId": run_id })),
+                Err(e) => write_error(out, "500 Internal Server Error", &e),
+            }
+        }
+        ("POST", "/api/runs/cancel") => {
+            let Ok(v) = parse_json_body(body) else {
+                write_error(out, "400 Bad Request", "Invalid JSON");
+                return;
+            };
+            let tab_id = v.get("tabId").and_then(|s| s.as_str()).unwrap_or("");
+            let cancelled = app.state::<SubprocessManager>().cancel(tab_id);
+            write_json(out, "200 OK", &json!({ "cancelled": cancelled }));
+        }
+        ("POST", "/api/runs/permission") => {
+            let Ok(v) = parse_json_body(body) else {
+                write_error(out, "400 Bad Request", "Invalid JSON");
+                return;
+            };
+            let tab_id = v.get("tabId").and_then(|s| s.as_str()).unwrap_or("");
+            let harness = v.get("harness").and_then(|s| s.as_str()).unwrap_or("");
+            let request_id = v.get("requestId").and_then(|s| s.as_str()).unwrap_or("");
+            let decision = v.get("decision").and_then(|s| s.as_str()).unwrap_or("deny");
+            let input = v.get("input").cloned().unwrap_or(json!({}));
+
+            let payload = match harness {
+                "claude" => claude::build_control_response(request_id, decision, &input),
+                "agy" => serde_json::to_string(&json!({
+                    "type": "permission_response",
+                    "request_id": request_id,
+                    "decision": if decision == "deny" { "deny" } else { "allow" }
+                }))
+                .unwrap_or_default(),
+                other => {
+                    write_error(out, "400 Bad Request", &format!("Unsupported harness '{}'", other));
+                    return;
+                }
+            };
+            match app.state::<SubprocessManager>().send_stdin_line(tab_id, &payload) {
+                Ok(()) => write_json(out, "200 OK", &json!({ "ok": true })),
+                Err(e) => write_error(out, "400 Bad Request", &e),
+            }
+        }
+        ("GET", "/api/history") => {
+            let project_path = query.get("projectPath").cloned();
+            let harness = query.get("harness").cloned().unwrap_or_else(|| "all".to_string());
+            let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok());
+            let list = tauri::async_runtime::block_on(history::list_past_conversations(
+                project_path,
+                Some(harness),
+                limit,
+            ));
+            write_json(out, "200 OK", &serde_json::to_value(list).unwrap_or(json!([])));
+        }
+        ("GET", "/api/history/transcript") => {
+            let session_id = query.get("sessionId").cloned().unwrap_or_default();
+            let project_path = query.get("projectPath").cloned();
+            match tauri::async_runtime::block_on(history::load_claude_transcript(
+                session_id,
+                project_path,
+            )) {
+                Ok(msgs) => {
+                    write_json(out, "200 OK", &serde_json::to_value(msgs).unwrap_or(json!([])));
+                }
+                Err(e) => write_error(out, "400 Bad Request", &e),
+            }
+        }
+        ("GET", "/api/git/status") => {
+            let project_path = query.get("projectPath").cloned().unwrap_or_default();
+            match tauri::async_runtime::block_on(git::git_status_summary(project_path)) {
+                Ok(status) => {
+                    write_json(out, "200 OK", &serde_json::to_value(status).unwrap_or(json!({})));
+                }
+                Err(e) => write_error(out, "400 Bad Request", &e),
+            }
+        }
+        ("GET", "/api/git/diff") => {
+            let project_path = query.get("projectPath").cloned().unwrap_or_default();
+            let max_chars = query.get("maxChars").and_then(|s| s.parse::<usize>().ok());
+            match tauri::async_runtime::block_on(git::git_diff_summary(project_path, max_chars)) {
+                Ok(diff) => write_json(out, "200 OK", &json!({ "diff": diff })),
+                Err(e) => write_error(out, "400 Bad Request", &e),
+            }
+        }
+        ("POST", "/api/git/commit-message") => {
+            let Ok(v) = parse_json_body(body) else {
+                write_error(out, "400 Bad Request", "Invalid JSON");
+                return;
+            };
+            let project_path = v.get("projectPath").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let preferred_harness = v.get("preferredHarness").and_then(|s| s.as_str()).map(str::to_string);
+            let task_hint = v.get("taskHint").and_then(|s| s.as_str()).map(str::to_string);
+            match tauri::async_runtime::block_on(git::git_generate_commit_message(
+                project_path,
+                preferred_harness,
+                task_hint,
+            )) {
+                Ok(message) => write_json(out, "200 OK", &json!({ "message": message })),
+                Err(e) => write_error(out, "500 Internal Server Error", &e),
+            }
+        }
+        ("POST", "/api/git/commit") => {
+            let Ok(v) = parse_json_body(body) else {
+                write_error(out, "400 Bad Request", "Invalid JSON");
+                return;
+            };
+            let project_path = v.get("projectPath").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let message = v.get("message").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            match tauri::async_runtime::block_on(git::git_commit_all(project_path, message)) {
+                Ok(res) => {
+                    write_json(out, "200 OK", &serde_json::to_value(res).unwrap_or(json!({})));
+                }
+                Err(e) => write_error(out, "400 Bad Request", &e),
+            }
+        }
+        ("POST", "/api/git/push") => {
+            let Ok(v) = parse_json_body(body) else {
+                write_error(out, "400 Bad Request", "Invalid JSON");
+                return;
+            };
+            let project_path = v.get("projectPath").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            match tauri::async_runtime::block_on(git::git_push(project_path)) {
+                Ok(res) => {
+                    write_json(out, "200 OK", &serde_json::to_value(res).unwrap_or(json!({})));
+                }
+                Err(e) => write_error(out, "400 Bad Request", &e),
+            }
+        }
+        ("GET", "/api/file") => {
+            let Some(raw_path) = query.get("path") else {
+                write_error(out, "400 Bad Request", "Missing path parameter");
+                return;
+            };
+            let file_path = PathBuf::from(raw_path);
+            let ext = file_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !IMAGE_EXTS.contains(&ext.as_str()) {
+                write_error(out, "403 Forbidden", "Only image files are served via mobile endpoint");
+                return;
+            }
+            if !file_path.is_file() {
+                write_error(out, "404 Not Found", "Image file not found");
+                return;
+            }
+            match fs::read(&file_path) {
+                Ok(bytes) => write_response(out, "200 OK", mime_for_path(&file_path), &bytes),
+                Err(e) => write_error(out, "500 Internal Server Error", &e.to_string()),
+            }
+        }
+        ("POST", "/api/attachments") => {
+            let Ok(v) = parse_json_body(body) else {
+                write_error(out, "400 Bad Request", "Invalid JSON");
+                return;
+            };
+            let filename = v.get("filename").and_then(|s| s.as_str()).unwrap_or("image.png").to_string();
+            let data_base64 = v.get("dataBase64").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            match save_clipboard_attachment(app.clone(), filename, data_base64) {
+                Ok(saved) => write_json(out, "200 OK", &json!({ "path": saved })),
+                Err(e) => write_error(out, "400 Bad Request", &e),
+            }
+        }
+        ("GET", "/api/remote-control") => {
+            let rc = app.state::<RemoteControlManager>();
+            write_json(out, "200 OK", &serde_json::to_value(rc.statuses()).unwrap_or(json!([])));
+        }
+        _ => write_error(out, "404 Not Found", "Unknown API endpoint"),
+    }
+}

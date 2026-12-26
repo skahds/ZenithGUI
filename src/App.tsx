@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   DEFAULT_USAGE,
   HARNESS_CONTEXT_LIMITS,
@@ -67,6 +68,7 @@ import { FileTreeSidebar } from "./components/FileTreeSidebar";
 import { FilePreviewPane } from "./components/FilePreviewPane";
 import { ImagePopupModal } from "./components/ImagePopupModal";
 import { ThemePopover } from "./components/ThemePopover";
+import { MobileRemotePanel } from "./components/MobileRemotePanel";
 import { ChatBackdrop } from "./components/ChatBackdrop";
 import {
   applyPaletteToDocument,
@@ -2024,7 +2026,35 @@ export function App() {
 
   useEffect(() => {
     applyPaletteToDocument(activeThemePalette);
+    if (isTauriRuntime()) {
+      void invoke("sync_mobile_theme", { palette: activeThemePalette }).catch(() => {});
+    }
   }, [activeThemePalette]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    listen<{
+      projects?: Project[];
+      tabs?: TabSession[];
+      activeTabId?: string | null;
+    }>("mobile-state-updated", (ev) => {
+      const payload = ev.payload;
+      if (!payload) return;
+      if (Array.isArray(payload.projects)) setProjects(payload.projects);
+      if (Array.isArray(payload.tabs)) setTabs(payload.tabs);
+      if (typeof payload.activeTabId === "string" && payload.activeTabId) {
+        setActiveTabId(payload.activeTabId);
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   useEffect(() => {
     void reloadThemes(themeSettings.folder);
@@ -2240,6 +2270,7 @@ export function App() {
                     );
                   })}
                 </div>
+                <MobileRemotePanel />
               </div>
             )}
           </div>

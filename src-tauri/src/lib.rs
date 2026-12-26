@@ -2,6 +2,7 @@ mod adapters;
 mod files;
 mod git;
 mod history;
+mod mobile_server;
 mod themes;
 mod whisper;
 mod window_state;
@@ -24,7 +25,7 @@ use tauri::{AppHandle, Manager, State};
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn next_run_id(tab_id: &str) -> String {
+pub(crate) fn next_run_id(tab_id: &str) -> String {
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("run-{}-{}", &tab_id[..tab_id.len().min(6)], seq)
 }
@@ -306,7 +307,7 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn discover_local_projects_impl() -> Vec<DiscoveredProject> {
+pub(crate) fn discover_local_projects_impl() -> Vec<DiscoveredProject> {
     let Some(home) = user_home_dir() else {
         return Vec::new();
     };
@@ -457,6 +458,11 @@ fn save_app_state(app: AppHandle, json: String) -> Result<(), String> {
         .map_err(|e| format!("Failed to write temp state '{}': {}", tmp_path.display(), e))?;
     fs::rename(&tmp_path, &path)
         .map_err(|e| format!("Failed to persist state '{}': {}", path.display(), e))?;
+    if let Some(ms) = app.try_state::<mobile_server::MobileServerManager>() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) {
+            ms.broadcast_event("state-updated", &val);
+        }
+    }
     Ok(())
 }
 
@@ -545,7 +551,7 @@ struct LocalUpdateInfo {
     summary: String,
 }
 
-fn compile_time_repo_root() -> Option<PathBuf> {
+pub(crate) fn compile_time_repo_root() -> Option<PathBuf> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .map(Path::to_path_buf)
@@ -881,11 +887,54 @@ async fn generate_session_title(
     .map_err(|e| format!("Session title task failed: {}", e))?
 }
 
+#[tauri::command]
+fn get_mobile_server_status(
+    app: AppHandle,
+    ms: State<'_, mobile_server::MobileServerManager>,
+) -> mobile_server::MobileServerStatus {
+    ms.status(&app)
+}
+
+#[tauri::command]
+fn start_mobile_server(
+    app: AppHandle,
+    ms: State<'_, mobile_server::MobileServerManager>,
+    port: Option<u16>,
+) -> Result<mobile_server::MobileServerStatus, String> {
+    ms.start(app, port)
+}
+
+#[tauri::command]
+fn stop_mobile_server(
+    app: AppHandle,
+    ms: State<'_, mobile_server::MobileServerManager>,
+) -> mobile_server::MobileServerStatus {
+    ms.stop();
+    ms.status(&app)
+}
+
+#[tauri::command]
+fn regenerate_mobile_token(
+    app: AppHandle,
+    ms: State<'_, mobile_server::MobileServerManager>,
+) -> mobile_server::MobileServerStatus {
+    ms.regenerate_token(&app)
+}
+
+#[tauri::command]
+fn sync_mobile_theme(
+    ms: State<'_, mobile_server::MobileServerManager>,
+    palette: Option<serde_json::Value>,
+) {
+    ms.set_active_theme(palette);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(SubprocessManager::default())
         .manage(RemoteControlManager::default())
+        .manage(mobile_server::MobileServerManager::default())
         .manage(window_state::WindowStateManager::default())
         .setup(|app| {
             window_state::restore(app.handle());
@@ -907,6 +956,11 @@ pub fn run() {
             get_remote_control_status,
             start_remote_control,
             stop_remote_control,
+            get_mobile_server_status,
+            start_mobile_server,
+            stop_mobile_server,
+            regenerate_mobile_token,
+            sync_mobile_theme,
             load_app_state,
             save_app_state,
             save_clipboard_attachment,
@@ -940,6 +994,8 @@ pub fn run() {
             manager.cancel_all();
             let rc = app_handle.state::<RemoteControlManager>();
             rc.stop_all();
+            let ms = app_handle.state::<mobile_server::MobileServerManager>();
+            ms.stop();
         }
     });
 }

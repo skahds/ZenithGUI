@@ -402,11 +402,17 @@ impl SubprocessManager {
 }
 
 pub fn emit_event(app: &AppHandle, tab_id: &str, run_id: &str, event: NormalizedEvent) {
+    use tauri::Manager;
     let payload = CliEventPayload {
         tab_id: tab_id.to_string(),
         run_id: run_id.to_string(),
         event,
     };
+    if let Ok(val) = serde_json::to_value(&payload) {
+        if let Some(ms) = app.try_state::<crate::mobile_server::MobileServerManager>() {
+            ms.broadcast_event("cli-event", &val);
+        }
+    }
     let _ = app.emit("cli-event", payload);
 }
 
