@@ -7,6 +7,8 @@ import {
 } from "../types";
 import { DecoratedAgentBadge, UiIcons } from "../icons";
 import { DecorationPicker } from "./DecorationPicker";
+import { SidebarCharacter } from "./SidebarCharacter";
+import type { ThemeCharacter } from "../themes";
 
 interface RightSidebarProps {
   tabs: TabSession[];
@@ -18,6 +20,8 @@ interface RightSidebarProps {
   onCompact: (tabId: string) => void;
   onHandoffTab: (tabId: string) => void;
   onAskPeerReview: (tabId: string) => void;
+  character?: ThemeCharacter | null;
+  characterScale?: number;
 }
 
 function formatTokens(n: number): string {
@@ -35,6 +39,8 @@ export const RightSidebar = memo(function RightSidebar({
   onCompact,
   onHandoffTab,
   onAskPeerReview,
+  character = null,
+  characterScale = 1,
 }: RightSidebarProps) {
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
 
@@ -234,6 +240,12 @@ export const RightSidebar = memo(function RightSidebar({
           </div>
         </div>
       )}
+
+      <SidebarCharacter
+        character={character}
+        status={activeTab?.status ?? "idle"}
+        scale={characterScale}
+      />
 
       <div className="sidebar-footer">
         <div className="rollup-row">

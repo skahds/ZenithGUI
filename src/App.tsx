@@ -59,6 +59,18 @@ import { RightSidebar } from "./components/RightSidebar";
 import { FileTreeSidebar } from "./components/FileTreeSidebar";
 import { FilePreviewPane } from "./components/FilePreviewPane";
 import { ImagePopupModal } from "./components/ImagePopupModal";
+import { ThemePopover } from "./components/ThemePopover";
+import { ChatBackdrop } from "./components/ChatBackdrop";
+import {
+  applyPaletteToDocument,
+  ensureThemeFolder,
+  loadThemeSettings,
+  openThemeFolder,
+  saveThemeSettings,
+  scanThemeFolder,
+  type ThemeCatalog,
+  type ThemeSettings,
+} from "./themes";
 import {
   buildPeerBadgesForProject,
   buildPeerContextHeader,
@@ -225,6 +237,19 @@ export function App() {
   const tabStripRef = useRef<HTMLDivElement | null>(null);
   const suppressTabClickRef = useRef(false);
   const [rcOpen, setRcOpen] = useState(false);
+  const [themeOpen, setThemeOpen] = useState(false);
+  const [themeSettings, setThemeSettings] = useState<ThemeSettings>(() => loadThemeSettings());
+  const [themeCatalog, setThemeCatalog] = useState<ThemeCatalog>(() => ({
+    root: loadThemeSettings().folder,
+    exists: false,
+    palettes: [],
+    backgrounds: [],
+    icons: [],
+    characters: [],
+  }));
+  const [themeLoading, setThemeLoading] = useState(false);
+  const themeRef = useRef<HTMLDivElement | null>(null);
+  const centerMainRef = useRef<HTMLDivElement | null>(null);
   const [importingProjects, setImportingProjects] = useState(false);
   const [collisionNotices, setCollisionNotices] = useState<CollisionNotice[]>([]);
   const tabsRef = useRef<TabSession[]>(tabs);
@@ -1814,6 +1839,60 @@ export function App() {
     return `${claudeQuota.summaryLines.join("\n")}\n\nShown as % remaining. Auto-refreshes every 60s and after Claude runs. Click to refresh now.`;
   }, [claudeQuota]);
 
+  const activeThemePalette = useMemo(
+    () =>
+      themeSettings.paletteId
+        ? themeCatalog.palettes.find((p) => p.id === themeSettings.paletteId) ?? null
+        : null,
+    [themeCatalog.palettes, themeSettings.paletteId]
+  );
+
+  const activeCharacter = useMemo(
+    () =>
+      themeSettings.characterId
+        ? themeCatalog.characters.find((c) => c.id === themeSettings.characterId) ?? null
+        : null,
+    [themeCatalog.characters, themeSettings.characterId]
+  );
+
+  async function reloadThemes(folderOverride?: string) {
+    const targetFolder = (folderOverride ?? themeSettings.folder).trim();
+    if (!targetFolder) return;
+    setThemeLoading(true);
+    try {
+      const catalog = await scanThemeFolder(targetFolder);
+      setThemeCatalog(catalog);
+    } catch {
+      // keep existing catalog on transient read error
+    } finally {
+      setThemeLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    saveThemeSettings(themeSettings);
+  }, [themeSettings]);
+
+  useEffect(() => {
+    applyPaletteToDocument(activeThemePalette);
+  }, [activeThemePalette]);
+
+  useEffect(() => {
+    void reloadThemes(themeSettings.folder);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!themeOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (themeRef.current && !themeRef.current.contains(e.target as Node)) {
+        setThemeOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDocClick);
+    return () => window.removeEventListener("mousedown", onDocClick);
+  }, [themeOpen]);
+
   const activeProject =
     activeTab && activeTab.projectId ? projectsById[activeTab.projectId] ?? null : null;
 
@@ -1960,6 +2039,32 @@ export function App() {
               C {claudeQuotaText}
             </button>
           )}
+          <div className="rc-header-wrap" ref={themeRef}>
+            <button
+              type="button"
+              className={`icon-btn ${themeOpen ? "active" : ""}`}
+              title="Appearance & Themes"
+              aria-expanded={themeOpen}
+              onClick={() => setThemeOpen((v) => !v)}
+            >
+              <UiIcons.Sparkle />
+            </button>
+            {themeOpen && (
+              <ThemePopover
+                settings={themeSettings}
+                catalog={themeCatalog}
+                loading={themeLoading}
+                onChange={setThemeSettings}
+                onReload={(folder) => void reloadThemes(folder)}
+                onOpenFolder={() => {
+                  void ensureThemeFolder(themeSettings.folder)
+                    .then((f) => openThemeFolder(f))
+                    .then(() => reloadThemes(themeSettings.folder));
+                }}
+                onClose={() => setThemeOpen(false)}
+              />
+            )}
+          </div>
           <div className="rc-header-wrap" ref={rcRef}>
             <button
               type="button"
@@ -2079,7 +2184,11 @@ export function App() {
                 />
               </>
             )}
-            <div className="center-main">
+            <div className="center-main" ref={centerMainRef}>
+              <ChatBackdrop
+                settings={themeSettings}
+                containerRef={centerMainRef}
+              />
               {activeTab && !activeProject && (
                 <div key={`sel-${activeTab.id}`} className="pane-enter">
                   <ProjectSelector
@@ -2170,6 +2279,8 @@ export function App() {
             onCompact={handleCompact}
             onHandoffTab={handleHandoffTab}
             onAskPeerReview={(id) => void handleAskPeerReview(id)}
+            character={activeCharacter}
+            characterScale={themeSettings.characterScale}
           />
         </div>
       </div>

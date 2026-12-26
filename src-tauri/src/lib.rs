@@ -1,6 +1,7 @@
 mod adapters;
 mod files;
 mod git;
+mod themes;
 mod whisper;
 mod window_state;
 
@@ -921,7 +922,10 @@ pub fn run() {
             git::git_diff_summary,
             generate_session_title,
             whisper::get_whisper_status,
-            whisper::transcribe_audio
+            whisper::transcribe_audio,
+            themes::ensure_theme_folder,
+            themes::scan_theme_folder,
+            themes::open_theme_folder
         ])
         .build(tauri::generate_context!())
         .expect("error while building ZenithGUI");
