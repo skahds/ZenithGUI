@@ -495,6 +495,7 @@ export function ChatView({
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const findRangesRef = useRef<Range[]>([]);
   const isPinnedToBottomRef = useRef(true);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
   const recorderRef = useRef<VoiceRecorder | null>(null);
   const previewTimerRef = useRef<number | null>(null);
   const previewInFlightRef = useRef(false);
@@ -746,7 +747,15 @@ export function ChatView({
     const el = streamRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    isPinnedToBottomRef.current = distanceFromBottom < 64;
+    const pinned = distanceFromBottom < 64;
+    isPinnedToBottomRef.current = pinned;
+    setShowScrollBottom(!pinned && el.scrollHeight > el.clientHeight + 120);
+  }
+
+  function scrollToBottom() {
+    isPinnedToBottomRef.current = true;
+    setShowScrollBottom(false);
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
   }
 
   async function ingestFiles(files: File[]) {
@@ -990,6 +999,18 @@ export function ChatView({
       </div>
 
       <div className="composer-wrap">
+        {showScrollBottom && (
+          <button
+            type="button"
+            className={`scroll-bottom-btn ${isBusy ? "is-streaming" : ""}`}
+            onClick={scrollToBottom}
+            title="Scroll to latest message"
+            aria-label="Scroll to latest message"
+          >
+            <UiIcons.ChevronDown />
+            <span>{isBusy ? "New output" : "Jump to bottom"}</span>
+          </button>
+        )}
         {queuedPrompts.length > 0 && (
           <div className="queued-prompts-bar" aria-label="Queued prompts">
             <div className="queued-prompts-header">

@@ -123,11 +123,6 @@ function loadSavedWidth(key: string, fallback: number, min: number, max: number)
   return fallback;
 }
 
-function formatShortTokens(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
-}
-
 interface QuotaRow {
   family: string;
   windowLabel: string;
@@ -1922,14 +1917,6 @@ export function App() {
         updateInfo.hasNewerInstaller)
   );
 
-  const runningCount = tabs.filter(
-    (t) => t.status === "running" || t.status === "compacting"
-  ).length;
-  const totalTokens = tabs.reduce(
-    (sum, t) => sum + t.usage.inputTokens + t.usage.outputTokens,
-    0
-  );
-
   const agyQuotaRows = useMemo(() => parseAgyQuota(agyUsageRaw), [agyUsageRaw]);
   const geminiQuotaRows = useMemo(
     () => agyQuotaRows.filter((r) => r.family.toLowerCase().includes("gemini")),
@@ -2118,12 +2105,14 @@ export function App() {
               />
             </svg>
           </span>
-          <span className="brand-title">ZenithGUI</span>
           <span
-            className="brand-version"
+            className="brand-title-wrap"
             title={updateInfo?.summary ?? `ZenithGUI v${__APP_VERSION__}`}
           >
-            v{updateInfo?.currentVersion ?? __APP_VERSION__}
+            <span className="brand-title">ZenithGUI</span>
+            <span className="brand-version-hover" aria-hidden="true">
+              v{updateInfo?.currentVersion ?? __APP_VERSION__}
+            </span>
           </span>
         </div>
 
@@ -2155,11 +2144,6 @@ export function App() {
             >
               {updating ? "Updating..." : "Update"}
             </button>
-          )}
-          {activeTab && (
-            <span className="summary-chip harness-chip">
-              {HARNESS_META[activeTab.harness].label}
-            </span>
           )}
           {geminiQuotaRows.length > 0 && (
             <button
@@ -2274,13 +2258,6 @@ export function App() {
               </div>
             )}
           </div>
-          <span className="summary-chip" title="Active running agents">
-            <span className={`mini-dot ${runningCount > 0 ? "live" : ""}`} />
-            {runningCount} running
-          </span>
-          <span className="summary-chip" title="Total tokens across tabs">
-            {formatShortTokens(totalTokens)} tok
-          </span>
           <button
             type="button"
             className={`icon-btn ${sidebarOpen ? "active" : ""}`}

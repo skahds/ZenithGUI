@@ -17,6 +17,7 @@ import {
 } from "../types";
 import { applyPaletteToDocument } from "../themes";
 import { createNewTab, makeId } from "../store";
+import { renderFormattedText } from "../components/MarkdownRenderer";
 import {
   captureTokenFromUrl,
   clearMobileToken,
@@ -85,11 +86,13 @@ export default function MobileApp() {
   const [draftAttachments, setDraftAttachments] = useState<DraftAttachment[]>([]);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
-  const [sheet, setSheet] = useState<"none" | "new" | "history" | "git">("none");
+  const [sheet, setSheet] = useState<"none" | "new" | "history" | "git" | "agents">("none");
 
   // New chat modal state
   const [discoveredProjects, setDiscoveredProjects] = useState<DiscoveredProject[]>([]);
   const [selectedProjectPath, setSelectedProjectPath] = useState("");
+  const [projectSearch, setProjectSearch] = useState("");
+  const [showCustomPath, setShowCustomPath] = useState(false);
   const [newHarness, setNewHarness] = useState<HarnessKind>("agy");
   const [newModel, setNewModel] = useState("");
   const [modelOptions, setModelOptions] = useState<ModelOption[]>([]);
@@ -519,6 +522,8 @@ export default function MobileApp() {
   };
 
   const openNewChatSheet = async () => {
+    setProjectSearch("");
+    setShowCustomPath(false);
     setSheet("new");
     try {
       const [discovered, models] = await Promise.all([
@@ -755,6 +760,62 @@ export default function MobileApp() {
     );
   }
 
+  const handleCloseTab = async (tabId: string) => {
+    if (!state) return;
+    const remaining = state.tabs.filter((t) => t.id !== tabId);
+    const nextActiveId =
+      state.activeTabId === tabId
+        ? remaining[0]?.id ?? null
+        : state.activeTabId;
+    await persistState({ ...state, tabs: remaining, activeTabId: nextActiveId });
+  };
+
+  const handleStopTab = async (tabId: string) => {
+    try {
+      await mobileApi.cancelRun(token, tabId);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const runningCount = useMemo(
+    () =>
+      (state?.tabs ?? []).filter(
+        (t) => t.status === "running" || t.status === "compacting"
+      ).length,
+    [state?.tabs]
+  );
+
+  const pendingPermCount = (tab: TabSession): number =>
+    tab.messages.reduce(
+      (sum, m) =>
+        sum + (m.permissionRequests?.filter((p) => p.status === "pending").length ?? 0),
+      0
+    );
+
+  const allProjectChoices = useMemo(() => {
+    const saved = (state?.projects ?? []).map((p) => ({
+      name: p.name,
+      path: p.path,
+      saved: true,
+    }));
+    const savedLower = new Set(saved.map((p) => p.path.toLowerCase()));
+    const disc = discoveredProjects
+      .filter((dp) => !savedLower.has(dp.path.toLowerCase()))
+      .map((dp) => ({
+        name: dp.name,
+        path: dp.path,
+        saved: false,
+      }));
+    const combined = [...saved, ...disc];
+    const q = projectSearch.trim().toLowerCase();
+    if (!q) return combined;
+    return combined.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)
+    );
+  }, [state?.projects, discoveredProjects, projectSearch]);
+
   const contextUsed = activeTab?.usage.contextUsed ?? 0;
   const contextLimit =
     activeTab?.usage.contextLimit ??
@@ -767,13 +828,24 @@ export default function MobileApp() {
   return (
     <div className="m-root">
       <header className="m-header">
-        <div className="m-brand">
+        <button
+          type="button"
+          className="m-brand m-brand-btn"
+          onClick={() => setSheet("agents")}
+          title="View all agents"
+        >
           <span className={`m-conn-dot ${connected ? "online" : ""}`} />
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <span className="m-brand-text">
             {activeProject ? activeProject.name : "ZenithGUI"}
           </span>
-        </div>
+          <span className={`m-agent-count ${runningCount > 0 ? "live" : ""}`}>
+            {runningCount > 0 ? `${runningCount} live` : `${state?.tabs.length ?? 0}`}
+          </span>
+        </button>
         <div className="m-header-actions">
+          <button className="m-icon-btn" onClick={() => setSheet("agents")} title="Agents">
+            Agents
+          </button>
           <button className="m-icon-btn" onClick={openHistorySheet} title="Past chats">
             History
           </button>
@@ -781,7 +853,7 @@ export default function MobileApp() {
             Git
           </button>
           <button className="m-icon-btn accent" onClick={openNewChatSheet} title="New chat">
-            + New
+            +
           </button>
         </div>
       </header>
@@ -877,7 +949,13 @@ export default function MobileApp() {
                   </details>
                 )}
 
-                {msg.content && <div className="m-msg-text">{msg.content}</div>}
+                {msg.content && (
+                  msg.role === "user" ? (
+                    <div className="m-msg-text">{msg.content}</div>
+                  ) : (
+                    <div className="m-md">{renderFormattedText(msg.content)}</div>
+                  )
+                )}
 
                 {imgs.length > 0 && (
                   <div className="m-img-grid">
@@ -1034,6 +1112,104 @@ export default function MobileApp() {
         </div>
       </footer>
 
+      {/* Agents Sheet */}
+      {sheet === "agents" && (
+        <div className="m-sheet-backdrop" onClick={() => setSheet("none")}>
+          <div className="m-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="m-sheet-header">
+              <span>
+                Agents ({runningCount} running / {state?.tabs.length ?? 0} total)
+              </span>
+              <button className="m-icon-btn" onClick={() => setSheet("none")}>
+                Close
+              </button>
+            </div>
+            <div className="m-sheet-body">
+              {(state?.tabs ?? []).length === 0 ? (
+                <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
+                  No open agents yet. Tap <strong>+</strong> to start one.
+                </div>
+              ) : (
+                (state?.tabs ?? []).map((tab) => {
+                  const proj = state?.projects.find((p) => p.id === tab.projectId);
+                  const pending = pendingPermCount(tab);
+                  const isTabBusy =
+                    tab.status === "running" || tab.status === "compacting";
+                  const limit =
+                    tab.usage.contextLimit || HARNESS_CONTEXT_LIMITS[tab.harness];
+                  const pct =
+                    limit > 0
+                      ? Math.min(100, Math.round((tab.usage.contextUsed / limit) * 100))
+                      : 0;
+                  return (
+                    <div
+                      key={tab.id}
+                      className={`m-agent-card ${tab.id === activeTab?.id ? "active" : ""}`}
+                      onClick={() => {
+                        void handleSelectTab(tab.id);
+                        setSheet("none");
+                      }}
+                    >
+                      <div className="m-agent-card-top">
+                        <div className="m-agent-card-title">
+                          <span className={`m-tab-status ${tab.status}`} />
+                          <span>{tab.title || "Untitled"}</span>
+                        </div>
+                        <span
+                          className={`m-status-badge ${
+                            pending > 0 ? "warn" : tab.status
+                          }`}
+                        >
+                          {pending > 0
+                            ? `${pending} approval`
+                            : tab.status === "compacting"
+                              ? "compacting"
+                              : tab.status}
+                        </span>
+                      </div>
+                      <div className="m-agent-card-meta">
+                        <span>
+                          {proj?.name ?? "No project"} · {tab.harness} ·{" "}
+                          {tab.model || "default"}
+                        </span>
+                        <span>{pct}% ctx</span>
+                      </div>
+                      <div
+                        className="m-agent-card-actions"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {isTabBusy && (
+                          <button
+                            className="m-icon-btn"
+                            style={{ height: 26, color: "var(--danger)", borderColor: "var(--danger)" }}
+                            onClick={() => void handleStopTab(tab.id)}
+                          >
+                            Stop
+                          </button>
+                        )}
+                        <button
+                          className="m-icon-btn"
+                          style={{ height: 26 }}
+                          onClick={() => void handleCloseTab(tab.id)}
+                        >
+                          Close
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+              <button
+                className="m-btn primary"
+                onClick={() => void openNewChatSheet()}
+              >
+                + New Chat
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* New Chat Sheet */}
       {sheet === "new" && (
         <div className="m-sheet-backdrop" onClick={() => setSheet("none")}>
@@ -1045,55 +1221,76 @@ export default function MobileApp() {
               </button>
             </div>
             <div className="m-sheet-body">
-              <label className="m-field">
-                Project Folder
-                <select
-                  className="m-select"
-                  value={selectedProjectPath}
-                  onChange={(e) => setSelectedProjectPath(e.target.value)}
-                >
-                  <option value="">Choose a project…</option>
-                  {(state?.projects ?? []).map((p) => (
-                    <option key={p.id} value={p.path}>
-                      {p.name} ({p.path})
-                    </option>
-                  ))}
-                  {discoveredProjects
-                    .filter(
-                      (dp) =>
-                        !(state?.projects ?? []).some(
-                          (p) => p.path.toLowerCase() === dp.path.toLowerCase()
-                        )
-                    )
-                    .map((dp) => (
-                      <option key={dp.path} value={dp.path}>
-                        {dp.name} ({dp.path})
-                      </option>
-                    ))}
-                </select>
-              </label>
-
-              <label className="m-field">
-                Or paste folder path
+              <div className="m-field">
+                <span>Project Folder</span>
                 <input
                   className="m-input"
-                  value={selectedProjectPath}
-                  onChange={(e) => setSelectedProjectPath(e.target.value)}
-                  placeholder="D:\code\my-project"
+                  value={projectSearch}
+                  onChange={(e) => setProjectSearch(e.target.value)}
+                  placeholder="Filter projects…"
                 />
-              </label>
+              </div>
 
-              <label className="m-field">
-                CLI Harness
-                <select
-                  className="m-select"
-                  value={newHarness}
-                  onChange={(e) => handleNewHarnessChange(e.target.value as HarnessKind)}
+              <div className="m-project-list">
+                {allProjectChoices.length === 0 ? (
+                  <div className="m-project-empty">No matching projects.</div>
+                ) : (
+                  allProjectChoices.map((proj) => {
+                    const selected =
+                      selectedProjectPath.toLowerCase() === proj.path.toLowerCase();
+                    return (
+                      <button
+                        key={proj.path}
+                        type="button"
+                        className={`m-project-item ${selected ? "selected" : ""}`}
+                        onClick={() => setSelectedProjectPath(proj.path)}
+                      >
+                        <div className="m-project-item-row">
+                          <span className="m-project-item-name">{proj.name}</span>
+                          {proj.saved && <span className="m-saved-pill">Saved</span>}
+                        </div>
+                        <span className="m-project-item-path">{proj.path}</span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              {showCustomPath ? (
+                <label className="m-field">
+                  Custom folder path
+                  <input
+                    className="m-input"
+                    value={selectedProjectPath}
+                    onChange={(e) => setSelectedProjectPath(e.target.value)}
+                    placeholder="D:\code\my-project"
+                  />
+                </label>
+              ) : (
+                <button
+                  type="button"
+                  className="m-link-btn"
+                  onClick={() => setShowCustomPath(true)}
                 >
-                  <option value="agy">Antigravity (agy)</option>
-                  <option value="claude">Claude Code</option>
-                </select>
-              </label>
+                  + Enter custom folder path
+                </button>
+              )}
+
+              <div className="m-field">
+                <span>CLI Harness</span>
+                <div className="m-segmented">
+                  {(["agy", "claude"] as HarnessKind[]).map((h) => (
+                    <button
+                      key={h}
+                      type="button"
+                      className={`m-seg-btn ${newHarness === h ? "active" : ""}`}
+                      onClick={() => void handleNewHarnessChange(h)}
+                    >
+                      {h === "agy" ? "Antigravity (agy)" : "Claude Code"}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               <label className="m-field">
                 Model

@@ -556,7 +556,15 @@ fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerMan
             "display": "standalone",
             "background_color": "#1e1f1c",
             "theme_color": "#1e1f1c",
-            "orientation": "portrait-primary"
+            "orientation": "portrait-primary",
+            "icons": [
+                {
+                    "src": "/icon.png",
+                    "sizes": "512x512",
+                    "type": "image/png",
+                    "purpose": "any maskable"
+                }
+            ]
         });
         write_response(
             &mut out,
@@ -565,6 +573,23 @@ fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerMan
             manifest.to_string().as_bytes(),
         );
         return;
+    }
+
+    // Serve app icon directly (works even if dist/icon.png wasn't rebuilt yet)
+    if path == "/icon.png" || path == "/apple-touch-icon.png" || path == "/favicon.ico" {
+        let candidates = [
+            find_dist_dir(&app).map(|d| d.join("icon.png")),
+            compile_time_repo_root().map(|r| r.join("src-tauri").join("icons").join("icon.png")),
+            compile_time_repo_root().map(|r| r.join("public").join("icon.png")),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if cand.is_file() {
+                if let Ok(bytes) = fs::read(&cand) {
+                    write_response(&mut out, "200 OK", "image/png", &bytes);
+                    return;
+                }
+            }
+        }
     }
 
     // Authenticated API routes
