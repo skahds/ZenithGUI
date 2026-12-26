@@ -203,6 +203,24 @@ export async function generateCommitMessage(
   });
 }
 
+export async function generateSessionTitle(
+  projectPath: string,
+  preferredHarness: HarnessKind,
+  userPrompt: string
+): Promise<string | null> {
+  if (!isTauriRuntime() || preferredHarness === "mock") return null;
+  try {
+    const title = await invoke<string>("generate_session_title", {
+      projectPath,
+      preferredHarness,
+      userPrompt,
+    });
+    return title && title.trim() ? title.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function runLocalUpdate(): Promise<void> {
   if (!isTauriRuntime()) {
     throw new Error("Local updater requires the Tauri desktop runtime.");

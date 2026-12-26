@@ -255,6 +255,55 @@ fn clean_generated_commit_msg(raw: &str) -> String {
     }
 }
 
+pub(crate) fn run_cheap_summary_prompt(
+    project_path: &str,
+    preferred_harness: Option<&str>,
+    prompt: String,
+) -> Result<String, String> {
+    let prefer = preferred_harness.unwrap_or_default();
+    let use_claude = if prefer == "agy" && has_cli("agy") {
+        false
+    } else if has_cli("claude") {
+        true
+    } else if has_cli("agy") {
+        false
+    } else {
+        return Err("No supported CLI (claude or agy) found to generate summary.".to_string());
+    };
+
+    let dir = Path::new(project_path);
+    if use_claude {
+        run_quick_command_in_dir(
+            "claude",
+            &[
+                "-p".to_string(),
+                prompt,
+                "--model".to_string(),
+                "haiku".to_string(),
+                "--tools".to_string(),
+                String::new(),
+                "--output-format".to_string(),
+                "text".to_string(),
+                "--no-session-persistence".to_string(),
+            ],
+            dir,
+        )
+    } else {
+        run_quick_command_in_dir(
+            "agy",
+            &[
+                "-p".to_string(),
+                prompt,
+                "--model".to_string(),
+                "gemini-helium-low".to_string(),
+                "--output-format".to_string(),
+                "text".to_string(),
+            ],
+            dir,
+        )
+    }
+}
+
 #[tauri::command]
 pub async fn git_generate_commit_message(
     project_path: String,
@@ -298,48 +347,7 @@ pub async fn git_generate_commit_message(
             prompt.push_str(&format!("\nDiff:\n{}\n", truncate_chars(&diff_body, 2200)));
         }
 
-        let prefer = preferred_harness.unwrap_or_default();
-        let use_claude = if prefer == "agy" && has_cli("agy") {
-            false
-        } else if has_cli("claude") {
-            true
-        } else if has_cli("agy") {
-            false
-        } else {
-            return Err("No supported CLI (claude or agy) found to generate commit summary.".to_string());
-        };
-
-        let dir = Path::new(&project_path);
-        let raw = if use_claude {
-            run_quick_command_in_dir(
-                "claude",
-                &[
-                    "-p".to_string(),
-                    prompt,
-                    "--model".to_string(),
-                    "haiku".to_string(),
-                    "--tools".to_string(),
-                    String::new(),
-                    "--output-format".to_string(),
-                    "text".to_string(),
-                    "--no-session-persistence".to_string(),
-                ],
-                dir,
-            )?
-        } else {
-            run_quick_command_in_dir(
-                "agy",
-                &[
-                    "-p".to_string(),
-                    prompt,
-                    "--model".to_string(),
-                    "gemini-helium-low".to_string(),
-                    "--output-format".to_string(),
-                    "text".to_string(),
-                ],
-                dir,
-            )?
-        };
+        let raw = run_cheap_summary_prompt(&project_path, preferred_harness.as_deref(), prompt)?;
 
         let cleaned = clean_generated_commit_msg(&raw);
         if cleaned.is_empty() {

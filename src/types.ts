@@ -171,6 +171,7 @@ export interface DraftAttachment {
 export interface TabSession {
   id: string;
   title: string;
+  titleLocked?: boolean;
   projectId: string | null; // null shows the Project Selector before first message
   harness: HarnessKind;
   model: string;

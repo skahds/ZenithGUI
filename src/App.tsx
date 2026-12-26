@@ -43,6 +43,7 @@ import {
   fetchHarnessAccountUsage,
   fetchHarnessModels,
   fetchRemoteControlStatus,
+  generateSessionTitle,
   respondPermission,
   runCliCompact,
   runCliStream,
@@ -1249,9 +1250,10 @@ export function App() {
     const controller = new AbortController();
     abortControllers.current.set(tabId, controller);
 
+    const isFirstMessage = tab.messages.length === 0;
     const titleSeed = prompt.trim() || cleanAttachments[0]?.name || "Attachment";
     const shortTitle =
-      tab.messages.length === 0
+      isFirstMessage
         ? titleSeed.length > 26
           ? `${titleSeed.slice(0, 26)}…`
           : titleSeed
@@ -1294,6 +1296,17 @@ export function App() {
         },
       ],
     }));
+
+    if (isFirstMessage && tab.harness !== "mock" && prompt.trim().length >= 16 && !tab.titleLocked) {
+      const placeholderTitle = shortTitle;
+      void generateSessionTitle(project.path, tab.harness, titleSeed).then((generated) => {
+        if (!generated) return;
+        updateTab(tabId, (t) => {
+          if (t.titleLocked || t.title !== placeholderTitle) return t;
+          return { ...t, title: generated };
+        });
+      });
+    }
 
     const onEvent = (event: NormalizedEvent) => {
       switch (event.type) {

@@ -1,6 +1,7 @@
 mod adapters;
 mod files;
 mod git;
+mod window_state;
 
 use adapters::{
     agy, claude, detect_harnesses as detect_harnesses_impl,
@@ -814,11 +815,82 @@ fn run_local_update() -> Result<(), String> {
     }
 }
 
+fn clean_generated_session_title(raw: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("```"))
+        .unwrap_or("");
+    let without_label = first_line
+        .strip_prefix("Title:")
+        .or_else(|| first_line.strip_prefix("title:"))
+        .unwrap_or(first_line)
+        .trim();
+    let cleaned = without_label
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '`' || c == '*' || c == '#' || c == '-')
+        .trim_end_matches('.')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.chars().count() > 40 {
+        let mut s: String = cleaned.chars().take(39).collect();
+        s = s.trim_end().to_string();
+        s.push('…');
+        s
+    } else {
+        cleaned
+    }
+}
+
+#[tauri::command]
+async fn generate_session_title(
+    project_path: String,
+    preferred_harness: Option<String>,
+    user_prompt: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = user_prompt.trim();
+        if trimmed.is_empty() {
+            return Err("Empty prompt.".to_string());
+        }
+        let snippet: String = if trimmed.chars().count() > 600 {
+            trimmed.chars().take(600).collect()
+        } else {
+            trimmed.to_string()
+        };
+        let prompt = format!(
+            "Write a short session title (3 to 6 words, max 40 chars) summarizing what the user wants to do. Return only the title with no quotes, markdown, or trailing period.\n\nUser request:\n{}",
+            snippet
+        );
+        let raw = git::run_cheap_summary_prompt(
+            &project_path,
+            preferred_harness.as_deref(),
+            prompt,
+        )?;
+        let title = clean_generated_session_title(&raw);
+        if title.is_empty() {
+            Err("CLI returned an empty title.".to_string())
+        } else {
+            Ok(title)
+        }
+    })
+    .await
+    .map_err(|e| format!("Session title task failed: {}", e))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(SubprocessManager::default())
         .manage(RemoteControlManager::default())
+        .manage(window_state::WindowStateManager::default())
+        .setup(|app| {
+            window_state::restore(app.handle());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            window_state::handle_window_event(window, event);
+        })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             ensure_project_dir,
@@ -844,13 +916,15 @@ pub fn run() {
             git::git_status_summary,
             git::git_commit_all,
             git::git_push,
-            git::git_generate_commit_message
+            git::git_generate_commit_message,
+            generate_session_title
         ])
         .build(tauri::generate_context!())
         .expect("error while building ZenithGUI");
 
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+            window_state::flush(app_handle);
             let manager = app_handle.state::<SubprocessManager>();
             manager.cancel_all();
             let rc = app_handle.state::<RemoteControlManager>();
