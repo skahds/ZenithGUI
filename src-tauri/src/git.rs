@@ -359,3 +359,59 @@ pub async fn git_generate_commit_message(
     .await
     .map_err(|e| format!("Commit summary task failed: {}", e))?
 }
+
+#[tauri::command]
+pub async fn git_diff_summary(project_path: String, max_chars: Option<usize>) -> Result<String, String> {
+    let limit = max_chars.unwrap_or(6000).clamp(500, 20000);
+    tauri::async_runtime::spawn_blocking(move || {
+        let top = run_git(&project_path, &["rev-parse", "--is-inside-work-tree"])?;
+        if !top.status.success() {
+            return Ok(String::new());
+        }
+
+        let status_text = run_git(&project_path, &["status", "--short"])
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+
+        let diff_stat = run_git(&project_path, &["diff", "HEAD", "--stat"])
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+
+        let diff_body = run_git(&project_path, &["diff", "HEAD"])
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                run_git(&project_path, &["diff"])
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default()
+            });
+
+        if status_text.is_empty() && diff_body.is_empty() {
+            return Ok(String::new());
+        }
+
+        let mut out = String::new();
+        if !status_text.is_empty() {
+            out.push_str("Changed files:\n");
+            out.push_str(&truncate_chars(&status_text, 1000));
+            out.push_str("\n\n");
+        }
+        if !diff_stat.is_empty() {
+            out.push_str("Diff stat:\n");
+            out.push_str(&truncate_chars(&diff_stat, 800));
+            out.push_str("\n\n");
+        }
+        if !diff_body.is_empty() {
+            out.push_str("Diff:\n");
+            out.push_str(&truncate_chars(&diff_body, limit));
+        }
+
+        Ok(out.trim().to_string())
+    })
+    .await
+    .map_err(|e| format!("Git diff summary task failed: {}", e))?
+}

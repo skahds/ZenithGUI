@@ -917,6 +917,7 @@ pub fn run() {
             git::git_commit_all,
             git::git_push,
             git::git_generate_commit_message,
+            git::git_diff_summary,
             generate_session_title
         ])
         .build(tauri::generate_context!())

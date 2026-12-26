@@ -31,6 +31,9 @@ interface ChatViewProps {
   onRefreshModels: () => void;
   onSend: (prompt: string, attachments?: DraftAttachment[]) => void;
   onSteer: (prompt: string, attachments?: DraftAttachment[]) => void;
+  onQueue: (prompt: string, attachments?: DraftAttachment[]) => void;
+  onRemoveQueued: (queueId: string) => void;
+  onSendQueuedNow: (queueId: string) => void;
   onStop: () => void;
   onChangeDraft: (draft: string) => void;
   onChangeDraftAttachments: (attachments: DraftAttachment[]) => void;
@@ -657,6 +660,9 @@ export function ChatView({
   onRefreshModels,
   onSend,
   onSteer,
+  onQueue,
+  onRemoveQueued,
+  onSendQueuedNow,
   onStop,
   onChangeDraft,
   onChangeDraftAttachments,
@@ -877,6 +883,16 @@ export function ChatView({
     textareaRef.current?.focus();
   }
 
+  function queueDraft() {
+    const trimmed = draft.trim();
+    if (!trimmed && attachments.length === 0) return;
+    if (tab.status !== "running") return;
+    onQueue(trimmed, attachments);
+    textareaRef.current?.focus();
+  }
+
+  const queuedPrompts = tab.queuedPrompts ?? [];
+
   const meta = HARNESS_META[tab.harness];
   const harnessAvail = availability[tab.harness];
   const isAvailable = harnessAvail?.available ?? meta.available;
@@ -1032,6 +1048,43 @@ export function ChatView({
       </div>
 
       <div className="composer-wrap">
+        {queuedPrompts.length > 0 && (
+          <div className="queued-prompts-bar" aria-label="Queued prompts">
+            <div className="queued-prompts-header">
+              <span>Queued ({queuedPrompts.length})</span>
+              <span className="queued-prompts-hint">Auto-sends when current run finishes</span>
+            </div>
+            <div className="queued-prompts-list">
+              {queuedPrompts.map((q, idx) => (
+                <div key={q.id} className="queued-prompt-item">
+                  <span className="queued-prompt-idx">#{idx + 1}</span>
+                  <span className="queued-prompt-text" title={q.text}>
+                    {q.text || `${q.attachments?.length ?? 0} attachment(s)`}
+                  </span>
+                  {q.attachments && q.attachments.length > 0 && (
+                    <span className="queued-prompt-att">+{q.attachments.length} file</span>
+                  )}
+                  <button
+                    type="button"
+                    className="queued-prompt-btn"
+                    title="Interrupt and send now (Steer)"
+                    onClick={() => onSendQueuedNow(q.id)}
+                  >
+                    Steer
+                  </button>
+                  <button
+                    type="button"
+                    className="queued-prompt-remove"
+                    title="Remove from queue"
+                    onClick={() => onRemoveQueued(q.id)}
+                  >
+                    <UiIcons.Close />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         <div
           className={`composer ${dragOver ? "drag-over" : ""}`}
           onDragOver={(e) => {
@@ -1117,7 +1170,7 @@ export function ChatView({
               tab.status === "compacting"
                 ? "Compacting conversation... press Esc or click Stop"
                 : tab.status === "running"
-                  ? "Running... type & press Enter to interrupt & steer, or Esc to stop"
+                  ? "Running... Enter to steer, Ctrl+Enter or Queue to wait, Esc to stop"
                   : `Message ${meta.label} in ${project.name}... (paste or drop files/images)`
             }
             value={draft}
@@ -1127,6 +1180,11 @@ export function ChatView({
               if (e.key === "Escape" && isBusy) {
                 e.preventDefault();
                 onStop();
+                return;
+              }
+              if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && tab.status === "running") {
+                e.preventDefault();
+                queueDraft();
                 return;
               }
               if (e.key === "Enter" && !e.shiftKey) {
@@ -1207,16 +1265,27 @@ export function ChatView({
               {isBusy ? (
                 <>
                   {tab.status === "running" && (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      disabled={!draft.trim() && attachments.length === 0}
-                      title="Interrupt current run and immediately send this prompt"
-                      onClick={submit}
-                    >
-                      <UiIcons.Send />
-                      <span>Steer</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={!draft.trim() && attachments.length === 0}
+                        title="Queue this message to auto-send when the current run finishes (Ctrl+Enter)"
+                        onClick={queueDraft}
+                      >
+                        <span>Queue</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={!draft.trim() && attachments.length === 0}
+                        title="Interrupt current run and immediately send this prompt (Enter)"
+                        onClick={submit}
+                      >
+                        <UiIcons.Send />
+                        <span>Steer</span>
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"

@@ -203,6 +203,18 @@ export async function generateCommitMessage(
   });
 }
 
+export async function fetchGitDiffSummary(
+  projectPath: string,
+  maxChars = 6000
+): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  try {
+    return await invoke<string>("git_diff_summary", { projectPath, maxChars });
+  } catch {
+    return "";
+  }
+}
+
 export async function generateSessionTitle(
   projectPath: string,
   preferredHarness: HarnessKind,

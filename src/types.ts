@@ -168,6 +168,13 @@ export interface DraftAttachment {
   previewDataUrl?: string;
 }
 
+export interface QueuedPrompt {
+  id: string;
+  text: string;
+  attachments?: DraftAttachment[];
+  createdAt: number;
+}
+
 export interface TabSession {
   id: string;
   title: string;
@@ -181,6 +188,7 @@ export interface TabSession {
   messages: ChatMessage[];
   draft?: string;
   draftAttachments?: DraftAttachment[];
+  queuedPrompts?: QueuedPrompt[];
   status: SessionStatus;
   usage: UsageStats;
   cliSessionId?: string;

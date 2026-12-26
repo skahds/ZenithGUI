@@ -16,6 +16,8 @@ interface RightSidebarProps {
   onStopTab: (tabId: string) => void;
   onUpdateDecoration: (tabId: string, next: AgentDecoration) => void;
   onCompact: (tabId: string) => void;
+  onHandoffTab: (tabId: string) => void;
+  onAskPeerReview: (tabId: string) => void;
 }
 
 function formatTokens(n: number): string {
@@ -31,6 +33,8 @@ export const RightSidebar = memo(function RightSidebar({
   onStopTab,
   onUpdateDecoration,
   onCompact,
+  onHandoffTab,
+  onAskPeerReview,
 }: RightSidebarProps) {
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
 
@@ -65,6 +69,10 @@ export const RightSidebar = memo(function RightSidebar({
             const proj = t.projectId ? projectsById[t.projectId] : null;
             const isActive = activeTab?.id === t.id;
             const isBusy = t.status === "running" || t.status === "compacting";
+            const hasPendingPerm = t.messages.some((m) =>
+              m.permissionRequests?.some((pr) => pr.status === "pending")
+            );
+            const queuedCount = t.queuedPrompts?.length ?? 0;
             return (
               <div
                 key={t.id}
@@ -89,6 +97,22 @@ export const RightSidebar = memo(function RightSidebar({
                 <div className="agent-item-body">
                   <div className="agent-item-top">
                     <span className="agent-item-name">{t.title}</span>
+                    {hasPendingPerm && (
+                      <span
+                        className="agent-perm-badge"
+                        title="Waiting for permission approval"
+                      >
+                        !
+                      </span>
+                    )}
+                    {queuedCount > 0 && (
+                      <span
+                        className="agent-queue-badge"
+                        title={`${queuedCount} queued prompt(s)`}
+                      >
+                        +{queuedCount}
+                      </span>
+                    )}
                     <span className="agent-item-tag">
                       {HARNESS_META[t.harness].shortLabel}
                     </span>
@@ -160,6 +184,26 @@ export const RightSidebar = memo(function RightSidebar({
               {activeTab.status === "compacting" ? "Compacting..." : "Compact"}
             </span>
           </button>
+          {activeTab.projectId && activeTab.messages.length > 0 && (
+            <div className="sidebar-action-row">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                title="Open a new tab (preferring another CLI) pre-seeded with this session's summary"
+                onClick={() => onHandoffTab(activeTab.id)}
+              >
+                <span>Hand off</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                title="Open a read-only peer review tab (preferring another CLI) with the current git diff"
+                onClick={() => onAskPeerReview(activeTab.id)}
+              >
+                <span>Peer review</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 

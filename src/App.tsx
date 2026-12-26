@@ -40,6 +40,7 @@ import {
   checkLocalUpdate,
   detectHarnesses,
   discoverLocalProjects,
+  fetchGitDiffSummary,
   fetchHarnessAccountUsage,
   fetchHarnessModels,
   fetchRemoteControlStatus,
@@ -65,6 +66,16 @@ import {
   findPeerCollision,
   type CollisionNotice,
 } from "./sessionAwareness";
+import {
+  buildHandoffPrompt,
+  buildReviewPrompt,
+  pickAlternateHarness,
+} from "./handoff";
+import {
+  isWindowAttentionNeeded,
+  notifyAgentEvent,
+  requestNotificationPermissionIfNeeded,
+} from "./notifications";
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif"]);
 
@@ -218,6 +229,16 @@ export function App() {
   const [collisionNotices, setCollisionNotices] = useState<CollisionNotice[]>([]);
   const tabsRef = useRef<TabSession[]>(tabs);
   tabsRef.current = tabs;
+  const activeTabIdRef = useRef<string>(activeTabId);
+  activeTabIdRef.current = activeTabId;
+  const handleSendRef = useRef<
+    (
+      tabId: string,
+      prompt: string,
+      attachments?: DraftAttachment[],
+      opts?: { steer?: boolean }
+    ) => Promise<void>
+  >(async () => {});
   const lastCollisionAlertRef = useRef<Map<string, number>>(new Map());
   const collisionTimersRef = useRef<Map<string, number>>(new Map());
   const rcRef = useRef<HTMLDivElement | null>(null);
@@ -1200,18 +1221,113 @@ export function App() {
     }
   }
 
+  function handleQueuePrompt(
+    tabId: string,
+    prompt: string,
+    attachments?: DraftAttachment[]
+  ) {
+    const trimmed = prompt.trim();
+    const cleanAttachments = attachments ?? [];
+    if (!trimmed && cleanAttachments.length === 0) return;
+    updateTab(tabId, (t) => ({
+      ...t,
+      draft: "",
+      draftAttachments: [],
+      queuedPrompts: [
+        ...(t.queuedPrompts ?? []),
+        {
+          id: makeId(),
+          text: trimmed,
+          attachments: cleanAttachments.length > 0 ? cleanAttachments : undefined,
+          createdAt: Date.now(),
+        },
+      ],
+      updatedAt: Date.now(),
+    }));
+  }
+
+  function handleRemoveQueuedPrompt(tabId: string, queueId: string) {
+    updateTab(tabId, (t) => ({
+      ...t,
+      queuedPrompts: (t.queuedPrompts ?? []).filter((q) => q.id !== queueId),
+      updatedAt: Date.now(),
+    }));
+  }
+
+  function handleSendQueuedNow(tabId: string, queueId: string) {
+    const tab = tabsRef.current.find((t) => t.id === tabId);
+    const item = tab?.queuedPrompts?.find((q) => q.id === queueId);
+    if (!tab || !item) return;
+    updateTab(tabId, (t) => ({
+      ...t,
+      queuedPrompts: (t.queuedPrompts ?? []).filter((q) => q.id !== queueId),
+      updatedAt: Date.now(),
+    }));
+    void handleSendRef.current(tabId, item.text, item.attachments, {
+      steer: tab.status === "running",
+    });
+  }
+
+  function handleHandoffTab(sourceTabId: string) {
+    const source = tabsRef.current.find((t) => t.id === sourceTabId);
+    if (!source || !source.projectId) return;
+    const project = projectsById[source.projectId];
+    if (!project) return;
+    const alt = pickAlternateHarness(source.harness, availability, modelsByHarness);
+    const prompt = buildHandoffPrompt(source, project);
+    const baseTitle = source.title.replace(/^Handoff:\s*/i, "");
+    const title = `Handoff: ${baseTitle}`.slice(0, 38);
+    const newTab = createNewTab({
+      index: tabsRef.current.length,
+      project,
+      harness: alt.harness,
+      model: alt.model,
+      approvalMode: source.approvalMode,
+      title,
+    });
+    newTab.titleLocked = true;
+    newTab.draft = prompt;
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(newTab.id);
+  }
+
+  async function handleAskPeerReview(sourceTabId: string) {
+    const source = tabsRef.current.find((t) => t.id === sourceTabId);
+    if (!source || !source.projectId) return;
+    const project = projectsById[source.projectId];
+    if (!project) return;
+    const alt = pickAlternateHarness(source.harness, availability, modelsByHarness);
+    const diffSummary = await fetchGitDiffSummary(project.path, 6000);
+    const prompt = buildReviewPrompt(source, project, diffSummary);
+    const baseTitle = source.title.replace(/^Review:\s*/i, "");
+    const title = `Review: ${baseTitle}`.slice(0, 38);
+    const newTab = createNewTab({
+      index: tabsRef.current.length,
+      project,
+      harness: alt.harness,
+      model: alt.model,
+      approvalMode: "plan",
+      title,
+    });
+    newTab.titleLocked = true;
+    newTab.draft = prompt;
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(newTab.id);
+  }
+
   async function handleSend(
     tabId: string,
     prompt: string,
     attachments?: DraftAttachment[],
     opts?: { steer?: boolean }
   ) {
-    const tab = tabs.find((t) => t.id === tabId);
+    const tab = tabsRef.current.find((t) => t.id === tabId);
     if (!tab || !tab.projectId) return;
     if (tab.status === "compacting") return;
     if (tab.status === "running" && !opts?.steer) return;
     const project = projectsById[tab.projectId];
     if (!project) return;
+    requestNotificationPermissionIfNeeded();
 
     const cleanAttachments = attachments ?? [];
     const attachmentLines = cleanAttachments.map((att) => {
@@ -1249,6 +1365,7 @@ export function App() {
     const assistantMsgId = makeId();
     const controller = new AbortController();
     abortControllers.current.set(tabId, controller);
+    let turnHadError = false;
 
     const isFirstMessage = tab.messages.length === 0;
     const titleSeed = prompt.trim() || cleanAttachments[0]?.name || "Attachment";
@@ -1421,7 +1538,7 @@ export function App() {
         case "thinking_delta":
           queueStreamingDelta(tabId, assistantMsgId, "thinking", event.text);
           break;
-        case "permission_request":
+        case "permission_request": {
           flushPendingDeltas();
           updateTab(tabId, (t) => ({
             ...t,
@@ -1443,7 +1560,21 @@ export function App() {
                 : m
             ),
           }));
+          const isActive = activeTabIdRef.current === tabId;
+          if (isWindowAttentionNeeded(isActive)) {
+            const tabTitle =
+              tabsRef.current.find((t) => t.id === tabId)?.title ?? tab.title;
+            notifyAgentEvent({
+              title: `Permission needed: ${tabTitle}`,
+              body: event.reason
+                ? `${event.toolName} — ${event.reason}`
+                : `${event.toolName} is waiting for your approval.`,
+              kind: "permission",
+              onClick: () => setActiveTabId(tabId),
+            });
+          }
           break;
+        }
         case "message_delta":
           queueStreamingDelta(tabId, assistantMsgId, "text", event.text);
           break;
@@ -1464,7 +1595,8 @@ export function App() {
             usage: { ...t.usage, ...event.stats },
           }));
           break;
-        case "error":
+        case "error": {
+          turnHadError = true;
           flushPendingDeltas();
           updateTab(tabId, (t) => ({
             ...t,
@@ -1480,12 +1612,40 @@ export function App() {
                 : m
             ),
           }));
+          const isActiveErr = activeTabIdRef.current === tabId;
+          if (isWindowAttentionNeeded(isActiveErr)) {
+            const tabTitle =
+              tabsRef.current.find((t) => t.id === tabId)?.title ?? tab.title;
+            notifyAgentEvent({
+              title: `Agent error: ${tabTitle}`,
+              body: event.message,
+              kind: "error",
+              onClick: () => setActiveTabId(tabId),
+            });
+          }
           break;
-        case "done":
+        }
+        case "done": {
           flushPendingDeltas();
+          let nextQueued: { id: string; text: string; attachments?: DraftAttachment[] } | null =
+            null;
+          let hadError = turnHadError;
+          let finishedTitle = tab.title;
+          const prevTab = tabsRef.current.find((t) => t.id === tabId);
+          if (prevTab) {
+            finishedTitle = prevTab.title;
+            hadError = hadError || prevTab.status === "error";
+            if (!hadError && prevTab.queuedPrompts && prevTab.queuedPrompts.length > 0) {
+              nextQueued = prevTab.queuedPrompts[0];
+            }
+          }
           updateTab(tabId, (t) => ({
             ...t,
             status: t.status === "error" ? "error" : "idle",
+            queuedPrompts:
+              nextQueued && t.queuedPrompts
+                ? t.queuedPrompts.filter((q) => q.id !== nextQueued!.id)
+                : t.queuedPrompts,
             messages: t.messages.map((m) =>
               m.id === assistantMsgId ? { ...m, isStreaming: false } : m
             ),
@@ -1495,7 +1655,24 @@ export function App() {
           } else if (tab.harness === "claude") {
             refreshClaudeQuota();
           }
+          if (nextQueued) {
+            window.setTimeout(() => {
+              void handleSendRef.current(
+                tabId,
+                nextQueued!.text,
+                nextQueued!.attachments
+              );
+            }, 60);
+          } else if (!hadError && isWindowAttentionNeeded(activeTabIdRef.current === tabId)) {
+            notifyAgentEvent({
+              title: `Done: ${finishedTitle}`,
+              body: `${HARNESS_META[tab.harness].shortLabel} finished responding in ${project.name}.`,
+              kind: "done",
+              onClick: () => setActiveTabId(tabId),
+            });
+          }
           break;
+        }
       }
     };
 
@@ -1541,6 +1718,7 @@ export function App() {
       }
     }
   }
+  handleSendRef.current = handleSend;
 
   useEffect(() => {
     let mounted = true;
@@ -1705,6 +1883,14 @@ export function App() {
               >
                 <DecoratedAgentBadge decoration={tab.decoration} size={18} active={isActive} />
                 <span className="tab-title">{tab.title}</span>
+                {tab.messages.some((m) =>
+                  m.permissionRequests?.some((pr) => pr.status === "pending")
+                ) && (
+                  <span
+                    className="tab-perm-dot"
+                    title="Waiting for permission approval"
+                  />
+                )}
                 {tab.status === "running" && <span className="tab-pulse" />}
                 <button
                   type="button"
@@ -1921,6 +2107,15 @@ export function App() {
                     onSteer={(prompt, attachments) =>
                       handleSend(activeTab.id, prompt, attachments, { steer: true })
                     }
+                    onQueue={(prompt, attachments) =>
+                      handleQueuePrompt(activeTab.id, prompt, attachments)
+                    }
+                    onRemoveQueued={(queueId) =>
+                      handleRemoveQueuedPrompt(activeTab.id, queueId)
+                    }
+                    onSendQueuedNow={(queueId) =>
+                      handleSendQueuedNow(activeTab.id, queueId)
+                    }
                     onStop={() => handleStop(activeTab.id)}
                     onChangeDraft={(draft) =>
                       updateTab(activeTab.id, (t) => ({ ...t, draft }))
@@ -1973,6 +2168,8 @@ export function App() {
             onStopTab={handleStop}
             onUpdateDecoration={handleUpdateDecoration}
             onCompact={handleCompact}
+            onHandoffTab={handleHandoffTab}
+            onAskPeerReview={(id) => void handleAskPeerReview(id)}
           />
         </div>
       </div>
@@ -1989,8 +2186,33 @@ export function App() {
             const hasOthers = tabs.length > 1;
             const hasLeft = idx > 0;
             const hasRight = idx >= 0 && idx < tabs.length - 1;
+            const menuTab = idx >= 0 ? tabs[idx] : null;
+            const canTransfer = Boolean(menuTab?.projectId && menuTab.messages.length > 0);
             return (
               <>
+                <button
+                  type="button"
+                  className="tab-context-item"
+                  disabled={!canTransfer}
+                  onClick={() => {
+                    handleHandoffTab(tabContextMenu.tabId);
+                    setTabContextMenu(null);
+                  }}
+                >
+                  Hand off to New Tab
+                </button>
+                <button
+                  type="button"
+                  className="tab-context-item"
+                  disabled={!canTransfer}
+                  onClick={() => {
+                    void handleAskPeerReview(tabContextMenu.tabId);
+                    setTabContextMenu(null);
+                  }}
+                >
+                  Ask Peer to Review
+                </button>
+                <div className="tab-context-sep" />
                 <button
                   type="button"
                   className="tab-context-item"
