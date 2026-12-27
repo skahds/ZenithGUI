@@ -1,13 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import {
   DEFAULT_USAGE,
   HARNESS_CONTEXT_LIMITS,
   HARNESS_META,
   type AgentDecoration,
   type ApprovalMode,
-  type ChatMessage,
   type ClosedTabRecord,
   type DraftAttachment,
   type FilePreviewTarget,
@@ -15,7 +13,6 @@ import {
   type HarnessKind,
   type LastModelSelection,
   type LocalUpdateInfo,
-  type MessageBlock,
   type ModelOption,
   type NormalizedEvent,
   type PastConversation,
@@ -37,7 +34,6 @@ import {
   saveClosedTabs,
   saveLastApprovalMode,
   saveLastSelection,
-  savePersistedState,
   saveProjects,
   saveTabs,
 } from "./store";
@@ -49,7 +45,6 @@ import {
   detectHarnesses,
   discoverLocalProjects,
   fetchGitDiffSummary,
-  fetchHarnessAccountUsage,
   fetchHarnessModels,
   fetchRemoteControlStatus,
   generateSessionTitle,
@@ -72,6 +67,21 @@ import { ImagePopupModal } from "./components/ImagePopupModal";
 import { ThemePopover } from "./components/ThemePopover";
 import { MobileRemotePanel } from "./components/MobileRemotePanel";
 import { ChatBackdrop } from "./components/ChatBackdrop";
+import { HeaderQuotaBadges } from "./components/HeaderQuotaBadges";
+import { FileContextMenu, TabContextMenu } from "./components/AppContextMenus";
+import {
+  clampNumber,
+  defaultModelsMap,
+  isImageFilePath,
+  loadSavedWidth,
+} from "./utils/domHelpers";
+import {
+  appendMessageBlockRef,
+  appendMessageDelta,
+  useStreamingDeltas,
+} from "./hooks/useStreamingDeltas";
+import { useQuotaPolling } from "./hooks/useQuotaPolling";
+import { useRemoteSync } from "./hooks/useRemoteSync";
 import {
   applyPaletteToDocument,
   ensureThemeFolder,
@@ -99,218 +109,6 @@ import {
   notifyAgentEvent,
   requestNotificationPermissionIfNeeded,
 } from "./notifications";
-
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif"]);
-
-function isImageFilePath(filePath: string): boolean {
-  const clean = filePath.split(/[?#]/)[0];
-  const dot = clean.lastIndexOf(".");
-  if (dot < 0) return false;
-  return IMAGE_EXTS.has(clean.slice(dot + 1).toLowerCase());
-}
-
-function clampNumber(val: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, val));
-}
-
-function loadSavedWidth(key: string, fallback: number, min: number, max: number): number {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    const n = Number(raw);
-    if (Number.isFinite(n)) return clampNumber(n, min, max);
-  } catch {
-    // ignore
-  }
-  return fallback;
-}
-
-interface QuotaRow {
-  family: string;
-  windowLabel: string;
-  shortWindow: string;
-  pct: number;
-  pctText: string;
-  resetAt: string | null;
-}
-
-function parseAgyQuota(raw: string | null): QuotaRow[] {
-  if (!raw) return [];
-  const rows: QuotaRow[] = [];
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split("\t");
-    if (parts.length < 3) continue;
-    const family = parts[0].trim();
-    const windowLabel = parts[1].trim();
-    const pctText = parts[2].trim();
-    const pct = Number.parseFloat(pctText.replace("%", ""));
-    if (Number.isNaN(pct)) continue;
-    const lowerWin = windowLabel.toLowerCase();
-    const shortWindow = lowerWin.includes("five") || lowerWin.includes("5")
-      ? "5h"
-      : lowerWin.includes("week")
-        ? "wk"
-        : windowLabel;
-    rows.push({
-      family,
-      windowLabel,
-      shortWindow,
-      pct,
-      pctText: `${Math.round(pct)}%`,
-      resetAt: parts[3]?.trim() || null,
-    });
-  }
-  return rows;
-}
-
-interface ClaudeQuotaParsed {
-  sessionRemaining: number | null;
-  sessionReset: string | null;
-  weekRemaining: number | null;
-  weekReset: string | null;
-  summaryLines: string[];
-}
-
-function extractClaudeReset(line: string | undefined): string | null {
-  if (!line) return null;
-  const idx = line.search(/resets?\s+/i);
-  if (idx === -1) return null;
-  let text = line.slice(idx).replace(/^resets?\s+/i, "");
-  text = text.replace(/\s*\([^)]*\)/g, "");
-  text = text.replace(/[)\s·,]+$/, "").trim();
-  return text || null;
-}
-
-function formatCountdownFromDate(date: Date, nowMs: number): string {
-  const diffMs = date.getTime() - nowMs;
-  if (diffMs <= 0) return "now";
-  const totalMins = Math.ceil(diffMs / 60_000);
-  if (totalMins < 60) return `${totalMins}m`;
-  if (totalMins < 24 * 60) {
-    const hours = Math.floor(totalMins / 60);
-    const mins = totalMins % 60;
-    return mins > 0 ? `${hours}h${mins}m` : `${hours}h`;
-  }
-  const days = Math.floor(totalMins / (24 * 60));
-  const hours = Math.floor((totalMins % (24 * 60)) / 60);
-  return hours > 0 ? `${days}d${hours}h` : `${days}d`;
-}
-
-function formatResetCountdown(resetAt: string | null, nowMs: number): string | null {
-  if (!resetAt) return null;
-  const date = new Date(resetAt);
-  if (Number.isNaN(date.getTime())) return null;
-  return formatCountdownFromDate(date, nowMs);
-}
-
-const MONTH_INDEX: Record<string, number> = {
-  jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
-  jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
-};
-
-function parseClaudeResetToDate(rawReset: string | null, nowMs: number): Date | null {
-  if (!rawReset) return null;
-  const trimmed = rawReset.trim();
-
-  // Direct ISO or JS-parseable timestamp with year
-  if (/\d{4}-\d{2}-\d{2}/.test(trimmed)) {
-    const parsed = new Date(trimmed);
-    if (!Number.isNaN(parsed.getTime())) return parsed;
-  }
-
-  // Time only: "4pm", "4:30pm", "16:30"
-  const timeOnly = trimmed.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/i);
-  if (timeOnly) {
-    let hour = Number(timeOnly[1]);
-    const min = timeOnly[2] ? Number(timeOnly[2]) : 0;
-    const ampm = timeOnly[3]?.toLowerCase();
-    if (ampm === "pm" && hour < 12) hour += 12;
-    if (ampm === "am" && hour === 12) hour = 0;
-    if (hour > 23 || min > 59) return null;
-    const now = new Date(nowMs);
-    const target = new Date(now);
-    target.setHours(hour, min, 0, 0);
-    if (target.getTime() <= nowMs - 60_000) {
-      target.setDate(target.getDate() + 1);
-    }
-    return target;
-  }
-
-  // Month + Day (+ optional year) (+ optional time):
-  // "Jan 1, 2027, 8am", "Dec 30, 2:00pm", "Jan 2 at 10am", "Dec 30"
-  const mdMatch = trimmed.match(
-    /^([A-Za-z]{3,9})\s+(\d{1,2})(?:[,\s]+(\d{4}))?(?:[,\s]+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?$/i
-  );
-  if (mdMatch) {
-    const mon = MONTH_INDEX[mdMatch[1].slice(0, 3).toLowerCase()];
-    const day = Number(mdMatch[2]);
-    if (mon === undefined || day < 1 || day > 31) return null;
-    const explicitYear = mdMatch[3] ? Number(mdMatch[3]) : null;
-    let hour = mdMatch[4] ? Number(mdMatch[4]) : 0;
-    const min = mdMatch[5] ? Number(mdMatch[5]) : 0;
-    const ampm = mdMatch[6]?.toLowerCase();
-    if (ampm === "pm" && hour < 12) hour += 12;
-    if (ampm === "am" && hour === 12) hour = 0;
-    if (hour > 23 || min > 59) return null;
-    const now = new Date(nowMs);
-    const target = new Date(explicitYear ?? now.getFullYear(), mon, day, hour, min, 0, 0);
-    // Handle Dec -> Jan year rollover when year is omitted
-    if (explicitYear === null && target.getTime() < nowMs - 24 * 60 * 60 * 1000) {
-      target.setFullYear(target.getFullYear() + 1);
-    }
-    return target;
-  }
-
-  return null;
-}
-
-function formatClaudeResetCountdown(rawReset: string | null, nowMs: number): string | null {
-  if (!rawReset) return null;
-  const trimmed = rawReset.trim();
-  // Already relative, e.g. "in 2h 15m"
-  if (/^in\s+/i.test(trimmed)) {
-    return trimmed.replace(/^in\s+/i, "").replace(/\s+/g, "");
-  }
-  const date = parseClaudeResetToDate(trimmed, nowMs);
-  if (date) return formatCountdownFromDate(date, nowMs);
-  return trimmed;
-}
-
-function parseClaudeQuota(raw: string | null): ClaudeQuotaParsed | null {
-  if (!raw) return null;
-  const sessionMatch = raw.match(/Current session:\s*(\d+)%\s*used[^\n]*/i);
-  const weekMatch = raw.match(/Current week[^:\n]*:\s*(\d+)%\s*used[^\n]*/i);
-  if (!sessionMatch && !weekMatch) return null;
-  const summaryLines: string[] = [];
-  if (sessionMatch) summaryLines.push(sessionMatch[0].trim());
-  if (weekMatch) summaryLines.push(weekMatch[0].trim());
-  return {
-    sessionRemaining: sessionMatch ? Math.max(0, 100 - Number(sessionMatch[1])) : null,
-    sessionReset: extractClaudeReset(sessionMatch?.[0]),
-    weekRemaining: weekMatch ? Math.max(0, 100 - Number(weekMatch[1])) : null,
-    weekReset: extractClaudeReset(weekMatch?.[0]),
-    summaryLines,
-  };
-}
-
-const CLAUDE_ALIAS_LABELS: Record<string, string> = {
-  opus: "Opus",
-  sonnet: "Sonnet",
-  haiku: "Haiku",
-};
-
-function defaultModelsMap(): Record<HarnessKind, ModelOption[]> {
-  const map = {} as Record<HarnessKind, ModelOption[]>;
-  for (const h of Object.keys(HARNESS_META) as HarnessKind[]) {
-    map[h] = HARNESS_META[h].models.map((id) => ({
-      id,
-      label: h === "claude" ? (CLAUDE_ALIAS_LABELS[id] ?? id) : id,
-    }));
-  }
-  return map;
-}
 
 export function App() {
   const [projects, setProjects] = useState<Project[]>(() => loadProjects());
@@ -357,7 +155,6 @@ export function App() {
     y: number;
   } | null>(null);
   const [rcOpen, setRcOpen] = useState(false);
-  const [quotaNowMs, setQuotaNowMs] = useState(() => Date.now());
   const [themeOpen, setThemeOpen] = useState(false);
   const [themeSettings, setThemeSettings] = useState<ThemeSettings>(() => loadThemeSettings());
   const [themeCatalog, setThemeCatalog] = useState<ThemeCatalog>(() => ({
@@ -399,12 +196,6 @@ export function App() {
     Record<HarnessKind, ModelOption[]>
   >(() => defaultModelsMap());
   const [modelsLoading, setModelsLoading] = useState(false);
-  const [agyUsageRaw, setAgyUsageRaw] = useState<string | null>(null);
-  const [agyUsageLoading, setAgyUsageLoading] = useState(false);
-  const [claudeUsageRaw, setClaudeUsageRaw] = useState<string | null>(null);
-  const [claudeUsageLoading, setClaudeUsageLoading] = useState(false);
-  const agyUsageInFlight = useRef(false);
-  const claudeUsageInFlight = useRef(false);
   const [availability, setAvailability] = useState<
     Record<HarnessKind, HarnessAvailability>
   >({
@@ -532,33 +323,23 @@ export function App() {
     };
   }, []);
 
-  function refreshAgyQuota() {
-    if (agyUsageInFlight.current) return;
-    agyUsageInFlight.current = true;
-    setAgyUsageLoading(true);
-    fetchHarnessAccountUsage("agy")
-      .then((text) => {
-        if (text) setAgyUsageRaw(text);
-      })
-      .finally(() => {
-        agyUsageInFlight.current = false;
-        setAgyUsageLoading(false);
-      });
-  }
-
-  function refreshClaudeQuota() {
-    if (claudeUsageInFlight.current) return;
-    claudeUsageInFlight.current = true;
-    setClaudeUsageLoading(true);
-    fetchHarnessAccountUsage("claude")
-      .then((text) => {
-        if (text) setClaudeUsageRaw(text);
-      })
-      .finally(() => {
-        claudeUsageInFlight.current = false;
-        setClaudeUsageLoading(false);
-      });
-  }
+  const {
+    quotaNowMs,
+    agyUsageLoading,
+    claudeUsageLoading,
+    refreshAgyQuota,
+    refreshClaudeQuota,
+    geminiQuotaRows,
+    headerQuotaLevel,
+    quotaTooltip,
+    claudeQuota,
+    claudeQuotaLevel,
+    claudeQuotaSegments,
+    claudeQuotaTooltip,
+  } = useQuotaPolling({
+    agyAvailable: Boolean(availability.agy?.available),
+    claudeAvailable: Boolean(availability.claude?.available),
+  });
 
   function refreshHarnessesAndModels() {
     setModelsLoading(true);
@@ -611,43 +392,6 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!availability.agy?.available) return;
-    const initial = window.setTimeout(() => {
-      if (!document.hidden) refreshAgyQuota();
-    }, 2500);
-    const timer = window.setInterval(() => {
-      if (!document.hidden) refreshAgyQuota();
-    }, 60_000);
-    return () => {
-      window.clearTimeout(initial);
-      window.clearInterval(timer);
-    };
-  }, [availability.agy?.available]);
-
-  useEffect(() => {
-    if (!availability.claude?.available) return;
-    const initial = window.setTimeout(() => {
-      if (!document.hidden) refreshClaudeQuota();
-    }, 3000);
-    const timer = window.setInterval(() => {
-      if (!document.hidden) refreshClaudeQuota();
-    }, 60_000);
-    return () => {
-      window.clearTimeout(initial);
-      window.clearInterval(timer);
-    };
-  }, [availability.claude?.available]);
-
-  useEffect(() => {
-    if (!agyUsageRaw && !claudeUsageRaw) return;
-    setQuotaNowMs(Date.now());
-    const timer = window.setInterval(() => {
-      if (!document.hidden) setQuotaNowMs(Date.now());
-    }, 30_000);
-    return () => window.clearInterval(timer);
-  }, [agyUsageRaw, claudeUsageRaw]);
-
-  useEffect(() => {
     if (!rcOpen) return;
     const onPointerDown = (e: MouseEvent) => {
       if (rcRef.current && !rcRef.current.contains(e.target as Node)) {
@@ -665,140 +409,8 @@ export function App() {
     };
   }, [rcOpen]);
 
-  const anyRemoteRunning = remoteStatuses.some((r) => r.running);
-  useEffect(() => {
-    if (!anyRemoteRunning) return;
-    const timer = window.setInterval(() => {
-      if (document.hidden) return;
-      fetchRemoteControlStatus()
-        .then((list) => setRemoteStatuses(list))
-        .catch(() => {});
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [anyRemoteRunning]);
-
   const abortControllers = useRef<Map<string, AbortController>>(new Map());
-  const pendingDeltasRef = useRef<
-    Map<
-      string,
-      {
-        messageId: string;
-        segments: Array<{ kind: "text" | "thinking"; text: string }>;
-      }
-    >
-  >(new Map());
-  const flushRafRef = useRef<number | null>(null);
-
-  function appendMessageDelta(
-    m: ChatMessage,
-    kind: "text" | "thinking",
-    chunk: string
-  ): ChatMessage {
-    if (!chunk) return m;
-    const blocks: MessageBlock[] = m.blocks ? [...m.blocks] : [];
-    const last = blocks[blocks.length - 1];
-    const needsSeparator =
-      kind === "text" &&
-      blocks.length > 0 &&
-      last?.type !== "text" &&
-      Boolean(m.content) &&
-      !m.content.endsWith("\n");
-
-    if (last && last.type === kind) {
-      blocks[blocks.length - 1] = { type: kind, text: last.text + chunk };
-    } else {
-      blocks.push({ type: kind, text: chunk });
-    }
-
-    return {
-      ...m,
-      blocks,
-      content:
-        kind === "text"
-          ? m.content + (needsSeparator ? "\n\n" : "") + chunk
-          : m.content,
-      thinking:
-        kind === "thinking" ? (m.thinking ?? "") + chunk : m.thinking,
-    };
-  }
-
-  function appendMessageBlockRef(
-    m: ChatMessage,
-    block:
-      | { type: "tool_use"; id: string }
-      | { type: "permission_request"; requestId: string }
-  ): ChatMessage {
-    const blocks: MessageBlock[] = m.blocks ? [...m.blocks] : [];
-    blocks.push(block);
-    return { ...m, blocks };
-  }
-
-  function flushPendingDeltas() {
-    if (flushRafRef.current !== null) {
-      window.cancelAnimationFrame(flushRafRef.current);
-      flushRafRef.current = null;
-    }
-    const pending = pendingDeltasRef.current;
-    if (pending.size === 0) return;
-    const snapshot = new Map(pending);
-    pending.clear();
-    setTabs((prev) =>
-      prev.map((t) => {
-        const entry = snapshot.get(t.id);
-        if (!entry) return t;
-        return {
-          ...t,
-          updatedAt: Date.now(),
-          messages: t.messages.map((m) => {
-            if (m.id !== entry.messageId) return m;
-            let next = m;
-            for (const seg of entry.segments) {
-              next = appendMessageDelta(next, seg.kind, seg.text);
-            }
-            return next;
-          }),
-        };
-      })
-    );
-  }
-
-  function queueStreamingDelta(
-    tabId: string,
-    messageId: string,
-    kind: "text" | "thinking",
-    chunk: string
-  ) {
-    if (!chunk) return;
-    const map = pendingDeltasRef.current;
-    const existing = map.get(tabId);
-    if (existing && existing.messageId === messageId) {
-      const last = existing.segments[existing.segments.length - 1];
-      if (last && last.kind === kind) {
-        last.text += chunk;
-      } else {
-        existing.segments.push({ kind, text: chunk });
-      }
-    } else {
-      map.set(tabId, {
-        messageId,
-        segments: [{ kind, text: chunk }],
-      });
-    }
-    if (flushRafRef.current === null) {
-      flushRafRef.current = window.requestAnimationFrame(() => {
-        flushPendingDeltas();
-      });
-    }
-  }
-
-  useEffect(() => {
-    return () => {
-      if (flushRafRef.current !== null) {
-        window.cancelAnimationFrame(flushRafRef.current);
-        flushRafRef.current = null;
-      }
-    };
-  }, []);
+  const { flushPendingDeltas, queueStreamingDelta } = useStreamingDeltas(setTabs);
 
   const activeTab = useMemo(() => {
     const found = tabs.find((t) => t.id === activeTabId);
@@ -841,146 +453,22 @@ export function App() {
     saveLastApprovalMode(lastApprovalMode);
   }, [lastApprovalMode]);
 
-  const anyTabRunning = tabs.some(
-    (t) => t.status === "running" || t.status === "compacting"
-  );
-  const skipNextSaveRef = useRef(false);
-  const lastSyncedMsgCountRef = useRef(0);
-  const totalMsgCount = tabs.reduce((sum, t) => sum + t.messages.length, 0);
-
-  // Immediately sync when a new message is added on desktop while a run starts,
-  // and push throttled live in-memory snapshots to mobile while streaming so
-  // reconnecting phones never lose COT (thinking) or mid-work replies.
-  const lastLiveSyncAtRef = useRef(0);
-  const liveSyncTimerRef = useRef<number | null>(null);
-  const latestStateRef = useRef<{
-    projects: Project[];
-    tabs: TabSession[];
-    activeTabId: string | null;
-    closedTabs: ClosedTabRecord[];
-    lastSelection: LastModelSelection | null;
-    lastApprovalMode: ApprovalMode | null;
-  } | null>(null);
-  latestStateRef.current = {
+  const { anyRemoteRunning } = useRemoteSync({
+    hydrated,
     projects,
     tabs,
     activeTabId: activeTab?.id ?? null,
     closedTabs,
     lastSelection,
     lastApprovalMode,
-  };
-
-  useEffect(() => {
-    if (!hydrated) return;
-    if (skipNextSaveRef.current) {
-      lastSyncedMsgCountRef.current = totalMsgCount;
-      return;
-    }
-    if (anyTabRunning && totalMsgCount > lastSyncedMsgCountRef.current) {
-      lastSyncedMsgCountRef.current = totalMsgCount;
-      lastLiveSyncAtRef.current = Date.now();
-      void savePersistedState({
-        version: 1,
-        projects,
-        tabs,
-        activeTabId: activeTab?.id ?? null,
-        closedTabs,
-        lastSelection,
-        lastApprovalMode,
-      });
-    } else if (anyTabRunning && isTauriRuntime()) {
-      const pushLive = () => {
-        liveSyncTimerRef.current = null;
-        const snap = latestStateRef.current;
-        if (!snap) return;
-        lastLiveSyncAtRef.current = Date.now();
-        void invoke("sync_mobile_live_state", {
-          json: JSON.stringify({ version: 1, ...snap }),
-        }).catch(() => {});
-      };
-      const elapsed = Date.now() - lastLiveSyncAtRef.current;
-      if (elapsed >= 800) {
-        if (liveSyncTimerRef.current !== null) {
-          window.clearTimeout(liveSyncTimerRef.current);
-          liveSyncTimerRef.current = null;
-        }
-        pushLive();
-      } else if (liveSyncTimerRef.current === null) {
-        liveSyncTimerRef.current = window.setTimeout(pushLive, 800 - elapsed);
-      }
-    } else if (!anyTabRunning) {
-      if (liveSyncTimerRef.current !== null) {
-        window.clearTimeout(liveSyncTimerRef.current);
-        liveSyncTimerRef.current = null;
-      }
-      lastSyncedMsgCountRef.current = totalMsgCount;
-    }
-  }, [
-    hydrated,
-    anyTabRunning,
-    totalMsgCount,
-    projects,
-    tabs,
-    activeTab?.id,
-    closedTabs,
-    lastSelection,
-    lastApprovalMode,
-  ]);
-
-  useEffect(() => {
-    return () => {
-      if (liveSyncTimerRef.current !== null) {
-        window.clearTimeout(liveSyncTimerRef.current);
-        liveSyncTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!hydrated || anyTabRunning) return;
-    if (skipNextSaveRef.current) {
-      skipNextSaveRef.current = false;
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      void savePersistedState({
-        version: 1,
-        projects,
-        tabs,
-        activeTabId: activeTab?.id ?? null,
-        closedTabs,
-        lastSelection,
-        lastApprovalMode,
-      });
-    }, 1500);
-    return () => window.clearTimeout(timer);
-  }, [
-    hydrated,
-    anyTabRunning,
-    projects,
-    tabs,
-    activeTab?.id,
-    closedTabs,
-    lastSelection,
-    lastApprovalMode,
-  ]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    const onBeforeUnload = () => {
-      void savePersistedState({
-        version: 1,
-        projects,
-        tabs: tabsRef.current,
-        activeTabId: activeTab?.id ?? null,
-        closedTabs,
-        lastSelection,
-        lastApprovalMode,
-      });
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [hydrated, projects, activeTab?.id, closedTabs, lastSelection, lastApprovalMode]);
+    tabsRef,
+    abortControllers,
+    remoteStatuses,
+    setRemoteStatuses,
+    setProjects,
+    setTabs,
+    setActiveTabId,
+  });
 
   function updateTab(tabId: string, updater: (t: TabSession) => TabSession) {
     setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
@@ -2224,59 +1712,6 @@ export function App() {
         updateInfo.hasNewerInstaller)
   );
 
-  const agyQuotaRows = useMemo(() => parseAgyQuota(agyUsageRaw), [agyUsageRaw]);
-  const geminiQuotaRows = useMemo(
-    () => agyQuotaRows.filter((r) => r.family.toLowerCase().includes("gemini")),
-    [agyQuotaRows]
-  );
-  const headerQuotaLevel = useMemo(() => {
-    if (geminiQuotaRows.length === 0) return "ok";
-    const minPct = Math.min(...geminiQuotaRows.map((r) => r.pct));
-    return minPct < 15 ? "danger" : minPct < 30 ? "warn" : "ok";
-  }, [geminiQuotaRows]);
-  const quotaTooltip = useMemo(() => {
-    if (agyQuotaRows.length === 0) return "Click to refresh agy quota";
-    const lines = agyQuotaRows.map((r) => {
-      const reset = r.resetAt
-        ? ` (resets ${new Date(r.resetAt).toLocaleString()})`
-        : "";
-      return `${r.family} · ${r.windowLabel}: ${r.pctText}${reset}`;
-    });
-    return `${lines.join("\n")}\n\nAuto-refreshes every 60s and after agy runs. Click to refresh now.`;
-  }, [agyQuotaRows]);
-
-  const claudeQuota = useMemo(() => parseClaudeQuota(claudeUsageRaw), [claudeUsageRaw]);
-  const claudeQuotaLevel = useMemo(() => {
-    if (!claudeQuota) return "ok";
-    const vals = [claudeQuota.sessionRemaining, claudeQuota.weekRemaining].filter(
-      (v): v is number => v !== null
-    );
-    if (vals.length === 0) return "ok";
-    const minPct = Math.min(...vals);
-    return minPct < 15 ? "danger" : minPct < 30 ? "warn" : "ok";
-  }, [claudeQuota]);
-  const claudeQuotaSegments = useMemo(() => {
-    if (!claudeQuota) return [];
-    const segs: { label: string; reset: string | null }[] = [];
-    if (claudeQuota.sessionRemaining !== null) {
-      segs.push({
-        label: `5h ${claudeQuota.sessionRemaining}%`,
-        reset: formatClaudeResetCountdown(claudeQuota.sessionReset, quotaNowMs),
-      });
-    }
-    if (claudeQuota.weekRemaining !== null) {
-      segs.push({
-        label: `wk ${claudeQuota.weekRemaining}%`,
-        reset: formatClaudeResetCountdown(claudeQuota.weekReset, quotaNowMs),
-      });
-    }
-    return segs;
-  }, [claudeQuota, quotaNowMs]);
-  const claudeQuotaTooltip = useMemo(() => {
-    if (!claudeQuota) return "Click to refresh Claude quota";
-    return `${claudeQuota.summaryLines.join("\n")}\n\nShown as % remaining. Auto-refreshes every 60s and after Claude runs. Click to refresh now.`;
-  }, [claudeQuota]);
-
   const activeThemePalette = useMemo(
     () =>
       themeSettings.paletteId
@@ -2331,385 +1766,6 @@ export function App() {
       void invoke("sync_mobile_theme", { palette: activeThemePalette }).catch(() => {});
     }
   }, [activeThemePalette]);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-    listen<{
-      projects?: Project[];
-      tabs?: TabSession[];
-      activeTabId?: string | null;
-      closedTabId?: string | null;
-    }>("mobile-state-updated", (ev) => {
-      const payload = ev.payload;
-      if (!payload) return;
-
-      const collectResolvedPerms = (tab: TabSession): Map<string, "allowed" | "always_allowed" | "denied"> => {
-        const resolved = new Map<string, "allowed" | "always_allowed" | "denied">();
-        for (const msg of tab.messages) {
-          for (const perm of msg.permissionRequests ?? []) {
-            if (perm.status !== "pending") {
-              resolved.set(perm.requestId, perm.status);
-            }
-          }
-        }
-        return resolved;
-      };
-
-      const applyResolvedPerms = (
-        tab: TabSession,
-        resolved: Map<string, "allowed" | "always_allowed" | "denied">
-      ): { tab: TabSession; changed: boolean } => {
-        if (resolved.size === 0) return { tab, changed: false };
-        let changed = false;
-        const messages = tab.messages.map((msg) => {
-          if (!msg.permissionRequests?.length) return msg;
-          let msgChanged = false;
-          const permissionRequests = msg.permissionRequests.map((perm) => {
-            if (perm.status === "pending") {
-              const nextStatus = resolved.get(perm.requestId);
-              if (nextStatus) {
-                msgChanged = true;
-                changed = true;
-                return { ...perm, status: nextStatus };
-              }
-            }
-            return perm;
-          });
-          return msgChanged ? { ...msg, permissionRequests } : msg;
-        });
-        return changed ? { tab: { ...tab, messages }, changed: true } : { tab, changed: false };
-      };
-
-      let anyChanged = false;
-
-      if (Array.isArray(payload.projects) && payload.projects.length > 0) {
-        setProjects((prev) => {
-          const existingIds = new Set(prev.map((p) => p.id));
-          const added = payload.projects!.filter((p) => p && !existingIds.has(p.id));
-          if (added.length === 0) return prev;
-          anyChanged = true;
-          return [...prev, ...added];
-        });
-      }
-
-      if (Array.isArray(payload.tabs)) {
-        const explicitCloseId =
-          typeof payload.closedTabId === "string" && payload.closedTabId
-            ? payload.closedTabId
-            : null;
-        setTabs((prev) => {
-          const incomingById = new Map(payload.tabs!.map((t) => [t.id, t]));
-          const nextTabs: TabSession[] = [];
-          const seenIds = new Set<string>();
-          let modified = false;
-
-          for (const cur of prev) {
-            if (explicitCloseId && cur.id === explicitCloseId) {
-              modified = true;
-              continue;
-            }
-            seenIds.add(cur.id);
-            const inc = incomingById.get(cur.id);
-            if (!inc) {
-              nextTabs.push(cur);
-              continue;
-            }
-            const curRunning = cur.status === "running" || cur.status === "compacting";
-            const desktopWins =
-              cur.messages.length > inc.messages.length ||
-              (curRunning && inc.messages.length <= cur.messages.length) ||
-              (cur.messages.length === inc.messages.length && cur.updatedAt >= inc.updatedAt);
-
-            if (desktopWins) {
-              const incResolved = collectResolvedPerms(inc);
-              const applied = applyResolvedPerms(cur, incResolved);
-              if (applied.changed) modified = true;
-              nextTabs.push(applied.tab);
-            } else {
-              const curResolved = collectResolvedPerms(cur);
-              const applied = applyResolvedPerms(inc, curResolved);
-              const mergedTab =
-                !applied.tab.cliSessionId && cur.cliSessionId
-                  ? { ...applied.tab, cliSessionId: cur.cliSessionId }
-                  : applied.tab;
-              modified = true;
-              nextTabs.push(mergedTab);
-            }
-          }
-
-          for (const inc of payload.tabs!) {
-            if (explicitCloseId && inc.id === explicitCloseId) continue;
-            if (!seenIds.has(inc.id)) {
-              seenIds.add(inc.id);
-              nextTabs.push(inc);
-              modified = true;
-            }
-          }
-
-          if (!modified) return prev;
-          anyChanged = true;
-          return nextTabs;
-        });
-
-        // Only update desktop activeTabId if desktop currently has none or its active tab was explicitly closed
-        if (explicitCloseId) {
-          setActiveTabId((prev) => {
-            if (prev && prev !== explicitCloseId) return prev;
-            const remaining = payload.tabs!.filter((t) => t.id !== explicitCloseId);
-            return remaining[0]?.id ?? "";
-          });
-        } else if (typeof payload.activeTabId === "string" && payload.activeTabId) {
-          setActiveTabId((prev) => prev || payload.activeTabId || "");
-        }
-      }
-
-      if (anyChanged) {
-        skipNextSaveRef.current = true;
-        window.setTimeout(() => {
-          skipNextSaveRef.current = false;
-        }, 200);
-      }
-    })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      if (unlisten) unlisten();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-    listen<{
-      tabId: string;
-      requestId: string;
-      decision: "allow" | "always_allow" | "deny";
-      status: "allowed" | "always_allowed" | "denied";
-      toolName?: string | null;
-    }>("mobile-permission-resolved", (ev) => {
-      const payload = ev.payload;
-      if (!payload?.tabId || !payload?.requestId || !payload?.status) return;
-      setTabs((prev) =>
-        prev.map((tab) => {
-          if (tab.id !== payload.tabId) return tab;
-          let changed = false;
-          let nextAllowedTools = tab.allowedTools;
-          const messages = tab.messages.map((msg) => {
-            if (!msg.permissionRequests?.length) return msg;
-            let msgChanged = false;
-            const permissionRequests = msg.permissionRequests.map((perm) => {
-              if (perm.requestId === payload.requestId && perm.status !== payload.status) {
-                msgChanged = true;
-                changed = true;
-                if (payload.decision === "always_allow") {
-                  const name = payload.toolName || perm.toolName;
-                  const parts = nextAllowedTools
-                    .split(/[,\n]/)
-                    .map((s) => s.trim())
-                    .filter(Boolean);
-                  if (name && !parts.includes(name)) {
-                    parts.push(name);
-                    nextAllowedTools = parts.join(", ");
-                  }
-                }
-                return { ...perm, status: payload.status };
-              }
-              return perm;
-            });
-            return msgChanged ? { ...msg, permissionRequests } : msg;
-          });
-          if (!changed) return tab;
-          return { ...tab, allowedTools: nextAllowedTools, messages };
-        })
-      );
-    })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      if (unlisten) unlisten();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-    listen<{
-      tabId: string;
-      runId: string;
-      event: NormalizedEvent;
-    }>("cli-event", (ev) => {
-      const payload = ev.payload;
-      if (!payload?.tabId || !payload?.event) return;
-      // Skip runs started directly by this desktop window (already handled by runCliStream).
-      if (abortControllers.current.has(payload.tabId)) return;
-      const { tabId, event } = payload;
-
-      setTabs((prev) =>
-        prev.map((tab) => {
-          if (tab.id !== tabId) return tab;
-          const messages = [...tab.messages];
-          let usage = { ...tab.usage };
-          let status = tab.status;
-          let cliSessionId = tab.cliSessionId;
-
-          const ensureAssistantMsg = (): ChatMessage => {
-            const last = messages[messages.length - 1];
-            if (last && last.role === "assistant" && last.isStreaming) {
-              const cloned: ChatMessage = { ...last };
-              messages[messages.length - 1] = cloned;
-              return cloned;
-            }
-            const fresh: ChatMessage = {
-              id: makeId(),
-              role: "assistant",
-              content: "",
-              toolCalls: [],
-              isStreaming: true,
-              createdAt: Date.now(),
-            };
-            messages.push(fresh);
-            return fresh;
-          };
-
-          switch (event.type) {
-            case "init":
-              cliSessionId = event.sessionId;
-              status = tab.status === "compacting" ? "compacting" : "running";
-              break;
-            case "message_delta": {
-              const m = ensureAssistantMsg();
-              messages[messages.length - 1] = appendMessageDelta(
-                m,
-                "text",
-                event.text
-              );
-              break;
-            }
-            case "thinking_delta": {
-              const m = ensureAssistantMsg();
-              messages[messages.length - 1] = appendMessageDelta(
-                m,
-                "thinking",
-                event.text
-              );
-              break;
-            }
-            case "message_done": {
-              const m = ensureAssistantMsg();
-              const hasTextBlock = Boolean(
-                m.blocks?.some((b) => b.type === "text" && b.text.length > 0)
-              );
-              const next =
-                hasTextBlock || !event.text
-                  ? { ...m, content: m.content || event.text }
-                  : appendMessageDelta(m, "text", event.text);
-              next.isStreaming = false;
-              messages[messages.length - 1] = next;
-              break;
-            }
-            case "tool_use": {
-              const m = ensureAssistantMsg();
-              messages[messages.length - 1] = appendMessageBlockRef(
-                {
-                  ...m,
-                  toolCalls: [
-                    ...(m.toolCalls ?? []),
-                    {
-                      id: event.id,
-                      name: event.name,
-                      input: event.input,
-                      status: "running",
-                    },
-                  ],
-                },
-                { type: "tool_use", id: event.id }
-              );
-              break;
-            }
-            case "tool_result": {
-              const m = ensureAssistantMsg();
-              m.toolCalls = (m.toolCalls ?? []).map((tc) =>
-                tc.id === event.id
-                  ? {
-                      ...tc,
-                      output: event.output,
-                      status: event.isError ? "error" : "done",
-                      isError: event.isError,
-                    }
-                  : tc
-              );
-              break;
-            }
-            case "permission_request": {
-              const m = ensureAssistantMsg();
-              const existing = m.permissionRequests ?? [];
-              if (!existing.some((p) => p.requestId === event.requestId)) {
-                messages[messages.length - 1] = appendMessageBlockRef(
-                  {
-                    ...m,
-                    permissionRequests: [
-                      ...existing,
-                      {
-                        requestId: event.requestId,
-                        toolName: event.toolName,
-                        input: event.input,
-                        reason: event.reason,
-                        status: "pending",
-                      },
-                    ],
-                  },
-                  { type: "permission_request", requestId: event.requestId }
-                );
-              }
-              break;
-            }
-            case "usage":
-              usage = { ...usage, ...event.stats };
-              break;
-            case "error":
-              messages.push({
-                id: makeId(),
-                role: "assistant",
-                content: event.message,
-                createdAt: Date.now(),
-                isError: true,
-              });
-              status = "error";
-              break;
-            case "done": {
-              const last = messages[messages.length - 1];
-              if (last && last.role === "assistant" && last.isStreaming) {
-                messages[messages.length - 1] = { ...last, isStreaming: false };
-              }
-              if (status !== "error") status = "idle";
-              break;
-            }
-          }
-
-          return {
-            ...tab,
-            messages,
-            usage,
-            status,
-            cliSessionId,
-            updatedAt: Date.now(),
-          };
-        })
-      );
-    })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      if (unlisten) unlisten();
-    };
-  }, []);
 
   useEffect(() => {
     void reloadThemes(themeSettings.folder);
@@ -2813,48 +1869,20 @@ export function App() {
               {updating ? "Updating..." : "Update"}
             </button>
           )}
-          {geminiQuotaRows.length > 0 && (
-            <button
-              type="button"
-              className={`summary-chip quota-chip quota-agy level-${headerQuotaLevel}`}
-              title={quotaTooltip}
-              disabled={agyUsageLoading}
-              onClick={refreshAgyQuota}
-            >
-              <span>G</span>
-              {geminiQuotaRows
-                .slice()
-                .sort((a, b) => (a.shortWindow === "5h" ? -1 : b.shortWindow === "5h" ? 1 : 0))
-                .map((r, idx) => {
-                  const resetCountdown = formatResetCountdown(r.resetAt, quotaNowMs);
-                  return (
-                    <span key={`${r.family}-${r.windowLabel}`} className="quota-segment">
-                      {idx > 0 && <span className="quota-sep">·</span>}
-                      {r.shortWindow} {r.pctText}
-                      {resetCountdown && <span className="quota-reset">({resetCountdown})</span>}
-                    </span>
-                  );
-                })}
-            </button>
-          )}
-          {claudeQuota && claudeQuotaSegments.length > 0 && (
-            <button
-              type="button"
-              className={`summary-chip quota-chip quota-claude level-${claudeQuotaLevel}`}
-              title={claudeQuotaTooltip}
-              disabled={claudeUsageLoading}
-              onClick={refreshClaudeQuota}
-            >
-              <span>C</span>
-              {claudeQuotaSegments.map((seg, idx) => (
-                <span key={seg.label} className="quota-segment">
-                  {idx > 0 && <span className="quota-sep">·</span>}
-                  {seg.label}
-                  {seg.reset && <span className="quota-reset">({seg.reset})</span>}
-                </span>
-              ))}
-            </button>
-          )}
+          <HeaderQuotaBadges
+            geminiQuotaRows={geminiQuotaRows}
+            headerQuotaLevel={headerQuotaLevel}
+            quotaTooltip={quotaTooltip}
+            agyUsageLoading={agyUsageLoading}
+            onRefreshAgy={refreshAgyQuota}
+            claudeQuota={claudeQuota}
+            claudeQuotaSegments={claudeQuotaSegments}
+            claudeQuotaLevel={claudeQuotaLevel}
+            claudeQuotaTooltip={claudeQuotaTooltip}
+            claudeUsageLoading={claudeUsageLoading}
+            onRefreshClaude={refreshClaudeQuota}
+            quotaNowMs={quotaNowMs}
+          />
           <div className="rc-header-wrap" ref={themeRef}>
             <button
               type="button"
@@ -3110,137 +2138,27 @@ export function App() {
         </div>
       </div>
 
-      {tabContextMenu && (
-        <div
-          className="tab-context-menu"
-          style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
-          role="menu"
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          {(() => {
-            const idx = tabs.findIndex((t) => t.id === tabContextMenu.tabId);
-            const hasOthers = tabs.length > 1;
-            const hasLeft = idx > 0;
-            const hasRight = idx >= 0 && idx < tabs.length - 1;
-            const menuTab = idx >= 0 ? tabs[idx] : null;
-            const canTransfer = Boolean(menuTab?.projectId && menuTab.messages.length > 0);
-            return (
-              <>
-                <button
-                  type="button"
-                  className="tab-context-item"
-                  disabled={!canTransfer}
-                  onClick={() => {
-                    handleHandoffTab(tabContextMenu.tabId);
-                    setTabContextMenu(null);
-                  }}
-                >
-                  Hand off to New Tab
-                </button>
-                <button
-                  type="button"
-                  className="tab-context-item"
-                  disabled={!canTransfer}
-                  onClick={() => {
-                    void handleAskPeerReview(tabContextMenu.tabId);
-                    setTabContextMenu(null);
-                  }}
-                >
-                  Ask Peer to Review
-                </button>
-                <div className="tab-context-sep" />
-                <button
-                  type="button"
-                  className="tab-context-item"
-                  onClick={() => {
-                    handleCloseTab(tabContextMenu.tabId);
-                    setTabContextMenu(null);
-                  }}
-                >
-                  Close Session
-                </button>
-                <div className="tab-context-sep" />
-                <button
-                  type="button"
-                  className="tab-context-item"
-                  disabled={!hasOthers}
-                  onClick={() => {
-                    handleCloseOtherTabs(tabContextMenu.tabId);
-                    setTabContextMenu(null);
-                  }}
-                >
-                  Close All Other Sessions
-                </button>
-                <button
-                  type="button"
-                  className="tab-context-item"
-                  disabled={!hasLeft}
-                  onClick={() => {
-                    handleCloseTabsToLeft(tabContextMenu.tabId);
-                    setTabContextMenu(null);
-                  }}
-                >
-                  Close Above
-                </button>
-                <button
-                  type="button"
-                  className="tab-context-item"
-                  disabled={!hasRight}
-                  onClick={() => {
-                    handleCloseTabsToRight(tabContextMenu.tabId);
-                    setTabContextMenu(null);
-                  }}
-                >
-                  Close Below
-                </button>
-              </>
-            );
-          })()}
-        </div>
-      )}
+      <TabContextMenu
+        menu={tabContextMenu}
+        tabs={tabs}
+        onClose={() => setTabContextMenu(null)}
+        onHandoffTab={handleHandoffTab}
+        onAskPeerReview={(id) => void handleAskPeerReview(id)}
+        onCloseTab={handleCloseTab}
+        onCloseOtherTabs={handleCloseOtherTabs}
+        onCloseTabsToLeft={handleCloseTabsToLeft}
+        onCloseTabsToRight={handleCloseTabsToRight}
+      />
 
-      {fileContextMenu && (
-        <div
-          className="tab-context-menu"
-          style={{ left: fileContextMenu.x, top: fileContextMenu.y }}
-          role="menu"
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            className="tab-context-item"
-            onClick={() => {
-              void navigator.clipboard?.writeText(fileContextMenu.path).catch(() => {});
-              setFileContextMenu(null);
-            }}
-          >
-            Copy Path
-          </button>
-          <button
-            type="button"
-            className="tab-context-item"
-            onClick={() => {
-              const targetPath = fileContextMenu.path;
-              const projPath = activeProject?.path ?? "";
-              setFileContextMenu(null);
-              void revealInExplorer(projPath, targetPath).catch(() => {});
-            }}
-          >
-            Open in File Explorer
-          </button>
-          <div className="tab-context-sep" />
-          <button
-            type="button"
-            className="tab-context-item"
-            onClick={() => {
-              handleOpenFileFromChat({ path: fileContextMenu.path });
-              setFileContextMenu(null);
-            }}
-          >
-            Open in Side Panel
-          </button>
-        </div>
-      )}
+      <FileContextMenu
+        menu={fileContextMenu}
+        activeProject={activeProject}
+        onClose={() => setFileContextMenu(null)}
+        onRevealInExplorer={(projPath, targetPath) => {
+          void revealInExplorer(projPath, targetPath).catch(() => {});
+        }}
+        onOpenFileFromChat={handleOpenFileFromChat}
+      />
 
       <ImagePopupModal
         project={activeProject}
