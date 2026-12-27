@@ -20,6 +20,7 @@ import type {
 } from "../types";
 import { DecoratedAgentBadge, UiIcons } from "../icons";
 import { isTauriRuntime } from "../platform";
+import { formatFullTimestamp, formatMessageTimestamp } from "../utils/time";
 import { CopyButton, renderFormattedText } from "./MarkdownRenderer";
 
 function extractToolFilePath(input: Record<string, unknown>): string | null {
@@ -416,49 +417,66 @@ const MessageBubble = memo(function MessageBubble({
         : null,
     [message.role, message.content, onOpenFile]
   );
+  const displayTs =
+    message.role === "assistant"
+      ? (message.completedAt ?? message.createdAt)
+      : message.createdAt;
+  const timeLabel = useMemo(() => formatMessageTimestamp(displayTs), [displayTs]);
+  const fullTimeTitle = useMemo(() => formatFullTimestamp(displayTs), [displayTs]);
 
   if (message.role === "user" && parsedUser) {
     return (
       <div className="msg-row msg-user">
-        <div className="msg-bubble user-bubble">
-          {parsedUser.text && <div className="user-bubble-text">{parsedUser.text}</div>}
-          {parsedUser.attachments.length > 0 && (
-            <div className="user-attachments">
-              {parsedUser.attachments.map((att, idx) => (
-                <button
-                  key={`${att.path}-${idx}`}
-                  type="button"
-                  className="user-attachment-icon-btn"
-                  title={`Preview ${att.path}`}
-                  onClick={() => onOpenFile?.({ path: att.path })}
-                >
-                  {att.kind === "image" ? (
-                    <UserImageThumb
-                      projectPath={projectPath}
-                      filePath={att.path}
-                      name={att.name}
-                    />
-                  ) : (
-                    <svg
-                      width="14"
-                      height="14"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.9"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                      <polyline points="14 2 14 8 20 8" />
-                    </svg>
-                  )}
-                  <span className="user-attachment-label">
-                    {att.kind === "image" ? "Image" : att.name}
-                  </span>
-                </button>
-              ))}
-            </div>
+        <div className="msg-user-col">
+          <div className="msg-bubble user-bubble">
+            {parsedUser.text && <div className="user-bubble-text">{parsedUser.text}</div>}
+            {parsedUser.attachments.length > 0 && (
+              <div className="user-attachments">
+                {parsedUser.attachments.map((att, idx) => (
+                  <button
+                    key={`${att.path}-${idx}`}
+                    type="button"
+                    className="user-attachment-icon-btn"
+                    title={`Preview ${att.path}`}
+                    onClick={() => onOpenFile?.({ path: att.path })}
+                  >
+                    {att.kind === "image" ? (
+                      <UserImageThumb
+                        projectPath={projectPath}
+                        filePath={att.path}
+                        name={att.name}
+                      />
+                    ) : (
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.9"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                        <polyline points="14 2 14 8 20 8" />
+                      </svg>
+                    )}
+                    <span className="user-attachment-label">
+                      {att.kind === "image" ? "Image" : att.name}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          {timeLabel && (
+            <time
+              className="msg-timestamp msg-timestamp-user"
+              dateTime={new Date(message.createdAt).toISOString()}
+              title={fullTimeTitle}
+            >
+              {timeLabel}
+            </time>
           )}
         </div>
       </div>
@@ -468,7 +486,7 @@ const MessageBubble = memo(function MessageBubble({
   if (message.role === "system") {
     return (
       <div className="msg-row msg-system">
-        <div className="system-pill">
+        <div className="system-pill" title={fullTimeTitle || undefined}>
           <UiIcons.Compact />
           <span>{formattedContent}</span>
         </div>
@@ -619,6 +637,15 @@ const MessageBubble = memo(function MessageBubble({
               </div>
             )}
           </>
+        )}
+        {timeLabel && !message.isStreaming && (
+          <time
+            className="msg-timestamp msg-timestamp-assistant"
+            dateTime={new Date(displayTs).toISOString()}
+            title={fullTimeTitle}
+          >
+            {timeLabel}
+          </time>
         )}
       </div>
     </div>

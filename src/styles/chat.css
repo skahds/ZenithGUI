@@ -173,14 +173,39 @@
 .msg-user {
   justify-content: flex-end;
 }
-.user-bubble {
+.msg-user-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
   max-width: 78%;
+}
+.user-bubble {
+  max-width: 100%;
   padding: 9px 13px;
   border-radius: 12px 12px 3px 12px;
   background: color-mix(in srgb, var(--bg-elevated) 82%, var(--accent) 8%);
   border: 1px solid color-mix(in srgb, var(--border-strong) 88%, var(--accent) 12%);
   color: var(--text-primary);
   white-space: pre-wrap;
+}
+.msg-timestamp {
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-muted);
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.msg-row:hover .msg-timestamp {
+  opacity: 1;
+}
+.msg-timestamp-user {
+  padding-right: 4px;
+}
+.msg-timestamp-assistant {
+  align-self: flex-start;
+  margin-top: -2px;
 }
 
 .msg-system {

@@ -181,6 +181,7 @@ export interface ChatMessage {
   content: string;
   thinking?: string;
   createdAt: number;
+  completedAt?: number;
   toolCalls?: ToolCallItem[];
   permissionRequests?: PermissionRequestItem[];
   blocks?: MessageBlock[];

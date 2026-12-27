@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { ChatMessage, Project, TabSession } from "../../types";
 import { renderFormattedText } from "../../components/MarkdownRenderer";
+import { formatFullTimestamp, formatMessageTimestamp } from "../../utils/time";
 import { getMobileFileUrl } from "../remoteClient";
 import { basename, extractImagePaths } from "../utils";
 
@@ -213,9 +214,29 @@ export function MobileChatStream({
                       ? activeTab.harness
                       : "System"}
                 </span>
-                {msg.isStreaming && (
-                  <span style={{ color: "var(--warn)" }}>streaming…</span>
-                )}
+                <span className="m-msg-meta">
+                  {msg.isStreaming ? (
+                    <span style={{ color: "var(--warn)" }}>streaming…</span>
+                  ) : (
+                    (() => {
+                      const displayTs =
+                        msg.role === "assistant"
+                          ? (msg.completedAt ?? msg.createdAt)
+                          : msg.createdAt;
+                      return (
+                        displayTs > 0 && (
+                          <time
+                            className="m-msg-time"
+                            dateTime={new Date(displayTs).toISOString()}
+                            title={formatFullTimestamp(displayTs)}
+                          >
+                            {formatMessageTimestamp(displayTs)}
+                          </time>
+                        )
+                      );
+                    })()
+                  )}
+                </span>
               </div>
 
               {hasOrderedBlocks ? (

@@ -1526,11 +1526,13 @@ export function App() {
                   ...m,
                   content: m.content || event.text,
                   isStreaming: false,
+                  completedAt: m.completedAt ?? Date.now(),
                 };
               }
               return {
                 ...appendMessageDelta(m, "text", event.text),
                 isStreaming: false,
+                completedAt: m.completedAt ?? Date.now(),
               };
             }),
           }));
@@ -1561,6 +1563,7 @@ export function App() {
                 ...next,
                 isError: true,
                 isStreaming: false,
+                completedAt: m.completedAt ?? Date.now(),
               };
             }),
           }));
@@ -1599,7 +1602,9 @@ export function App() {
                 ? t.queuedPrompts.filter((q) => q.id !== nextQueued!.id)
                 : t.queuedPrompts,
             messages: t.messages.map((m) =>
-              m.id === assistantMsgId ? { ...m, isStreaming: false } : m
+              m.id === assistantMsgId
+                ? { ...m, isStreaming: false, completedAt: m.completedAt ?? Date.now() }
+                : m
             ),
           }));
           if (tab.harness === "agy") {
