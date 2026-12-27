@@ -132,7 +132,7 @@ const ThinkingCard = memo(function ThinkingCard({
         <span className={`thinking-dot ${isStreaming ? "active" : ""}`} />
         <span className="thinking-title">Thinking</span>
         <span className="thinking-preview">
-          {text.replace(/\s+/g, " ").trim().slice(0, 80)}
+          {text.slice(0, 600).replace(/\s+/g, " ").trim()}
         </span>
         <span className={`tool-chevron ${open ? "open" : ""}`}>
           <UiIcons.ChevronDown />

@@ -2,6 +2,7 @@ pub mod agy;
 pub mod agy_acp;
 pub mod claude;
 pub mod dsh;
+pub mod dsh_acp;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -659,7 +660,7 @@ pub fn detect_harnesses() -> Vec<HarnessStatus> {
             harness: "dsh".to_string(),
             available: dsh_path.is_some(),
             path: dsh_path.map(|p| p.to_string_lossy().to_string()),
-            note: "DeepSeek Harness (headless JSON stream)".to_string(),
+            note: "DeepSeek Harness (persistent ACP stdio)".to_string(),
         },
         HarnessStatus {
             harness: "codex".to_string(),

@@ -1129,6 +1129,26 @@ fn handle_api(
                 return;
             }
 
+            if harness == "dsh" {
+                match app.state::<adapters::dsh_acp::DshAcpManager>().start_run(
+                    app.clone(),
+                    tab_id.clone(),
+                    run_id.clone(),
+                    model,
+                    project_path,
+                    prompt,
+                    session_id,
+                    approval_mode,
+                    effort,
+                ) {
+                    Ok(()) => {
+                        write_json(out, "200 OK", &json!({ "runId": run_id }));
+                    }
+                    Err(e) => write_error(out, "500 Internal Server Error", &e),
+                }
+                return;
+            }
+
             let (args, stdin_line) = match harness.as_str() {
                 "claude" => (
                     claude::build_run_args(
@@ -1140,10 +1160,6 @@ fn handle_api(
                         effort.as_deref(),
                     ),
                     Some(claude::build_interactive_user_message(&prompt)),
-                ),
-                "dsh" => (
-                    adapters::dsh::build_run_args(session_id.as_deref(), approval_mode.as_deref()),
-                    Some(prompt.clone()),
                 ),
                 other => {
                     write_error(out, "400 Bad Request", &format!("Unsupported harness '{}'", other));
@@ -1208,8 +1224,11 @@ fn handle_api(
                 return;
             };
             let tab_id = v.get("tabId").and_then(|s| s.as_str()).unwrap_or("");
-            let cancelled = app.state::<SubprocessManager>().cancel(tab_id);
-            write_json(out, "200 OK", &json!({ "cancelled": cancelled }));
+            let cancelled_dsh = app
+                .state::<adapters::dsh_acp::DshAcpManager>()
+                .cancel_tab(tab_id);
+            let cancelled_sub = app.state::<SubprocessManager>().cancel(tab_id);
+            write_json(out, "200 OK", &json!({ "cancelled": cancelled_dsh || cancelled_sub }));
         }
         ("POST", "/api/runs/permission") => {
             let Ok(v) = parse_json_body(body) else {
@@ -1230,6 +1249,9 @@ fn handle_api(
                 "agy" => app
                     .state::<SubprocessManager>()
                     .respond_acp_permission(tab_id, request_id, decision),
+                "dsh" => app
+                    .state::<adapters::dsh_acp::DshAcpManager>()
+                    .respond_permission(tab_id, request_id, decision),
                 other => {
                     write_error(out, "400 Bad Request", &format!("Unsupported harness '{}'", other));
                     return;

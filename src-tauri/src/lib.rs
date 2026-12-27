@@ -8,7 +8,7 @@ mod whisper;
 mod window_state;
 
 use adapters::{
-    agy, agy_acp, claude, dsh, detect_harnesses as detect_harnesses_impl,
+    agy, agy_acp, claude, dsh_acp, detect_harnesses as detect_harnesses_impl,
     list_harness_models as list_harness_models_impl, run_quick_command, spawn_stream_run,
     HarnessStatus, ModelOption, RemoteControlManager, RemoteControlStatus, StartRunResult,
     SubprocessManager,
@@ -121,6 +121,23 @@ fn start_cli_run(
         return Ok(StartRunResult { run_id });
     }
 
+    if harness == "dsh" {
+        let run_id = next_run_id(&tab_id);
+        let dsh_manager = app.state::<dsh_acp::DshAcpManager>();
+        dsh_manager.start_run(
+            app.clone(),
+            tab_id,
+            run_id.clone(),
+            model,
+            project_path,
+            prompt,
+            session_id,
+            approval_mode,
+            effort,
+        )?;
+        return Ok(StartRunResult { run_id });
+    }
+
     let (args, initial_stdin_line) = match harness.as_str() {
         "claude" => (
             claude::build_run_args(
@@ -132,10 +149,6 @@ fn start_cli_run(
                 effort.as_deref(),
             ),
             Some(claude::build_interactive_user_message(&prompt)),
-        ),
-        "dsh" => (
-            dsh::build_run_args(session_id.as_deref(), approval_mode.as_deref()),
-            Some(prompt.clone()),
         ),
         other => {
             return Err(format!(
@@ -196,6 +209,7 @@ fn start_cli_compact(
 #[tauri::command]
 fn respond_permission(
     manager: State<'_, SubprocessManager>,
+    dsh_manager: State<'_, dsh_acp::DshAcpManager>,
     tab_id: String,
     harness: String,
     request_id: String,
@@ -208,6 +222,7 @@ fn respond_permission(
             manager.send_stdin_line(&tab_id, &payload)
         }
         "agy" => manager.respond_acp_permission(&tab_id, &request_id, &decision),
+        "dsh" => dsh_manager.respond_permission(&tab_id, &request_id, &decision),
         other => Err(format!(
             "Permission responses are not supported for '{}'.",
             other
@@ -216,8 +231,14 @@ fn respond_permission(
 }
 
 #[tauri::command]
-fn cancel_cli_run(manager: State<'_, SubprocessManager>, tab_id: String) -> bool {
-    manager.cancel(&tab_id)
+fn cancel_cli_run(
+    manager: State<'_, SubprocessManager>,
+    dsh_manager: State<'_, dsh_acp::DshAcpManager>,
+    tab_id: String,
+) -> bool {
+    let cancelled_dsh = dsh_manager.cancel_tab(&tab_id);
+    let cancelled_sub = manager.cancel(&tab_id);
+    cancelled_dsh || cancelled_sub
 }
 
 #[tauri::command]
@@ -1015,6 +1036,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(SubprocessManager::default())
+        .manage(dsh_acp::DshAcpManager::default())
         .manage(RemoteControlManager::default())
         .manage(mobile_server::MobileServerManager::default())
         .manage(window_state::WindowStateManager::default())
@@ -1083,6 +1105,8 @@ pub fn run() {
             window_state::flush(app_handle);
             let manager = app_handle.state::<SubprocessManager>();
             manager.cancel_all();
+            let dsh_manager = app_handle.state::<dsh_acp::DshAcpManager>();
+            dsh_manager.shutdown_all();
             let rc = app_handle.state::<RemoteControlManager>();
             rc.stop_all();
             let ms = app_handle.state::<mobile_server::MobileServerManager>();
