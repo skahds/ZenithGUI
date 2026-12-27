@@ -100,6 +100,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 20px 22px;
   display: flex;
   flex-direction: column;

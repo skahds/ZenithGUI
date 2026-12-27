@@ -629,6 +629,86 @@ export interface ChatMessageListHandle {
   scrollToBottom: () => void;
 }
 
+interface ScrollAnchor {
+  element: HTMLElement;
+  offsetFromTop: number;
+  ratio: number;
+  wasAtTop: boolean;
+}
+
+const ANCHOR_BLOCK_SELECTOR =
+  ".md-p, .md-heading, .md-li, .md-code-block, .md-table-wrap, .md-quote, .md-alert, .tool-card, .thinking-card, .perm-card, .user-bubble, .system-pill";
+
+function findScrollAnchor(container: HTMLElement): ScrollAnchor | null {
+  if (container.scrollTop <= 1) {
+    return {
+      element: container,
+      offsetFromTop: 0,
+      ratio: 0,
+      wasAtTop: true,
+    };
+  }
+
+  const cTop = container.getBoundingClientRect().top;
+  const children = container.children;
+  let activeRow: HTMLElement | null = null;
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i] as HTMLElement;
+    if (!child.classList?.contains("msg-row")) continue;
+    if (child.getBoundingClientRect().bottom > cTop + 1) {
+      activeRow = child;
+      break;
+    }
+  }
+  if (!activeRow) return null;
+
+  let target: HTMLElement = activeRow;
+  const blocks = activeRow.querySelectorAll<HTMLElement>(ANCHOR_BLOCK_SELECTOR);
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    const rect = block.getBoundingClientRect();
+    if (rect.height === 0) continue;
+    if (rect.bottom > cTop + 1) {
+      target = block;
+      break;
+    }
+  }
+
+  const tRect = target.getBoundingClientRect();
+  const offsetFromTop = tRect.top - cTop;
+  const ratio =
+    offsetFromTop < 0 && tRect.height > 0
+      ? Math.min(1, Math.max(0, -offsetFromTop / tRect.height))
+      : 0;
+
+  return {
+    element: target,
+    offsetFromTop,
+    ratio,
+    wasAtTop: false,
+  };
+}
+
+function applyScrollAnchor(container: HTMLElement, anchor: ScrollAnchor | null) {
+  if (!anchor) return;
+  if (anchor.wasAtTop) {
+    container.scrollTop = 0;
+    return;
+  }
+  if (!container.contains(anchor.element)) return;
+
+  const cTop = container.getBoundingClientRect().top;
+  const tRect = anchor.element.getBoundingClientRect();
+  const desiredOffset =
+    anchor.offsetFromTop < 0 && tRect.height > 0
+      ? -(anchor.ratio * tRect.height)
+      : anchor.offsetFromTop;
+  const delta = tRect.top - cTop - desiredOffset;
+  if (Math.abs(delta) > 0.5) {
+    container.scrollTop = Math.max(0, container.scrollTop + delta);
+  }
+}
+
 interface ChatMessageListProps {
   streamRef: RefObject<HTMLDivElement | null>;
   messages: ChatMessage[];
@@ -662,6 +742,9 @@ export const ChatMessageList = forwardRef<ChatMessageListHandle, ChatMessageList
   ) {
     const endRef = useRef<HTMLDivElement | null>(null);
     const isPinnedToBottomRef = useRef(true);
+    const anchorRef = useRef<ScrollAnchor | null>(null);
+    const isAdjustingScrollRef = useRef(false);
+    const adjustRafRef = useRef<number | null>(null);
 
     // Only auto-scroll when the user is already near the bottom of the stream.
     useEffect(() => {
@@ -669,17 +752,57 @@ export const ChatMessageList = forwardRef<ChatMessageListHandle, ChatMessageList
       endRef.current?.scrollIntoView({ behavior: "auto" });
     }, [messages]);
 
+    // Preserve the user's reading position when the chat stream resizes
+    // (e.g. opening, closing, or resizing the file preview pane or sidebars).
+    useEffect(() => {
+      const el = streamRef.current;
+      if (!el || typeof ResizeObserver === "undefined") return;
+      let lastWidth = el.clientWidth;
+
+      const observer = new ResizeObserver(() => {
+        const nextWidth = el.clientWidth;
+        if (nextWidth === lastWidth) return;
+        lastWidth = nextWidth;
+
+        isAdjustingScrollRef.current = true;
+        if (isPinnedToBottomRef.current) {
+          el.scrollTop = el.scrollHeight;
+        } else {
+          applyScrollAnchor(el, anchorRef.current);
+        }
+
+        if (adjustRafRef.current !== null) {
+          window.cancelAnimationFrame(adjustRafRef.current);
+        }
+        adjustRafRef.current = window.requestAnimationFrame(() => {
+          adjustRafRef.current = null;
+          isAdjustingScrollRef.current = false;
+        });
+      });
+
+      observer.observe(el);
+      return () => {
+        observer.disconnect();
+        if (adjustRafRef.current !== null) {
+          window.cancelAnimationFrame(adjustRafRef.current);
+          adjustRafRef.current = null;
+        }
+      };
+    }, [streamRef]);
+
     function handleStreamScroll() {
       const el = streamRef.current;
-      if (!el) return;
+      if (!el || isAdjustingScrollRef.current) return;
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       const pinned = distanceFromBottom < 64;
       isPinnedToBottomRef.current = pinned;
+      anchorRef.current = pinned ? null : findScrollAnchor(el);
       onShowScrollBottomChange(!pinned && el.scrollHeight > el.clientHeight + 120);
     }
 
     function scrollToBottom() {
       isPinnedToBottomRef.current = true;
+      anchorRef.current = null;
       onShowScrollBottomChange(false);
       endRef.current?.scrollIntoView({ behavior: "smooth" });
     }
