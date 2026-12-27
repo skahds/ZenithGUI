@@ -162,41 +162,85 @@ export default function MobileApp() {
     return changed ? { ...tab, messages } : tab;
   };
 
-  const applyAuthoritativeState = (incoming: PersistedState) => {
-    setState((prev) => {
-      if (!prev) return incoming;
-      const prevById = new Map(prev.tabs.map((t) => [t.id, t]));
-      const mergedTabs = incoming.tabs.map((incTab) => {
-        const localTab = prevById.get(incTab.id);
-        if (!localTab) return incTab;
+  const mergeAuthoritativeState = (
+    prev: PersistedState | null,
+    incoming: PersistedState,
+    opts?: { preferLocalActive?: boolean; preferredActiveId?: string | null }
+  ): PersistedState => {
+    if (!prev) return incoming;
+    const prevById = new Map(prev.tabs.map((t) => [t.id, t]));
+    const mergeAllowedTools = (base: string, extra: string): string => {
+      const parts = base
+        .split(/[,\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const p of extra
+        .split(/[,\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean)) {
+        if (!parts.includes(p)) parts.push(p);
+      }
+      return parts.join(", ");
+    };
+    const mergedTabs = incoming.tabs.map((incTab) => {
+      const localTab = prevById.get(incTab.id);
+      if (!localTab) return incTab;
 
-        const isStreamingLocally = activeRunIdByTab.current.has(incTab.id);
-        if (isStreamingLocally) {
-          const localLast = localTab.messages[localTab.messages.length - 1];
-          const incLast = incTab.messages[incTab.messages.length - 1];
-          const localAhead =
-            localTab.messages.length > incTab.messages.length ||
-            (localTab.messages.length === incTab.messages.length &&
-              ((localLast?.content?.length ?? 0) > (incLast?.content?.length ?? 0) ||
-                (localLast?.thinking?.length ?? 0) > (incLast?.thinking?.length ?? 0) ||
-                (localLast?.toolCalls?.length ?? 0) > (incLast?.toolCalls?.length ?? 0) ||
-                (localLast?.permissionRequests?.length ?? 0) >
-                  (incLast?.permissionRequests?.length ?? 0)));
-          if (localAhead) {
-            const incResolved = collectResolvedPerms(incTab);
-            return applyResolvedPermsToTab(localTab, incResolved);
-          }
+      const isStreamingLocally = activeRunIdByTab.current.has(incTab.id);
+      if (isStreamingLocally) {
+        const localLast = localTab.messages[localTab.messages.length - 1];
+        const incLast = incTab.messages[incTab.messages.length - 1];
+        const localAhead =
+          localTab.messages.length > incTab.messages.length ||
+          (localTab.messages.length === incTab.messages.length &&
+            ((localLast?.content?.length ?? 0) > (incLast?.content?.length ?? 0) ||
+              (localLast?.thinking?.length ?? 0) > (incLast?.thinking?.length ?? 0) ||
+              (localLast?.toolCalls?.length ?? 0) > (incLast?.toolCalls?.length ?? 0) ||
+              (localLast?.permissionRequests?.length ?? 0) >
+                (incLast?.permissionRequests?.length ?? 0)));
+        if (localAhead) {
+          const incResolved = collectResolvedPerms(incTab);
+          const patched = applyResolvedPermsToTab(localTab, incResolved);
+          return incTab.allowedTools !== patched.allowedTools
+            ? {
+                ...patched,
+                allowedTools: mergeAllowedTools(
+                  patched.allowedTools,
+                  incTab.allowedTools
+                ),
+              }
+            : patched;
         }
+      }
 
-        const localResolved = collectResolvedPerms(localTab);
-        return applyResolvedPermsToTab(incTab, localResolved);
-      });
-
-      const merged: PersistedState = { ...incoming, tabs: mergedTabs };
-      if (!prev.activeTabId) return merged;
-      const keepLocalActive = merged.tabs.some((t) => t.id === prev.activeTabId);
-      return keepLocalActive ? { ...merged, activeTabId: prev.activeTabId } : merged;
+      const localResolved = collectResolvedPerms(localTab);
+      const patched = applyResolvedPermsToTab(incTab, localResolved);
+      const keepLocalTools =
+        localResolved.size > 0 &&
+        localTab.allowedTools !== patched.allowedTools;
+      return keepLocalTools
+        ? {
+            ...patched,
+            allowedTools: mergeAllowedTools(
+              patched.allowedTools,
+              localTab.allowedTools
+            ),
+          }
+        : patched;
     });
+
+    const merged: PersistedState = { ...incoming, tabs: mergedTabs };
+    const desiredActive =
+      opts?.preferLocalActive && opts.preferredActiveId
+        ? opts.preferredActiveId
+        : prev.activeTabId;
+    if (!desiredActive) return merged;
+    const keepActive = merged.tabs.some((t) => t.id === desiredActive);
+    return keepActive ? { ...merged, activeTabId: desiredActive } : merged;
+  };
+
+  const applyAuthoritativeState = (incoming: PersistedState) => {
+    setState((prev) => mergeAuthoritativeState(prev, incoming));
   };
 
   const syncFromDesktop = () => {
@@ -447,15 +491,11 @@ export default function MobileApp() {
         setLoading(false);
       });
 
-    let hasConnectedOnce = false;
     const unsub = subscribeMobileEvents(token, {
       onStatusChange: (isConnected) => {
         setConnected(isConnected);
         if (isConnected) {
-          if (hasConnectedOnce) {
-            syncFromDesktop();
-          }
-          hasConnectedOnce = true;
+          syncFromDesktop();
         }
       },
       onCliEvent: ({ tabId, runId, event }) => {
@@ -552,17 +592,12 @@ export default function MobileApp() {
       });
       if (res?.state) {
         const canonical = res.state;
-        setState((prev) => {
-          const desiredActive =
-            opts?.preferLocalActive && next.activeTabId
-              ? next.activeTabId
-              : prev?.activeTabId;
-          const keepActive =
-            desiredActive && canonical.tabs.some((t) => t.id === desiredActive);
-          return keepActive
-            ? { ...canonical, activeTabId: desiredActive }
-            : canonical;
-        });
+        setState((prev) =>
+          mergeAuthoritativeState(prev, canonical, {
+            preferLocalActive: opts?.preferLocalActive,
+            preferredActiveId: next.activeTabId,
+          })
+        );
       }
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
@@ -642,7 +677,22 @@ export default function MobileApp() {
       });
       activeRunIdByTab.current.set(activeTab.id, res.runId);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      activeRunIdByTab.current.delete(activeTab.id);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setBannerError(errMsg);
+      const recoveredState: PersistedState = {
+        ...nextState,
+        tabs: nextState.tabs.map((t) =>
+          t.id === activeTab.id
+            ? {
+                ...t,
+                status: "error" as const,
+                updatedAt: Date.now(),
+              }
+            : t
+        ),
+      };
+      await persistState(recoveredState);
     }
   };
 
@@ -688,28 +738,35 @@ export default function MobileApp() {
         : decision === "always_allow"
           ? "always_allowed"
           : "allowed";
+    const prevTab = activeTab;
+    const prevAllowedTools = prevTab.allowedTools;
+    let resolvedToolName = toolName;
     const nextTabs = state.tabs.map((t) => {
       if (t.id !== activeTab.id) return t;
       let nextAllowedTools = t.allowedTools;
-      if (decision === "always_allow" && toolName) {
-        const parts = nextAllowedTools
-          .split(/[,\n]/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-        if (!parts.includes(toolName)) {
-          parts.push(toolName);
-          nextAllowedTools = parts.join(", ");
-        }
-      }
+      const messages = t.messages.map((m) => ({
+        ...m,
+        permissionRequests: m.permissionRequests?.map((p) => {
+          if (p.requestId !== requestId) return p;
+          if (decision === "always_allow") {
+            const name = toolName || p.toolName;
+            resolvedToolName = name;
+            const parts = nextAllowedTools
+              .split(/[,\n]/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (name && !parts.includes(name)) {
+              parts.push(name);
+              nextAllowedTools = parts.join(", ");
+            }
+          }
+          return { ...p, status: mappedStatus };
+        }),
+      }));
       return {
         ...t,
         allowedTools: nextAllowedTools,
-        messages: t.messages.map((m) => ({
-          ...m,
-          permissionRequests: m.permissionRequests?.map((p) =>
-            p.requestId === requestId ? { ...p, status: mappedStatus } : p
-          ),
-        })),
+        messages,
       };
     });
     const nextState: PersistedState = { ...state, tabs: nextTabs };
@@ -721,10 +778,30 @@ export default function MobileApp() {
         requestId,
         decision,
         input,
-        toolName,
+        toolName: resolvedToolName,
       });
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
+      setState((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          tabs: prev.tabs.map((t) => {
+            if (t.id !== prevTab.id) return t;
+            return {
+              ...t,
+              allowedTools: prevAllowedTools,
+              messages: t.messages.map((m) => ({
+                ...m,
+                permissionRequests: m.permissionRequests?.map((p) =>
+                  p.requestId === requestId ? { ...p, status: "pending" } : p
+                ),
+              })),
+            };
+          }),
+        };
+      });
+      syncFromDesktop();
     }
   };
 

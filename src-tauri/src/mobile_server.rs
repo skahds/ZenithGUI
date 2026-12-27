@@ -3,7 +3,8 @@ use crate::adapters::{
 };
 use crate::{
     compile_time_repo_root, discover_local_projects_impl, ensure_project_dir, git, history,
-    load_app_state, next_run_id, save_app_state, save_clipboard_attachment,
+    load_app_state, load_app_state_unlocked, next_run_id, save_app_state_unlocked,
+    save_clipboard_attachment, state_file_lock,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -722,10 +723,11 @@ fn collect_resolved_permissions(tab: &Value) -> HashMap<String, String> {
     map
 }
 
-fn apply_resolved_permissions(tab: &mut Value, resolved: &HashMap<String, String>) {
+fn apply_resolved_permissions(tab: &mut Value, resolved: &HashMap<String, String>) -> bool {
     if resolved.is_empty() {
-        return;
+        return false;
     }
+    let mut changed = false;
     if let Some(messages) = tab.get_mut("messages").and_then(|v| v.as_array_mut()) {
         for msg in messages {
             if let Some(perms) = msg
@@ -745,6 +747,7 @@ fn apply_resolved_permissions(tab: &mut Value, resolved: &HashMap<String, String
                         if let Some(new_status) = resolved.get(req_id) {
                             if let Some(obj) = perm.as_object_mut() {
                                 obj.insert("status".to_string(), json!(new_status));
+                                changed = true;
                             }
                         }
                     }
@@ -752,6 +755,32 @@ fn apply_resolved_permissions(tab: &mut Value, resolved: &HashMap<String, String
             }
         }
     }
+    changed
+}
+
+fn append_allowed_tool(tab: &mut Value, tool_name: &str) -> bool {
+    let name = tool_name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let current = tab
+        .get("allowedTools")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut parts: Vec<String> = current
+        .split([',', '\n'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.iter().any(|p| p == name) {
+        return false;
+    }
+    parts.push(name.to_string());
+    if let Some(obj) = tab.as_object_mut() {
+        obj.insert("allowedTools".to_string(), json!(parts.join(", ")));
+        return true;
+    }
+    false
 }
 
 fn merge_tab_desktop_priority(current: &Value, incoming: &Value) -> Value {
@@ -769,6 +798,23 @@ fn merge_tab_desktop_priority(current: &Value, incoming: &Value) -> Value {
         let mut merged = current.clone();
         let inc_resolved = collect_resolved_permissions(incoming);
         apply_resolved_permissions(&mut merged, &inc_resolved);
+        // Preserve newer mobile metadata edits (approvalMode / allowedTools)
+        // when desktop won only because of message count or active run.
+        if inc_ts > cur_ts {
+            if let Some(obj) = merged.as_object_mut() {
+                if let Some(mode) = incoming.get("approvalMode") {
+                    obj.insert("approvalMode".to_string(), mode.clone());
+                }
+                if let Some(tools) = incoming.get("allowedTools").and_then(|v| v.as_str()) {
+                    for part in tools.split([',', '\n']) {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            append_allowed_tool(&mut merged, trimmed);
+                        }
+                    }
+                }
+            }
+        }
         merged
     } else {
         let mut merged = incoming.clone();
@@ -941,24 +987,24 @@ fn handle_api(
                 }
             };
             let close_tab_id = query.get("closeTabId").map(String::as_str);
-            let current_val: Option<Value> = load_app_state(app.clone())
-                .ok()
-                .flatten()
-                .and_then(|s| serde_json::from_str(&s).ok());
-            let merged = match current_val {
-                Some(ref cur) => merge_mobile_state_with_desktop(cur, &parsed, close_tab_id),
-                None => parsed,
-            };
-            let merged_str = match serde_json::to_string(&merged) {
-                Ok(s) => s,
-                Err(e) => {
-                    write_error(out, "500 Internal Server Error", &format!("Serialize error: {}", e));
-                    return;
+            let save_res: Result<Value, String> = {
+                let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+                let current_val: Option<Value> = load_app_state_unlocked(app)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str(&s).ok());
+                let merged = match current_val {
+                    Some(ref cur) => merge_mobile_state_with_desktop(cur, &parsed, close_tab_id),
+                    None => parsed,
+                };
+                match serde_json::to_string(&merged) {
+                    Ok(merged_str) => save_app_state_unlocked(app, &merged_str).map(|()| merged),
+                    Err(e) => Err(format!("Serialize error: {}", e)),
                 }
             };
-            // save_app_state persists to disk and broadcasts "state-updated" to SSE clients
-            match save_app_state(app.clone(), merged_str) {
-                Ok(()) => {
+            // save_app_state_unlocked persists to disk and broadcasts "state-updated" to SSE clients
+            match save_res {
+                Ok(merged) => {
                     let mut desktop_payload = merged.clone();
                     if let Some(cid) = close_tab_id {
                         if let Some(obj) = desktop_payload.as_object_mut() {
@@ -1175,23 +1221,47 @@ fn handle_api(
                     // Notify desktop immediately and all other connected mobile clients
                     let _ = app.emit("mobile-permission-resolved", &perm_payload);
                     manager.broadcast_event("permission-resolved", &perm_payload);
-                    // Also patch the persisted state on disk so reconnects see the resolution
-                    if let Ok(Some(raw)) = load_app_state(app.clone()) {
-                        if let Ok(mut state_val) = serde_json::from_str::<Value>(&raw) {
-                            let mut resolved = HashMap::new();
-                            resolved.insert(request_id.to_string(), mapped_status.to_string());
-                            let mut changed = false;
-                            if let Some(tabs) = state_val.get_mut("tabs").and_then(|t| t.as_array_mut()) {
-                                for t in tabs {
-                                    if tab_id_of(t) == Some(tab_id) {
-                                        apply_resolved_permissions(t, &resolved);
-                                        changed = true;
+                    // Also patch the persisted state on disk atomically so reconnects see the resolution
+                    {
+                        let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+                        if let Ok(Some(raw)) = load_app_state_unlocked(app) {
+                            if let Ok(mut state_val) = serde_json::from_str::<Value>(&raw) {
+                                let mut resolved = HashMap::new();
+                                resolved.insert(request_id.to_string(), mapped_status.to_string());
+                                let mut changed = false;
+                                if let Some(tabs) = state_val.get_mut("tabs").and_then(|t| t.as_array_mut()) {
+                                    for t in tabs {
+                                        if tab_id_of(t) == Some(tab_id) {
+                                            if apply_resolved_permissions(t, &resolved) {
+                                                changed = true;
+                                            }
+                                            if decision == "always_allow" {
+                                                let fallback_tool = if tool_name.is_none() {
+                                                    t.get("messages")
+                                                        .and_then(|m| m.as_array())
+                                                        .into_iter()
+                                                        .flatten()
+                                                        .filter_map(|m| m.get("permissionRequests").and_then(|p| p.as_array()))
+                                                        .flatten()
+                                                        .find(|p| p.get("requestId").and_then(|id| id.as_str()) == Some(request_id))
+                                                        .and_then(|p| p.get("toolName").and_then(|n| n.as_str()))
+                                                        .map(str::to_string)
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(ref tn) = tool_name.as_deref().or(fallback_tool.as_deref()) {
+                                                    if append_allowed_tool(t, tn) {
+                                                        changed = true;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                            if changed {
-                                if let Ok(updated_str) = serde_json::to_string(&state_val) {
-                                    let _ = save_app_state(app.clone(), updated_str);
+                                if changed {
+                                    if let Ok(updated_str) = serde_json::to_string(&state_val) {
+                                        let _ = save_app_state_unlocked(app, &updated_str);
+                                    }
                                 }
                             }
                         }

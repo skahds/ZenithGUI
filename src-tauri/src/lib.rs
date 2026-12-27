@@ -20,10 +20,17 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+static STATE_SEQ: AtomicU64 = AtomicU64::new(1);
+static STATE_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub(crate) fn state_file_lock() -> &'static Mutex<()> {
+    STATE_FILE_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 pub(crate) fn next_run_id(tab_id: &str) -> String {
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -439,9 +446,8 @@ fn state_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("state.json"))
 }
 
-#[tauri::command]
-fn load_app_state(app: AppHandle) -> Result<Option<String>, String> {
-    let path = state_file_path(&app)?;
+pub(crate) fn load_app_state_unlocked(app: &AppHandle) -> Result<Option<String>, String> {
+    let path = state_file_path(app)?;
     if !path.is_file() {
         return Ok(None);
     }
@@ -450,20 +456,34 @@ fn load_app_state(app: AppHandle) -> Result<Option<String>, String> {
     Ok(Some(content))
 }
 
-#[tauri::command]
-fn save_app_state(app: AppHandle, json: String) -> Result<(), String> {
-    let path = state_file_path(&app)?;
-    let tmp_path = path.with_extension("json.tmp");
+pub(crate) fn save_app_state_unlocked(app: &AppHandle, json: &str) -> Result<(), String> {
+    let path = state_file_path(app)?;
+    let seq = STATE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     fs::write(&tmp_path, json.as_bytes())
         .map_err(|e| format!("Failed to write temp state '{}': {}", tmp_path.display(), e))?;
-    fs::rename(&tmp_path, &path)
-        .map_err(|e| format!("Failed to persist state '{}': {}", path.display(), e))?;
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to persist state '{}': {}", path.display(), e));
+    }
     if let Some(ms) = app.try_state::<mobile_server::MobileServerManager>() {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json) {
             ms.broadcast_event("state-updated", &val);
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+fn load_app_state(app: AppHandle) -> Result<Option<String>, String> {
+    let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+    load_app_state_unlocked(&app)
+}
+
+#[tauri::command]
+fn save_app_state(app: AppHandle, json: String) -> Result<(), String> {
+    let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+    save_app_state_unlocked(&app, &json)
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {

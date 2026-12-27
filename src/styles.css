@@ -2527,6 +2527,19 @@ code {
   opacity: 0.7;
   cursor: wait;
 }
+.quota-segment {
+  display: inline-flex;
+  align-items: center;
+}
+.quota-sep {
+  margin-right: 5px;
+  opacity: 0.55;
+}
+.quota-reset {
+  margin-left: 3px;
+  font-size: 10.5px;
+  opacity: 0.72;
+}
 .update-chip {
   color: color-mix(in srgb, var(--bg-root) 92%, black);
   background: var(--accent);

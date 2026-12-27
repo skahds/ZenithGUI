@@ -165,8 +165,113 @@ function parseAgyQuota(raw: string | null): QuotaRow[] {
 
 interface ClaudeQuotaParsed {
   sessionRemaining: number | null;
+  sessionReset: string | null;
   weekRemaining: number | null;
+  weekReset: string | null;
   summaryLines: string[];
+}
+
+function extractClaudeReset(line: string | undefined): string | null {
+  if (!line) return null;
+  const idx = line.search(/resets?\s+/i);
+  if (idx === -1) return null;
+  let text = line.slice(idx).replace(/^resets?\s+/i, "");
+  text = text.replace(/\s*\([^)]*\)/g, "");
+  text = text.replace(/[)\s·,]+$/, "").trim();
+  return text || null;
+}
+
+function formatCountdownFromDate(date: Date, nowMs: number): string {
+  const diffMs = date.getTime() - nowMs;
+  if (diffMs <= 0) return "now";
+  const totalMins = Math.ceil(diffMs / 60_000);
+  if (totalMins < 60) return `${totalMins}m`;
+  if (totalMins < 24 * 60) {
+    const hours = Math.floor(totalMins / 60);
+    const mins = totalMins % 60;
+    return mins > 0 ? `${hours}h${mins}m` : `${hours}h`;
+  }
+  const days = Math.floor(totalMins / (24 * 60));
+  const hours = Math.floor((totalMins % (24 * 60)) / 60);
+  return hours > 0 ? `${days}d${hours}h` : `${days}d`;
+}
+
+function formatResetCountdown(resetAt: string | null, nowMs: number): string | null {
+  if (!resetAt) return null;
+  const date = new Date(resetAt);
+  if (Number.isNaN(date.getTime())) return null;
+  return formatCountdownFromDate(date, nowMs);
+}
+
+const MONTH_INDEX: Record<string, number> = {
+  jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+  jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
+};
+
+function parseClaudeResetToDate(rawReset: string | null, nowMs: number): Date | null {
+  if (!rawReset) return null;
+  const trimmed = rawReset.trim();
+
+  // Direct ISO or JS-parseable timestamp with year
+  if (/\d{4}-\d{2}-\d{2}/.test(trimmed)) {
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+  }
+
+  // Time only: "4pm", "4:30pm", "16:30"
+  const timeOnly = trimmed.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/i);
+  if (timeOnly) {
+    let hour = Number(timeOnly[1]);
+    const min = timeOnly[2] ? Number(timeOnly[2]) : 0;
+    const ampm = timeOnly[3]?.toLowerCase();
+    if (ampm === "pm" && hour < 12) hour += 12;
+    if (ampm === "am" && hour === 12) hour = 0;
+    if (hour > 23 || min > 59) return null;
+    const now = new Date(nowMs);
+    const target = new Date(now);
+    target.setHours(hour, min, 0, 0);
+    if (target.getTime() <= nowMs - 60_000) {
+      target.setDate(target.getDate() + 1);
+    }
+    return target;
+  }
+
+  // Month + Day (+ optional time): "Dec 30, 2:00pm", "Jan 2 at 10am", "Dec 30"
+  const mdMatch = trimmed.match(
+    /^([A-Za-z]{3,9})\s+(\d{1,2})(?:[,\s]+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?$/i
+  );
+  if (mdMatch) {
+    const mon = MONTH_INDEX[mdMatch[1].slice(0, 3).toLowerCase()];
+    const day = Number(mdMatch[2]);
+    if (mon === undefined || day < 1 || day > 31) return null;
+    let hour = mdMatch[3] ? Number(mdMatch[3]) : 0;
+    const min = mdMatch[4] ? Number(mdMatch[4]) : 0;
+    const ampm = mdMatch[5]?.toLowerCase();
+    if (ampm === "pm" && hour < 12) hour += 12;
+    if (ampm === "am" && hour === 12) hour = 0;
+    if (hour > 23 || min > 59) return null;
+    const now = new Date(nowMs);
+    const target = new Date(now.getFullYear(), mon, day, hour, min, 0, 0);
+    // Handle Dec -> Jan year rollover
+    if (target.getTime() < nowMs - 24 * 60 * 60 * 1000) {
+      target.setFullYear(target.getFullYear() + 1);
+    }
+    return target;
+  }
+
+  return null;
+}
+
+function formatClaudeResetCountdown(rawReset: string | null, nowMs: number): string | null {
+  if (!rawReset) return null;
+  const trimmed = rawReset.trim();
+  // Already relative, e.g. "in 2h 15m"
+  if (/^in\s+/i.test(trimmed)) {
+    return trimmed.replace(/^in\s+/i, "").replace(/\s+/g, "");
+  }
+  const date = parseClaudeResetToDate(trimmed, nowMs);
+  if (date) return formatCountdownFromDate(date, nowMs);
+  return trimmed;
 }
 
 function parseClaudeQuota(raw: string | null): ClaudeQuotaParsed | null {
@@ -179,7 +284,9 @@ function parseClaudeQuota(raw: string | null): ClaudeQuotaParsed | null {
   if (weekMatch) summaryLines.push(weekMatch[0].trim());
   return {
     sessionRemaining: sessionMatch ? Math.max(0, 100 - Number(sessionMatch[1])) : null,
+    sessionReset: extractClaudeReset(sessionMatch?.[0]),
     weekRemaining: weekMatch ? Math.max(0, 100 - Number(weekMatch[1])) : null,
+    weekReset: extractClaudeReset(weekMatch?.[0]),
     summaryLines,
   };
 }
@@ -246,6 +353,7 @@ export function App() {
     y: number;
   } | null>(null);
   const [rcOpen, setRcOpen] = useState(false);
+  const [quotaNowMs, setQuotaNowMs] = useState(() => Date.now());
   const [themeOpen, setThemeOpen] = useState(false);
   const [themeSettings, setThemeSettings] = useState<ThemeSettings>(() => loadThemeSettings());
   const [themeCatalog, setThemeCatalog] = useState<ThemeCatalog>(() => ({
@@ -519,6 +627,15 @@ export function App() {
       window.clearInterval(timer);
     };
   }, [availability.claude?.available]);
+
+  useEffect(() => {
+    if (!agyUsageRaw && !claudeUsageRaw) return;
+    setQuotaNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setQuotaNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [agyUsageRaw, claudeUsageRaw]);
 
   useEffect(() => {
     if (!rcOpen) return;
@@ -1991,17 +2108,23 @@ export function App() {
     const minPct = Math.min(...vals);
     return minPct < 15 ? "danger" : minPct < 30 ? "warn" : "ok";
   }, [claudeQuota]);
-  const claudeQuotaText = useMemo(() => {
-    if (!claudeQuota) return "";
-    const parts: string[] = [];
+  const claudeQuotaSegments = useMemo(() => {
+    if (!claudeQuota) return [];
+    const segs: { label: string; reset: string | null }[] = [];
     if (claudeQuota.sessionRemaining !== null) {
-      parts.push(`5h ${claudeQuota.sessionRemaining}%`);
+      segs.push({
+        label: `5h ${claudeQuota.sessionRemaining}%`,
+        reset: formatClaudeResetCountdown(claudeQuota.sessionReset, quotaNowMs),
+      });
     }
     if (claudeQuota.weekRemaining !== null) {
-      parts.push(`wk ${claudeQuota.weekRemaining}%`);
+      segs.push({
+        label: `wk ${claudeQuota.weekRemaining}%`,
+        reset: formatClaudeResetCountdown(claudeQuota.weekReset, quotaNowMs),
+      });
     }
-    return parts.join(" · ");
-  }, [claudeQuota]);
+    return segs;
+  }, [claudeQuota, quotaNowMs]);
   const claudeQuotaTooltip = useMemo(() => {
     if (!claudeQuota) return "Click to refresh Claude quota";
     return `${claudeQuota.summaryLines.join("\n")}\n\nShown as % remaining. Auto-refreshes every 60s and after Claude runs. Click to refresh now.`;
@@ -2374,15 +2497,23 @@ export function App() {
               disabled={agyUsageLoading}
               onClick={refreshAgyQuota}
             >
-              G{" "}
+              <span>G</span>
               {geminiQuotaRows
                 .slice()
                 .sort((a, b) => (a.shortWindow === "5h" ? -1 : b.shortWindow === "5h" ? 1 : 0))
-                .map((r) => `${r.shortWindow} ${r.pctText}`)
-                .join(" · ")}
+                .map((r, idx) => {
+                  const resetCountdown = formatResetCountdown(r.resetAt, quotaNowMs);
+                  return (
+                    <span key={`${r.family}-${r.windowLabel}`} className="quota-segment">
+                      {idx > 0 && <span className="quota-sep">·</span>}
+                      {r.shortWindow} {r.pctText}
+                      {resetCountdown && <span className="quota-reset">({resetCountdown})</span>}
+                    </span>
+                  );
+                })}
             </button>
           )}
-          {claudeQuota && claudeQuotaText && (
+          {claudeQuota && claudeQuotaSegments.length > 0 && (
             <button
               type="button"
               className={`summary-chip quota-chip quota-claude level-${claudeQuotaLevel}`}
@@ -2390,7 +2521,14 @@ export function App() {
               disabled={claudeUsageLoading}
               onClick={refreshClaudeQuota}
             >
-              C {claudeQuotaText}
+              <span>C</span>
+              {claudeQuotaSegments.map((seg, idx) => (
+                <span key={seg.label} className="quota-segment">
+                  {idx > 0 && <span className="quota-sep">·</span>}
+                  {seg.label}
+                  {seg.reset && <span className="quota-reset">({seg.reset})</span>}
+                </span>
+              ))}
             </button>
           )}
           <div className="rc-header-wrap" ref={themeRef}>
