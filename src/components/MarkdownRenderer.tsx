@@ -1,5 +1,122 @@
-import React from "react";
+import React, { useState } from "react";
+import { openExternalUrl } from "../cliAdapter";
+import { isTauriRuntime } from "../platform";
 import type { FilePreviewTarget } from "../types";
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand below
+  }
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function CopyButton({
+  text,
+  label = "Copy",
+  copiedLabel = "Copied",
+  className = "md-code-copy-btn",
+  title = "Copy to clipboard",
+}: {
+  text: string;
+  label?: string;
+  copiedLabel?: string;
+  className?: string;
+  title?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    });
+  };
+
+  return (
+    <button
+      type="button"
+      className={`${className}${copied ? " is-copied" : ""}`}
+      title={copied ? copiedLabel : title}
+      aria-label={copied ? copiedLabel : title}
+      onClick={handleCopy}
+    >
+      {copied ? (
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <polyline points="20 6 9 17 4 12" />
+        </svg>
+      ) : (
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+        </svg>
+      )}
+      <span>{copied ? copiedLabel : label}</span>
+    </button>
+  );
+}
+
+function ExternalLink({
+  href,
+  title,
+  children,
+}: {
+  href: string;
+  title?: string;
+  children: React.ReactNode;
+}) {
+  const handleClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (isTauriRuntime()) {
+      e.preventDefault();
+      void openExternalUrl(href);
+    }
+  };
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className="chat-link"
+      title={title ?? href}
+      onClick={handleClick}
+    >
+      {children}
+    </a>
+  );
+}
+
+function CodeBlock({ lang, code }: { lang: string; code: string }) {
+  return (
+    <div className="md-code-block">
+      <div className="md-code-header">
+        <span className="md-code-lang">{lang || "code"}</span>
+        <CopyButton text={code} title={lang ? `Copy ${lang}` : "Copy code"} />
+      </div>
+      <pre>
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
 
 export const KNOWN_FILE_EXTS = new Set([
   "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "rs", "py", "pyw",
@@ -375,16 +492,9 @@ export function renderInline(
             );
           } else if (isSafeExternalUrl(target.href)) {
             nodes.push(
-              <a
-                key={nextKey()}
-                href={target.href}
-                target="_blank"
-                rel="noreferrer"
-                className="chat-link"
-                title={target.title ?? target.href}
-              >
+              <ExternalLink key={nextKey()} href={target.href} title={target.title ?? target.href}>
                 {alt || target.href}
-              </a>
+              </ExternalLink>
             );
           } else {
             nodes.push(
@@ -424,16 +534,9 @@ export function renderInline(
             );
           } else if (isSafeExternalUrl(target.href)) {
             nodes.push(
-              <a
-                key={nextKey()}
-                href={target.href}
-                target="_blank"
-                rel="noreferrer"
-                className="chat-link"
-                title={target.title ?? target.href}
-              >
+              <ExternalLink key={nextKey()} href={target.href} title={target.title ?? target.href}>
                 {labelNodes}
-              </a>
+              </ExternalLink>
             );
           } else {
             nodes.push(
@@ -455,16 +558,9 @@ export function renderInline(
         flush();
         const url = autoMatch[1];
         nodes.push(
-          <a
-            key={nextKey()}
-            href={url}
-            target="_blank"
-            rel="noreferrer"
-            className="chat-link"
-            title={url}
-          >
+          <ExternalLink key={nextKey()} href={url} title={url}>
             {url}
-          </a>
+          </ExternalLink>
         );
         i += autoMatch[0].length;
         continue;
@@ -572,16 +668,9 @@ export function renderInline(
         if (url.length > 8) {
           flush();
           nodes.push(
-            <a
-              key={nextKey()}
-              href={url}
-              target="_blank"
-              rel="noreferrer"
-              className="chat-link"
-              title={url}
-            >
+            <ExternalLink key={nextKey()} href={url} title={url}>
               {url}
-            </a>
+            </ExternalLink>
           );
           i += url.length;
           continue;
@@ -758,12 +847,7 @@ export function renderFormattedText(
         j++;
       }
       nodes.push(
-        <div key={`code-${i}`} className="md-code-block">
-          {fence.lang && <div className="md-code-lang">{fence.lang}</div>}
-          <pre>
-            <code>{codeLines.join("\n")}</code>
-          </pre>
-        </div>
+        <CodeBlock key={`code-${i}`} lang={fence.lang} code={codeLines.join("\n")} />
       );
       i = j < lines.length ? j + 1 : j;
       continue;

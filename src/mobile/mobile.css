@@ -615,14 +615,40 @@
   overflow: hidden;
 }
 
+.m-md .md-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 4px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
 .m-md .md-code-lang {
-  padding: 4px 10px;
   font-size: 10px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--text-muted);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-elevated);
+}
+
+.m-md .md-code-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.m-md .md-code-copy-btn.is-copied {
+  color: #34d399;
+  border-color: color-mix(in srgb, #34d399 45%, transparent);
 }
 
 .m-md .md-code-block pre {

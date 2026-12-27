@@ -169,6 +169,12 @@ export interface ToolCallItem {
   isError?: boolean;
 }
 
+export type MessageBlock =
+  | { type: "thinking"; text: string }
+  | { type: "text"; text: string }
+  | { type: "tool_use"; id: string }
+  | { type: "permission_request"; requestId: string };
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
@@ -177,6 +183,7 @@ export interface ChatMessage {
   createdAt: number;
   toolCalls?: ToolCallItem[];
   permissionRequests?: PermissionRequestItem[];
+  blocks?: MessageBlock[];
   isStreaming?: boolean;
   isError?: boolean;
 }

@@ -8,6 +8,7 @@ pub struct ClaudeParseState {
     pub saw_partial_delta: bool,
     pub saw_thinking_delta: bool,
     pub streamed_text: String,
+    pub pending_text_separator: bool,
     pub last_tool_names: std::collections::HashMap<String, String>,
     pub last_context_used: Option<u64>,
     pub saw_compact_boundary: bool,
@@ -22,10 +23,22 @@ impl ClaudeParseState {
             saw_partial_delta: false,
             saw_thinking_delta: false,
             streamed_text: String::new(),
+            pending_text_separator: false,
             last_tool_names: std::collections::HashMap::new(),
             last_context_used: None,
             saw_compact_boundary: false,
         }
+    }
+
+    fn push_streamed_text(&mut self, text: &str) {
+        if self.pending_text_separator
+            && !self.streamed_text.is_empty()
+            && !self.streamed_text.ends_with('\n')
+        {
+            self.streamed_text.push_str("\n\n");
+        }
+        self.pending_text_separator = false;
+        self.streamed_text.push_str(text);
     }
 }
 
@@ -343,14 +356,33 @@ pub fn parse_line(line: &str, state: &mut ClaudeParseState) -> Vec<NormalizedEve
         "stream_event" => {
             if let Some(inner) = val.get("event") {
                 let inner_type = inner.get("type").and_then(Value::as_str).unwrap_or("");
-                if inner_type == "content_block_delta" {
+                if inner_type == "message_start" {
+                    state.saw_partial_delta = false;
+                    state.saw_thinking_delta = false;
+                    if !state.streamed_text.is_empty() {
+                        state.pending_text_separator = true;
+                    }
+                } else if inner_type == "content_block_start" {
+                    if let Some(cb) = inner.get("content_block") {
+                        match cb.get("type").and_then(Value::as_str) {
+                            Some("text") => state.saw_partial_delta = false,
+                            Some("thinking") => state.saw_thinking_delta = false,
+                            Some("tool_use") => {
+                                if !state.streamed_text.is_empty() {
+                                    state.pending_text_separator = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if inner_type == "content_block_delta" {
                     if let Some(delta) = inner.get("delta") {
                         match delta.get("type").and_then(Value::as_str) {
                             Some("text_delta") => {
                                 if let Some(text) = delta.get("text").and_then(Value::as_str) {
                                     if !text.is_empty() {
                                         state.saw_partial_delta = true;
-                                        state.streamed_text.push_str(text);
+                                        state.push_streamed_text(text);
                                         events.push(NormalizedEvent::MessageDelta {
                                             text: text.to_string(),
                                         });
@@ -422,7 +454,7 @@ pub fn parse_line(line: &str, state: &mut ClaudeParseState) -> Vec<NormalizedEve
                                 if !state.saw_partial_delta {
                                     if let Some(text) = block.get("text").and_then(Value::as_str) {
                                         if !text.is_empty() {
-                                            state.streamed_text.push_str(text);
+                                            state.push_streamed_text(text);
                                             events.push(NormalizedEvent::MessageDelta {
                                                 text: text.to_string(),
                                             });
@@ -431,6 +463,9 @@ pub fn parse_line(line: &str, state: &mut ClaudeParseState) -> Vec<NormalizedEve
                                 }
                             }
                             "tool_use" => {
+                                if !state.streamed_text.is_empty() {
+                                    state.pending_text_separator = true;
+                                }
                                 let id = block
                                     .get("id")
                                     .and_then(Value::as_str)

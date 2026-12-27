@@ -1207,6 +1207,7 @@ code {
   text-decoration: underline;
   text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
   text-underline-offset: 2px;
+  cursor: pointer;
 }
 .chat-link:hover {
   color: color-mix(in srgb, var(--accent) 78%, white);
@@ -1219,14 +1220,54 @@ code {
   background: var(--bg-input);
   overflow: hidden;
 }
+.md-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 4px 10px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elevated) 65%, transparent);
+}
 .md-code-lang {
-  padding: 4px 10px;
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--text-muted);
-  border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--bg-elevated) 65%, transparent);
   text-transform: lowercase;
+}
+.md-code-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.md-code-copy-btn:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--bg-panel) 80%, transparent);
+  border-color: var(--border);
+}
+.md-code-copy-btn.is-copied {
+  color: #34d399;
+  border-color: color-mix(in srgb, #34d399 40%, transparent);
+  background: color-mix(in srgb, #34d399 12%, transparent);
+}
+.tool-section-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.perm-copy-btn {
+  flex-shrink: 0;
+  margin-left: auto;
 }
 .md-code-block pre {
   margin: 0;

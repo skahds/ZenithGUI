@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   APPROVAL_MODE_META,
@@ -27,7 +27,7 @@ import {
   type WhisperStatus,
 } from "../whisper";
 import { GitActions } from "./GitActions";
-import { renderFormattedText } from "./MarkdownRenderer";
+import { CopyButton, renderFormattedText } from "./MarkdownRenderer";
 import { ModelPicker } from "./ModelPicker";
 
 interface ChatViewProps {
@@ -69,6 +69,16 @@ function extractToolFilePath(input: Record<string, unknown>): string | null {
   return null;
 }
 
+function extractToolCommand(input: Record<string, unknown>): string | null {
+  for (const key of ["command", "CommandLine", "cmd"]) {
+    const val = input[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
 const ToolCallCard = memo(function ToolCallCard({
   item,
   onOpenFile,
@@ -78,6 +88,7 @@ const ToolCallCard = memo(function ToolCallCard({
 }) {
   const [open, setOpen] = useState(false);
   const filePath = extractToolFilePath(item.input);
+  const command = extractToolCommand(item.input);
 
   return (
     <div className={`tool-card status-${item.status}`}>
@@ -113,7 +124,17 @@ const ToolCallCard = memo(function ToolCallCard({
       <div className={`collapsible ${open ? "is-open" : ""}`}>
         <div className="collapsible-inner">
           <div className="tool-card-body">
-            <div className="tool-section-label">Input</div>
+            <div className="tool-section-row">
+              <div className="tool-section-label">Input</div>
+              {command && (
+                <CopyButton
+                  text={command}
+                  label="Copy cmd"
+                  copiedLabel="Copied"
+                  title="Copy command"
+                />
+              )}
+            </div>
             <pre>{JSON.stringify(item.input, null, 2)}</pre>
             {item.output !== undefined && (
               <>
@@ -231,6 +252,13 @@ const PermissionCard = memo(function PermissionCard({
             </span>
           )}
           <code className="perm-summary-text">{preview.summary}</code>
+          {preview.kind === "command" && (
+            <CopyButton
+              text={preview.summary}
+              title="Copy command"
+              className="md-code-copy-btn perm-copy-btn"
+            />
+          )}
         </div>
       )}
 
@@ -372,6 +400,29 @@ const UserImageThumb = memo(function UserImageThumb({
   );
 });
 
+const AssistantTextBlock = memo(function AssistantTextBlock({
+  text,
+  isError,
+  showCursor,
+  onOpenFile,
+}: {
+  text: string;
+  isError?: boolean;
+  showCursor?: boolean;
+  onOpenFile?: (target: FilePreviewTarget) => void;
+}) {
+  const formatted = useMemo(
+    () => (text ? renderFormattedText(text, onOpenFile) : null),
+    [text, onOpenFile]
+  );
+  return (
+    <div className={`assistant-text ${isError ? "is-error" : ""}`}>
+      {formatted}
+      {showCursor && <span className="stream-cursor" />}
+    </div>
+  );
+});
+
 const MessageBubble = memo(function MessageBubble({
   message,
   decoration,
@@ -462,6 +513,105 @@ const MessageBubble = memo(function MessageBubble({
     );
   }
 
+  const hasOrderedBlocks =
+    message.role === "assistant" &&
+    Array.isArray(message.blocks) &&
+    message.blocks.length > 0;
+
+  const renderOrderedBlocks = () => {
+    const blocks = message.blocks ?? [];
+    const toolMap = new Map((message.toolCalls ?? []).map((tc) => [tc.id, tc]));
+    const permMap = new Map(
+      (message.permissionRequests ?? []).map((pr) => [pr.requestId, pr])
+    );
+    const nodes: ReactNode[] = [];
+    const lastIdx = blocks.length - 1;
+    let i = 0;
+
+    while (i < blocks.length) {
+      const b = blocks[i];
+      if (b.type === "thinking") {
+        nodes.push(
+          <ThinkingCard
+            key={`think-${i}`}
+            text={b.text}
+            isStreaming={message.isStreaming && i === lastIdx}
+          />
+        );
+        i += 1;
+      } else if (b.type === "text") {
+        nodes.push(
+          <AssistantTextBlock
+            key={`text-${i}`}
+            text={b.text}
+            isError={message.isError && i === lastIdx}
+            showCursor={Boolean(message.isStreaming && i === lastIdx)}
+            onOpenFile={onOpenFile}
+          />
+        );
+        i += 1;
+      } else if (b.type === "tool_use") {
+        const items: ToolCallItem[] = [];
+        const startIdx = i;
+        while (i < blocks.length && blocks[i].type === "tool_use") {
+          const tb = blocks[i];
+          if (tb.type === "tool_use") {
+            const item = toolMap.get(tb.id);
+            if (item) items.push(item);
+          }
+          i += 1;
+        }
+        if (items.length > 0) {
+          nodes.push(
+            <div className="tool-call-list" key={`tools-${startIdx}`}>
+              {items.map((tc) => (
+                <ToolCallCard key={tc.id} item={tc} onOpenFile={onOpenFile} />
+              ))}
+            </div>
+          );
+        }
+      } else if (b.type === "permission_request") {
+        const items: PermissionRequestItem[] = [];
+        const startIdx = i;
+        while (i < blocks.length && blocks[i].type === "permission_request") {
+          const pb = blocks[i];
+          if (pb.type === "permission_request") {
+            const item = permMap.get(pb.requestId);
+            if (item) items.push(item);
+          }
+          i += 1;
+        }
+        if (items.length > 0) {
+          nodes.push(
+            <div className="perm-list" key={`perms-${startIdx}`}>
+              {items.map((pr) => (
+                <PermissionCard
+                  key={pr.requestId}
+                  item={pr}
+                  onRespond={(decision) =>
+                    onRespondPermission(message.id, pr.requestId, decision)
+                  }
+                />
+              ))}
+            </div>
+          );
+        }
+      } else {
+        i += 1;
+      }
+    }
+
+    if (message.isStreaming && blocks[lastIdx]?.type !== "text") {
+      nodes.push(
+        <div className="assistant-text" key="stream-tail">
+          <span className="stream-cursor" />
+        </div>
+      );
+    }
+
+    return nodes;
+  };
+
   return (
     <div className="msg-row msg-assistant">
       <div className="msg-avatar">
@@ -472,34 +622,40 @@ const MessageBubble = memo(function MessageBubble({
         />
       </div>
       <div className="msg-assistant-body">
-        {message.thinking && (
-          <ThinkingCard text={message.thinking} isStreaming={message.isStreaming} />
-        )}
-        {message.toolCalls && message.toolCalls.length > 0 && (
-          <div className="tool-call-list">
-            {message.toolCalls.map((tc) => (
-              <ToolCallCard key={tc.id} item={tc} onOpenFile={onOpenFile} />
-            ))}
-          </div>
-        )}
-        {message.permissionRequests && message.permissionRequests.length > 0 && (
-          <div className="perm-list">
-            {message.permissionRequests.map((pr) => (
-              <PermissionCard
-                key={pr.requestId}
-                item={pr}
-                onRespond={(decision) =>
-                  onRespondPermission(message.id, pr.requestId, decision)
-                }
-              />
-            ))}
-          </div>
-        )}
-        {(message.content || message.isStreaming) && (
-          <div className={`assistant-text ${message.isError ? "is-error" : ""}`}>
-            {formattedContent}
-            {message.isStreaming && <span className="stream-cursor" />}
-          </div>
+        {hasOrderedBlocks ? (
+          renderOrderedBlocks()
+        ) : (
+          <>
+            {message.thinking && (
+              <ThinkingCard text={message.thinking} isStreaming={message.isStreaming} />
+            )}
+            {message.toolCalls && message.toolCalls.length > 0 && (
+              <div className="tool-call-list">
+                {message.toolCalls.map((tc) => (
+                  <ToolCallCard key={tc.id} item={tc} onOpenFile={onOpenFile} />
+                ))}
+              </div>
+            )}
+            {message.permissionRequests && message.permissionRequests.length > 0 && (
+              <div className="perm-list">
+                {message.permissionRequests.map((pr) => (
+                  <PermissionCard
+                    key={pr.requestId}
+                    item={pr}
+                    onRespond={(decision) =>
+                      onRespondPermission(message.id, pr.requestId, decision)
+                    }
+                  />
+                ))}
+              </div>
+            )}
+            {(message.content || message.isStreaming) && (
+              <div className={`assistant-text ${message.isError ? "is-error" : ""}`}>
+                {formattedContent}
+                {message.isStreaming && <span className="stream-cursor" />}
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

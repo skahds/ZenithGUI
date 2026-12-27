@@ -15,6 +15,7 @@ import {
   type HarnessKind,
   type LastModelSelection,
   type LocalUpdateInfo,
+  type MessageBlock,
   type ModelOption,
   type NormalizedEvent,
   type PastConversation,
@@ -672,9 +673,59 @@ export function App() {
 
   const abortControllers = useRef<Map<string, AbortController>>(new Map());
   const pendingDeltasRef = useRef<
-    Map<string, { messageId: string; text: string; thinking: string }>
+    Map<
+      string,
+      {
+        messageId: string;
+        segments: Array<{ kind: "text" | "thinking"; text: string }>;
+      }
+    >
   >(new Map());
   const flushRafRef = useRef<number | null>(null);
+
+  function appendMessageDelta(
+    m: ChatMessage,
+    kind: "text" | "thinking",
+    chunk: string
+  ): ChatMessage {
+    if (!chunk) return m;
+    const blocks: MessageBlock[] = m.blocks ? [...m.blocks] : [];
+    const last = blocks[blocks.length - 1];
+    const needsSeparator =
+      kind === "text" &&
+      blocks.length > 0 &&
+      last?.type !== "text" &&
+      Boolean(m.content) &&
+      !m.content.endsWith("\n");
+
+    if (last && last.type === kind) {
+      blocks[blocks.length - 1] = { type: kind, text: last.text + chunk };
+    } else {
+      blocks.push({ type: kind, text: chunk });
+    }
+
+    return {
+      ...m,
+      blocks,
+      content:
+        kind === "text"
+          ? m.content + (needsSeparator ? "\n\n" : "") + chunk
+          : m.content,
+      thinking:
+        kind === "thinking" ? (m.thinking ?? "") + chunk : m.thinking,
+    };
+  }
+
+  function appendMessageBlockRef(
+    m: ChatMessage,
+    block:
+      | { type: "tool_use"; id: string }
+      | { type: "permission_request"; requestId: string }
+  ): ChatMessage {
+    const blocks: MessageBlock[] = m.blocks ? [...m.blocks] : [];
+    blocks.push(block);
+    return { ...m, blocks };
+  }
 
   function flushPendingDeltas() {
     if (flushRafRef.current !== null) {
@@ -694,13 +745,11 @@ export function App() {
           updatedAt: Date.now(),
           messages: t.messages.map((m) => {
             if (m.id !== entry.messageId) return m;
-            return {
-              ...m,
-              content: entry.text ? m.content + entry.text : m.content,
-              thinking: entry.thinking
-                ? (m.thinking ?? "") + entry.thinking
-                : m.thinking,
-            };
+            let next = m;
+            for (const seg of entry.segments) {
+              next = appendMessageDelta(next, seg.kind, seg.text);
+            }
+            return next;
           }),
         };
       })
@@ -713,16 +762,20 @@ export function App() {
     kind: "text" | "thinking",
     chunk: string
   ) {
+    if (!chunk) return;
     const map = pendingDeltasRef.current;
     const existing = map.get(tabId);
     if (existing && existing.messageId === messageId) {
-      if (kind === "text") existing.text += chunk;
-      else existing.thinking += chunk;
+      const last = existing.segments[existing.segments.length - 1];
+      if (last && last.kind === kind) {
+        last.text += chunk;
+      } else {
+        existing.segments.push({ kind, text: chunk });
+      }
     } else {
       map.set(tabId, {
         messageId,
-        text: kind === "text" ? chunk : "",
-        thinking: kind === "thinking" ? chunk : "",
+        segments: [{ kind, text: chunk }],
       });
     }
     if (flushRafRef.current === null) {
@@ -1873,18 +1926,21 @@ export function App() {
             ...t,
             messages: t.messages.map((m) =>
               m.id === assistantMsgId
-                ? {
-                    ...m,
-                    toolCalls: [
-                      ...(m.toolCalls ?? []),
-                      {
-                        id: event.id,
-                        name: event.name,
-                        input: event.input,
-                        status: "running",
-                      },
-                    ],
-                  }
+                ? appendMessageBlockRef(
+                    {
+                      ...m,
+                      toolCalls: [
+                        ...(m.toolCalls ?? []),
+                        {
+                          id: event.id,
+                          name: event.name,
+                          input: event.input,
+                          status: "running",
+                        },
+                      ],
+                    },
+                    { type: "tool_use", id: event.id }
+                  )
                 : m
             ),
           }));
@@ -1926,19 +1982,22 @@ export function App() {
               if (existing.some((p) => p.requestId === event.requestId)) {
                 return m;
               }
-              return {
-                ...m,
-                permissionRequests: [
-                  ...existing,
-                  {
-                    requestId: event.requestId,
-                    toolName: event.toolName,
-                    input: event.input,
-                    reason: event.reason,
-                    status: "pending",
-                  },
-                ],
-              };
+              return appendMessageBlockRef(
+                {
+                  ...m,
+                  permissionRequests: [
+                    ...existing,
+                    {
+                      requestId: event.requestId,
+                      toolName: event.toolName,
+                      input: event.input,
+                      reason: event.reason,
+                      status: "pending",
+                    },
+                  ],
+                },
+                { type: "permission_request", requestId: event.requestId }
+              );
             }),
           }));
           const isActive = activeTabIdRef.current === tabId;
@@ -1960,14 +2019,26 @@ export function App() {
           queueStreamingDelta(tabId, assistantMsgId, "text", event.text);
           break;
         case "message_done":
-          pendingDeltasRef.current.delete(tabId);
+          flushPendingDeltas();
           updateTab(tabId, (t) => ({
             ...t,
-            messages: t.messages.map((m) =>
-              m.id === assistantMsgId
-                ? { ...m, content: event.text, isStreaming: false }
-                : m
-            ),
+            messages: t.messages.map((m) => {
+              if (m.id !== assistantMsgId) return m;
+              const hasTextBlock = Boolean(
+                m.blocks?.some((b) => b.type === "text" && b.text.length > 0)
+              );
+              if (hasTextBlock || !event.text) {
+                return {
+                  ...m,
+                  content: m.content || event.text,
+                  isStreaming: false,
+                };
+              }
+              return {
+                ...appendMessageDelta(m, "text", event.text),
+                isStreaming: false,
+              };
+            }),
           }));
           break;
         case "usage":
@@ -1982,16 +2053,22 @@ export function App() {
           updateTab(tabId, (t) => ({
             ...t,
             status: "error",
-            messages: t.messages.map((m) =>
-              m.id === assistantMsgId
-                ? {
+            messages: t.messages.map((m) => {
+              if (m.id !== assistantMsgId) return m;
+              const next = m.blocks
+                ? appendMessageDelta(m, "text", event.message)
+                : {
                     ...m,
-                    content: m.content ? `${m.content}\n\n${event.message}` : event.message,
-                    isError: true,
-                    isStreaming: false,
-                  }
-                : m
-            ),
+                    content: m.content
+                      ? `${m.content}\n\n${event.message}`
+                      : event.message,
+                  };
+              return {
+                ...next,
+                isError: true,
+                isStreaming: false,
+              };
+            }),
           }));
           const isActiveErr = activeTabIdRef.current === tabId;
           if (isWindowAttentionNeeded(isActiveErr)) {
@@ -2499,31 +2576,52 @@ export function App() {
               break;
             case "message_delta": {
               const m = ensureAssistantMsg();
-              m.content += event.text;
+              messages[messages.length - 1] = appendMessageDelta(
+                m,
+                "text",
+                event.text
+              );
               break;
             }
             case "thinking_delta": {
               const m = ensureAssistantMsg();
-              m.thinking = (m.thinking ?? "") + event.text;
+              messages[messages.length - 1] = appendMessageDelta(
+                m,
+                "thinking",
+                event.text
+              );
               break;
             }
             case "message_done": {
               const m = ensureAssistantMsg();
-              if (event.text) m.content = event.text;
-              m.isStreaming = false;
+              const hasTextBlock = Boolean(
+                m.blocks?.some((b) => b.type === "text" && b.text.length > 0)
+              );
+              const next =
+                hasTextBlock || !event.text
+                  ? { ...m, content: m.content || event.text }
+                  : appendMessageDelta(m, "text", event.text);
+              next.isStreaming = false;
+              messages[messages.length - 1] = next;
               break;
             }
             case "tool_use": {
               const m = ensureAssistantMsg();
-              m.toolCalls = [
-                ...(m.toolCalls ?? []),
+              messages[messages.length - 1] = appendMessageBlockRef(
                 {
-                  id: event.id,
-                  name: event.name,
-                  input: event.input,
-                  status: "running",
+                  ...m,
+                  toolCalls: [
+                    ...(m.toolCalls ?? []),
+                    {
+                      id: event.id,
+                      name: event.name,
+                      input: event.input,
+                      status: "running",
+                    },
+                  ],
                 },
-              ];
+                { type: "tool_use", id: event.id }
+              );
               break;
             }
             case "tool_result": {
@@ -2544,16 +2642,22 @@ export function App() {
               const m = ensureAssistantMsg();
               const existing = m.permissionRequests ?? [];
               if (!existing.some((p) => p.requestId === event.requestId)) {
-                m.permissionRequests = [
-                  ...existing,
+                messages[messages.length - 1] = appendMessageBlockRef(
                   {
-                    requestId: event.requestId,
-                    toolName: event.toolName,
-                    input: event.input,
-                    reason: event.reason,
-                    status: "pending",
+                    ...m,
+                    permissionRequests: [
+                      ...existing,
+                      {
+                        requestId: event.requestId,
+                        toolName: event.toolName,
+                        input: event.input,
+                        reason: event.reason,
+                        status: "pending",
+                      },
+                    ],
                   },
-                ];
+                  { type: "permission_request", requestId: event.requestId }
+                );
               }
               break;
             }

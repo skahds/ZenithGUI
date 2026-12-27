@@ -504,6 +504,16 @@ export async function revealInExplorer(
   });
 }
 
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!/^(https?:\/\/|mailto:)/i.test(trimmed)) return;
+  if (!isTauriRuntime()) {
+    window.open(trimmed, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await invoke("open_external_url", { url: trimmed });
+}
+
 export async function listPastConversations(opts?: {
   projectPath?: string | null;
   harness?: "all" | "agy" | "claude";
