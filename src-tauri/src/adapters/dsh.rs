@@ -54,12 +54,28 @@ pub fn build_run_args(
         args.push(sid.to_string());
     }
 
-    match approval_mode.unwrap_or("ask") {
-        "auto" | "auto_edit" | "bypass" => {
+    match approval_mode.unwrap_or("ask").trim() {
+        "bypass" => {
+            args.push("--permission-mode".to_string());
+            args.push("danger-full-access".to_string());
             args.push("--approval-policy".to_string());
             args.push("never".to_string());
         }
+        "auto" | "auto_edit" => {
+            args.push("--permission-mode".to_string());
+            args.push("workspace-write".to_string());
+            args.push("--approval-policy".to_string());
+            args.push("never".to_string());
+        }
+        "plan" => {
+            args.push("--permission-mode".to_string());
+            args.push("read-only".to_string());
+            args.push("--approval-policy".to_string());
+            args.push("ask".to_string());
+        }
         _ => {
+            args.push("--permission-mode".to_string());
+            args.push("workspace-write".to_string());
             args.push("--approval-policy".to_string());
             args.push("ask".to_string());
         }
@@ -202,14 +218,7 @@ pub fn parse_line(line: &str, state: &mut DshParseState) -> Vec<NormalizedEvent>
                 }
             } else if phase == "turn_end" {
                 if let Some(reason) = val.get("reason") {
-                    let kind = reason.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                    if kind == "error" || kind == "failed" {
-                        let message = reason
-                            .get("message")
-                            .or_else(|| reason.get("error"))
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| format!("dsh turn ended with status: {}", kind));
+                    if let Some(message) = extract_error_reason(reason) {
                         out.push(NormalizedEvent::Error { message });
                     }
                 }
@@ -243,4 +252,101 @@ pub fn parse_line(line: &str, state: &mut DshParseState) -> Vec<NormalizedEvent>
     }
 
     out
+}
+
+fn extract_error_reason(reason: &Value) -> Option<String> {
+    let kind = reason.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    if kind != "error" && kind != "failed" {
+        return None;
+    }
+
+    if let Some(msg) = reason.get("message").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        return Some(msg.to_string());
+    }
+
+    if let Some(err) = reason.get("error") {
+        if let Some(msg) = err.as_str().filter(|s| !s.is_empty()) {
+            return Some(msg.to_string());
+        }
+        if err.is_object() {
+            let code = err.get("code").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let msg = err.get("message").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            match (code, msg) {
+                (Some(c), Some(m)) => return Some(format!("{}: {}", c, m)),
+                (None, Some(m)) => return Some(m.to_string()),
+                _ => return Some(err.to_string()),
+            }
+        }
+    }
+
+    Some(format!("dsh turn ended with status: {}", kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_bypass_args_with_danger_full_access() {
+        let args = build_run_args(Some("sid-123"), Some("bypass"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "danger-full-access"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--approval-policy", "never"]));
+        assert!(args.windows(2).any(|w| w == ["--session-id", "sid-123"]));
+        let pm_idx = args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .unwrap();
+        let ap_idx = args
+            .iter()
+            .position(|a| a == "--approval-policy")
+            .unwrap();
+        assert!(pm_idx < ap_idx);
+        assert_eq!(args.last().map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn builds_other_approval_modes() {
+        let auto_args = build_run_args(None, Some("auto"));
+        assert!(auto_args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "workspace-write"]));
+        assert!(auto_args
+            .windows(2)
+            .any(|w| w == ["--approval-policy", "never"]));
+
+        let plan_args = build_run_args(None, Some("plan"));
+        assert!(plan_args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "read-only"]));
+        assert!(plan_args
+            .windows(2)
+            .any(|w| w == ["--approval-policy", "ask"]));
+
+        let ask_args = build_run_args(None, None);
+        assert!(ask_args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "workspace-write"]));
+        assert!(ask_args
+            .windows(2)
+            .any(|w| w == ["--approval-policy", "ask"]));
+    }
+
+    #[test]
+    fn parses_nested_turn_end_error_object() {
+        let mut state = DshParseState::new("deepseek-v4-1-flash-1214", ".");
+        let line = r#"{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"error","error":{"message":"no credential for provider route \"kenari\"","code":"MISSING_CREDENTIAL"}}}"#;
+        let events = parse_line(line, &mut state);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            NormalizedEvent::Error { message } => {
+                assert!(message.contains("MISSING_CREDENTIAL"));
+                assert!(message.contains("kenari"));
+            }
+            _ => panic!("expected Error event"),
+        }
+    }
 }

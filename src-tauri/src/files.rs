@@ -449,6 +449,186 @@ pub fn write_project_file(
     Ok(bytes.len() as u64)
 }
 
+fn resolve_existing_path_in_project(
+    project_path: &str,
+    entry_path: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let trimmed = entry_path.trim();
+    if trimmed.is_empty() {
+        return Err("Path cannot be empty.".to_string());
+    }
+    let root = fs::canonicalize(project_path)
+        .map_err(|e| format!("Invalid project directory '{}': {}", project_path, e))?;
+    let candidate = PathBuf::from(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        root.join(candidate)
+    };
+    let target = fs::canonicalize(&resolved)
+        .map_err(|e| format!("Path not found '{}': {}", resolved.display(), e))?;
+    if !target.starts_with(&root) {
+        return Err("Path is outside the bound project folder.".to_string());
+    }
+    Ok((root, target))
+}
+
+#[tauri::command]
+pub fn rename_project_entry(
+    project_path: String,
+    entry_path: String,
+    new_name: String,
+) -> Result<String, String> {
+    let clean_name = validate_entry_name(&new_name)?;
+    let (root, target) = resolve_existing_path_in_project(&project_path, &entry_path)?;
+    if target == root {
+        return Err("Cannot rename the project root folder.".to_string());
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Cannot determine parent directory.".to_string())?;
+    let dest = parent.join(&clean_name);
+    if dest == target {
+        return Ok(normalize_display_path(&target));
+    }
+
+    let is_case_only_rename = cfg!(windows)
+        && target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case(&clean_name))
+            .unwrap_or(false);
+
+    if !is_case_only_rename && dest.exists() {
+        return Err(format!("'{}' already exists.", clean_name));
+    }
+
+    fs::rename(&target, &dest)
+        .map_err(|e| format!("Failed to rename to '{}': {}", clean_name, e))?;
+    Ok(normalize_display_path(&dest))
+}
+
+#[tauri::command]
+pub fn move_project_entry(
+    project_path: String,
+    source_path: String,
+    target_dir: String,
+) -> Result<String, String> {
+    let (root, source) = resolve_existing_path_in_project(&project_path, &source_path)?;
+    if source == root {
+        return Err("Cannot move the project root folder.".to_string());
+    }
+    let (_root2, dest_dir) = resolve_existing_dir_in_project(&project_path, Some(&target_dir))?;
+    if source.is_dir() && dest_dir.starts_with(&source) {
+        return Err("Cannot move a folder into itself or a subfolder.".to_string());
+    }
+    let file_name = source
+        .file_name()
+        .ok_or_else(|| "Cannot determine item name.".to_string())?;
+    let dest = dest_dir.join(file_name);
+    if dest == source {
+        return Ok(normalize_display_path(&source));
+    }
+    if dest.exists() {
+        return Err(format!(
+            "'{}' already exists in the destination folder.",
+            file_name.to_string_lossy()
+        ));
+    }
+    fs::rename(&source, &dest)
+        .map_err(|e| format!("Failed to move item: {}", e))?;
+    Ok(normalize_display_path(&dest))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir(dst)
+        .map_err(|e| format!("Failed to create folder '{}': {}", dst.display(), e))?;
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("Failed to read folder '{}': {}", src.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read directory entry: {}", e))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("Failed to read file type for '{}': {}", path.display(), e))?;
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else if file_type.is_file() {
+            fs::copy(&path, &target)
+                .map_err(|e| format!("Failed to copy '{}': {}", path.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+fn unique_copy_dest(dest_dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+    let initial = dest_dir.join(name);
+    if !initial.exists() {
+        return initial;
+    }
+    let (stem, ext) = if is_dir {
+        (name, "")
+    } else if let Some(dot) = name.rfind('.') {
+        if dot > 0 {
+            (&name[..dot], &name[dot..])
+        } else {
+            (name, "")
+        }
+    } else {
+        (name, "")
+    };
+
+    let candidate = dest_dir.join(format!("{} copy{}", stem, ext));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for i in 2..=999 {
+        let next = dest_dir.join(format!("{} copy {}{}", stem, i, ext));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+#[tauri::command]
+pub fn copy_project_entry(
+    project_path: String,
+    source_path: String,
+    target_dir: String,
+) -> Result<String, String> {
+    let (root, source) = resolve_existing_path_in_project(&project_path, &source_path)?;
+    if source == root {
+        return Err("Cannot copy the project root folder.".to_string());
+    }
+    let (_root2, dest_dir) = resolve_existing_dir_in_project(&project_path, Some(&target_dir))?;
+    if source.is_dir() && dest_dir.starts_with(&source) {
+        return Err("Cannot copy a folder into itself or a subfolder.".to_string());
+    }
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Cannot determine item name.".to_string())?;
+    let dest = unique_copy_dest(&dest_dir, name, source.is_dir());
+    if source.is_dir() {
+        copy_dir_recursive(&source, &dest)?;
+    } else {
+        fs::copy(&source, &dest)
+            .map_err(|e| format!("Failed to copy file: {}", e))?;
+    }
+    Ok(normalize_display_path(&dest))
+}
+
+#[tauri::command]
+pub fn delete_project_entry(project_path: String, entry_path: String) -> Result<(), String> {
+    let (root, target) = resolve_existing_path_in_project(&project_path, &entry_path)?;
+    if target == root {
+        return Err("Cannot delete the project root folder.".to_string());
+    }
+    trash::delete(&target).map_err(|e| format!("Failed to move item to Recycle Bin: {}", e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,11 +664,27 @@ mod tests {
 
         let sub = create_project_dir(root.clone(), None, "sub".to_string()).unwrap();
         let file = create_project_file(root.clone(), Some(sub.clone()), "hello.txt".to_string()).unwrap();
-        assert!(create_project_file(root.clone(), Some(sub), "hello.txt".to_string()).is_err());
+        assert!(create_project_file(root.clone(), Some(sub.clone()), "hello.txt".to_string()).is_err());
 
-        let len = write_project_file(root, file.clone(), "hello world".to_string()).unwrap();
+        let len = write_project_file(root.clone(), file.clone(), "hello world".to_string()).unwrap();
         assert_eq!(len, 11);
-        assert_eq!(fs::read_to_string(file).unwrap(), "hello world");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello world");
+
+        let renamed = rename_project_entry(root.clone(), file, "renamed.txt".to_string()).unwrap();
+        assert!(Path::new(&renamed).is_file());
+
+        // Copy into same folder gets a "copy" suffix
+        let copied = copy_project_entry(root.clone(), renamed.clone(), sub.clone()).unwrap();
+        assert!(Path::new(&copied).is_file());
+        assert!(copied.ends_with("renamed copy.txt"));
+
+        // Cannot move or copy folder into itself
+        assert!(move_project_entry(root.clone(), sub.clone(), sub.clone()).is_err());
+        assert!(copy_project_entry(root.clone(), sub.clone(), sub.clone()).is_err());
+
+        // Move file from sub to root
+        let moved = move_project_entry(root.clone(), renamed, root.clone()).unwrap();
+        assert!(Path::new(&moved).is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

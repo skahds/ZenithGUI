@@ -1994,6 +1994,23 @@ export function App() {
             selectedPath={previewTarget?.path ?? null}
             peerBadges={peerBadges}
             onSelectFile={setPreviewTarget}
+            onPathChanged={(oldPath, newPath) => {
+              setPreviewTarget((prev) => {
+                if (!prev) return prev;
+                const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+                const cur = norm(prev.path);
+                const oldN = norm(oldPath);
+                if (cur === oldN) {
+                  return newPath ? { ...prev, path: newPath } : null;
+                }
+                if (cur.startsWith(`${oldN}/`)) {
+                  if (!newPath) return null;
+                  const suffix = prev.path.slice(oldPath.length);
+                  return { ...prev, path: `${newPath}${suffix}` };
+                }
+                return prev;
+              });
+            }}
           />
         </div>
         {leftSidebarOpen && (

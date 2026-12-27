@@ -542,6 +542,64 @@ export async function writeProjectFile(
   });
 }
 
+export async function renameProjectEntry(
+  projectPath: string,
+  entryPath: string,
+  newName: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Renaming files requires the ZenithGUI desktop app.");
+  }
+  return invoke<string>("rename_project_entry", {
+    projectPath,
+    entryPath,
+    newName,
+  });
+}
+
+export async function moveProjectEntry(
+  projectPath: string,
+  sourcePath: string,
+  targetDir: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Moving files requires the ZenithGUI desktop app.");
+  }
+  return invoke<string>("move_project_entry", {
+    projectPath,
+    sourcePath,
+    targetDir,
+  });
+}
+
+export async function copyProjectEntry(
+  projectPath: string,
+  sourcePath: string,
+  targetDir: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Copying files requires the ZenithGUI desktop app.");
+  }
+  return invoke<string>("copy_project_entry", {
+    projectPath,
+    sourcePath,
+    targetDir,
+  });
+}
+
+export async function deleteProjectEntry(
+  projectPath: string,
+  entryPath: string
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("Deleting files requires the ZenithGUI desktop app.");
+  }
+  await invoke("delete_project_entry", {
+    projectPath,
+    entryPath,
+  });
+}
+
 export async function revealInExplorer(
   projectPath: string,
   filePath: string
