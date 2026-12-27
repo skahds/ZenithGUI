@@ -199,6 +199,7 @@ export const mobileApi = {
       requestId: string;
       decision: "allow" | "always_allow" | "deny";
       input: Record<string, unknown>;
+      toolName?: string;
     }
   ) =>
     apiFetch<{ ok: boolean }>("/api/runs/permission", token, {
@@ -277,12 +278,21 @@ export interface MobileCliEventPayload {
   event: NormalizedEvent;
 }
 
+export interface MobilePermissionResolvedPayload {
+  tabId: string;
+  requestId: string;
+  decision: "allow" | "always_allow" | "deny";
+  status: "allowed" | "always_allowed" | "denied";
+  toolName?: string | null;
+}
+
 export function subscribeMobileEvents(
   token: string,
   handlers: {
     onCliEvent: (payload: MobileCliEventPayload) => void;
     onStateUpdated: (state: PersistedState) => void;
     onThemeUpdated: (palette: ThemePalette | null) => void;
+    onPermissionResolved?: (payload: MobilePermissionResolvedPayload) => void;
     onStatusChange?: (connected: boolean) => void;
   }
 ): () => void {
@@ -304,6 +314,17 @@ export function subscribeMobileEvents(
     try {
       const state = JSON.parse((ev as MessageEvent).data) as PersistedState;
       handlers.onStateUpdated(state);
+    } catch {
+      // ignore malformed frames
+    }
+  });
+
+  es.addEventListener("permission-resolved", (ev) => {
+    try {
+      const payload = JSON.parse(
+        (ev as MessageEvent).data
+      ) as MobilePermissionResolvedPayload;
+      handlers.onPermissionResolved?.(payload);
     } catch {
       // ignore malformed frames
     }

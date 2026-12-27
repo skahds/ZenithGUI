@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  APPROVAL_MODE_META,
   DEFAULT_USAGE,
   HARNESS_CONTEXT_LIMITS,
   HARNESS_META,
+  type ApprovalMode,
   type ChatMessage,
   type DiscoveredProject,
   type DraftAttachment,
@@ -16,7 +18,12 @@ import {
   type TabSession,
 } from "../types";
 import { applyPaletteToDocument } from "../themes";
-import { createNewTab, makeId } from "../store";
+import {
+  createNewTab,
+  getDefaultApprovalMode,
+  makeId,
+  saveLastApprovalMode,
+} from "../store";
 import { renderFormattedText } from "../components/MarkdownRenderer";
 import {
   captureTokenFromUrl,
@@ -95,6 +102,9 @@ export default function MobileApp() {
   const [showCustomPath, setShowCustomPath] = useState(false);
   const [newHarness, setNewHarness] = useState<HarnessKind>("agy");
   const [newModel, setNewModel] = useState("");
+  const [newApprovalMode, setNewApprovalMode] = useState<ApprovalMode>(() =>
+    getDefaultApprovalMode()
+  );
   const [modelOptions, setModelOptions] = useState<ModelOption[]>([]);
 
   // History modal state
@@ -110,13 +120,82 @@ export default function MobileApp() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeRunIdByTab = useRef<Map<string, string>>(new Map());
+  const assistantMsgIdByTab = useRef<Map<string, string>>(new Map());
   const catchUpTimerRef = useRef<number | null>(null);
+
+  const collectResolvedPerms = (
+    tab: TabSession
+  ): Map<string, "allowed" | "always_allowed" | "denied"> => {
+    const resolved = new Map<string, "allowed" | "always_allowed" | "denied">();
+    for (const msg of tab.messages) {
+      for (const perm of msg.permissionRequests ?? []) {
+        if (perm.status !== "pending") {
+          resolved.set(perm.requestId, perm.status);
+        }
+      }
+    }
+    return resolved;
+  };
+
+  const applyResolvedPermsToTab = (
+    tab: TabSession,
+    resolved: Map<string, "allowed" | "always_allowed" | "denied">
+  ): TabSession => {
+    if (resolved.size === 0) return tab;
+    let changed = false;
+    const messages = tab.messages.map((msg) => {
+      if (!msg.permissionRequests?.length) return msg;
+      let msgChanged = false;
+      const permissionRequests = msg.permissionRequests.map((perm) => {
+        if (perm.status === "pending") {
+          const nextStatus = resolved.get(perm.requestId);
+          if (nextStatus) {
+            msgChanged = true;
+            changed = true;
+            return { ...perm, status: nextStatus };
+          }
+        }
+        return perm;
+      });
+      return msgChanged ? { ...msg, permissionRequests } : msg;
+    });
+    return changed ? { ...tab, messages } : tab;
+  };
 
   const applyAuthoritativeState = (incoming: PersistedState) => {
     setState((prev) => {
-      if (!prev?.activeTabId) return incoming;
-      const keepLocalActive = incoming.tabs.some((t) => t.id === prev.activeTabId);
-      return keepLocalActive ? { ...incoming, activeTabId: prev.activeTabId } : incoming;
+      if (!prev) return incoming;
+      const prevById = new Map(prev.tabs.map((t) => [t.id, t]));
+      const mergedTabs = incoming.tabs.map((incTab) => {
+        const localTab = prevById.get(incTab.id);
+        if (!localTab) return incTab;
+
+        const isStreamingLocally = activeRunIdByTab.current.has(incTab.id);
+        if (isStreamingLocally) {
+          const localLast = localTab.messages[localTab.messages.length - 1];
+          const incLast = incTab.messages[incTab.messages.length - 1];
+          const localAhead =
+            localTab.messages.length > incTab.messages.length ||
+            (localTab.messages.length === incTab.messages.length &&
+              ((localLast?.content?.length ?? 0) > (incLast?.content?.length ?? 0) ||
+                (localLast?.thinking?.length ?? 0) > (incLast?.thinking?.length ?? 0) ||
+                (localLast?.toolCalls?.length ?? 0) > (incLast?.toolCalls?.length ?? 0) ||
+                (localLast?.permissionRequests?.length ?? 0) >
+                  (incLast?.permissionRequests?.length ?? 0)));
+          if (localAhead) {
+            const incResolved = collectResolvedPerms(incTab);
+            return applyResolvedPermsToTab(localTab, incResolved);
+          }
+        }
+
+        const localResolved = collectResolvedPerms(localTab);
+        return applyResolvedPermsToTab(incTab, localResolved);
+      });
+
+      const merged: PersistedState = { ...incoming, tabs: mergedTabs };
+      if (!prev.activeTabId) return merged;
+      const keepLocalActive = merged.tabs.some((t) => t.id === prev.activeTabId);
+      return keepLocalActive ? { ...merged, activeTabId: prev.activeTabId } : merged;
     });
   };
 
@@ -164,10 +243,20 @@ export default function MobileApp() {
         let cliSessionId = tab.cliSessionId;
 
         const ensureAssistantMsg = (): ChatMessage => {
+          const trackedId = assistantMsgIdByTab.current.get(tabId);
+          if (trackedId) {
+            const idx = messages.findIndex((m) => m.id === trackedId);
+            if (idx !== -1) {
+              const cloned = { ...messages[idx] };
+              messages[idx] = cloned;
+              return cloned;
+            }
+          }
           const last = messages[messages.length - 1];
           if (last && last.role === "assistant" && last.isStreaming) {
             const cloned = { ...last };
             messages[messages.length - 1] = cloned;
+            assistantMsgIdByTab.current.set(tabId, cloned.id);
             return cloned;
           }
           const fresh: ChatMessage = {
@@ -177,6 +266,7 @@ export default function MobileApp() {
             createdAt: Date.now(),
             isStreaming: true,
           };
+          assistantMsgIdByTab.current.set(tabId, fresh.id);
           messages.push(fresh);
           return fresh;
         };
@@ -231,13 +321,15 @@ export default function MobileApp() {
           case "permission_request": {
             const m = ensureAssistantMsg();
             const perms = [...(m.permissionRequests ?? [])];
-            perms.push({
-              requestId: event.requestId,
-              toolName: event.toolName,
-              input: event.input,
-              reason: event.reason,
-              status: "pending",
-            });
+            if (!perms.some((p) => p.requestId === event.requestId)) {
+              perms.push({
+                requestId: event.requestId,
+                toolName: event.toolName,
+                input: event.input,
+                reason: event.reason,
+                status: "pending",
+              });
+            }
             m.permissionRequests = perms;
             break;
           }
@@ -271,15 +363,25 @@ export default function MobileApp() {
               isError: true,
             });
             status = "error";
+            activeRunIdByTab.current.delete(tabId);
+            assistantMsgIdByTab.current.delete(tabId);
             break;
           }
           case "done": {
+            const trackedId = assistantMsgIdByTab.current.get(tabId);
+            if (trackedId) {
+              const idx = messages.findIndex((m) => m.id === trackedId);
+              if (idx !== -1 && messages[idx].isStreaming) {
+                messages[idx] = { ...messages[idx], isStreaming: false };
+              }
+            }
             const last = messages[messages.length - 1];
             if (last && last.role === "assistant" && last.isStreaming) {
               messages[messages.length - 1] = { ...last, isStreaming: false };
             }
             if (status !== "error") status = "idle";
             activeRunIdByTab.current.delete(tabId);
+            assistantMsgIdByTab.current.delete(tabId);
             break;
           }
         }
@@ -365,6 +467,40 @@ export default function MobileApp() {
       onStateUpdated: (nextState) => {
         // Always catch up to desktop's authoritative state (keep local tab selection if still valid)
         applyAuthoritativeState(nextState);
+      },
+      onPermissionResolved: ({ tabId, requestId, decision, status, toolName }) => {
+        setState((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            tabs: prev.tabs.map((tab) => {
+              if (tab.id !== tabId) return tab;
+              let nextAllowedTools = tab.allowedTools;
+              const messages = tab.messages.map((m) => {
+                if (!m.permissionRequests?.length) return m;
+                return {
+                  ...m,
+                  permissionRequests: m.permissionRequests.map((p) => {
+                    if (p.requestId !== requestId) return p;
+                    if (decision === "always_allow") {
+                      const name = toolName || p.toolName;
+                      const parts = nextAllowedTools
+                        .split(/[,\n]/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      if (name && !parts.includes(name)) {
+                        parts.push(name);
+                        nextAllowedTools = parts.join(", ");
+                      }
+                    }
+                    return { ...p, status };
+                  }),
+                };
+              });
+              return { ...tab, allowedTools: nextAllowedTools, messages };
+            }),
+          };
+        });
       },
       onThemeUpdated: (palette) => {
         applyPaletteToDocument(palette);
@@ -542,7 +678,8 @@ export default function MobileApp() {
   const handlePermission = async (
     requestId: string,
     decision: "allow" | "always_allow" | "deny",
-    input: Record<string, unknown>
+    input: Record<string, unknown>,
+    toolName?: string
   ) => {
     if (!state || !activeTab) return;
     const mappedStatus: "denied" | "always_allowed" | "allowed" =
@@ -551,20 +688,32 @@ export default function MobileApp() {
         : decision === "always_allow"
           ? "always_allowed"
           : "allowed";
-    const nextTabs = state.tabs.map((t) =>
-      t.id === activeTab.id
-        ? {
-            ...t,
-            messages: t.messages.map((m) => ({
-              ...m,
-              permissionRequests: m.permissionRequests?.map((p) =>
-                p.requestId === requestId ? { ...p, status: mappedStatus } : p
-              ),
-            })),
-          }
-        : t
-    );
-    setState({ ...state, tabs: nextTabs });
+    const nextTabs = state.tabs.map((t) => {
+      if (t.id !== activeTab.id) return t;
+      let nextAllowedTools = t.allowedTools;
+      if (decision === "always_allow" && toolName) {
+        const parts = nextAllowedTools
+          .split(/[,\n]/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (!parts.includes(toolName)) {
+          parts.push(toolName);
+          nextAllowedTools = parts.join(", ");
+        }
+      }
+      return {
+        ...t,
+        allowedTools: nextAllowedTools,
+        messages: t.messages.map((m) => ({
+          ...m,
+          permissionRequests: m.permissionRequests?.map((p) =>
+            p.requestId === requestId ? { ...p, status: mappedStatus } : p
+          ),
+        })),
+      };
+    });
+    const nextState: PersistedState = { ...state, tabs: nextTabs };
+    setState(nextState);
     try {
       await mobileApi.respondPermission(token, {
         tabId: activeTab.id,
@@ -572,6 +721,7 @@ export default function MobileApp() {
         requestId,
         decision,
         input,
+        toolName,
       });
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
@@ -660,10 +810,12 @@ export default function MobileApp() {
       };
       projects = [project, ...projects];
     }
+    saveLastApprovalMode(newApprovalMode);
     const tab = createNewTab({
       project,
       harness: newHarness,
       model: newModel || HARNESS_META[newHarness].models[0] || "",
+      approvalMode: newApprovalMode,
       index: state.tabs.length,
     });
     const next: PersistedState = {
@@ -1091,7 +1243,12 @@ export default function MobileApp() {
                         <button
                           className="m-btn primary"
                           onClick={() =>
-                            handlePermission(perm.requestId, "allow", perm.input)
+                            handlePermission(
+                              perm.requestId,
+                              "allow",
+                              perm.input,
+                              perm.toolName
+                            )
                           }
                         >
                           Allow
@@ -1099,7 +1256,12 @@ export default function MobileApp() {
                         <button
                           className="m-btn"
                           onClick={() =>
-                            handlePermission(perm.requestId, "always_allow", perm.input)
+                            handlePermission(
+                              perm.requestId,
+                              "always_allow",
+                              perm.input,
+                              perm.toolName
+                            )
                           }
                         >
                           Always
@@ -1107,7 +1269,12 @@ export default function MobileApp() {
                         <button
                           className="m-btn danger"
                           onClick={() =>
-                            handlePermission(perm.requestId, "deny", perm.input)
+                            handlePermission(
+                              perm.requestId,
+                              "deny",
+                              perm.input,
+                              perm.toolName
+                            )
                           }
                         >
                           Deny
@@ -1382,26 +1549,61 @@ export default function MobileApp() {
                 </div>
               </div>
 
-              <label className="m-field">
-                Model
-                <select
-                  className="m-select"
-                  value={newModel}
-                  onChange={(e) => setNewModel(e.target.value)}
-                >
-                  {modelOptions.length > 0
-                    ? modelOptions.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))
-                    : HARNESS_META[newHarness].models.map((id) => (
-                        <option key={id} value={id}>
-                          {id}
-                        </option>
-                      ))}
-                </select>
-              </label>
+              <div className="m-field">
+                <span>Model</span>
+                <div className="m-project-list">
+                  {(modelOptions.length > 0
+                    ? modelOptions
+                    : HARNESS_META[newHarness].models.map((id) => ({
+                        id,
+                        label: id,
+                        description: undefined,
+                      }))
+                  ).map((m) => {
+                    const selected = newModel === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`m-project-item ${selected ? "selected" : ""}`}
+                        onClick={() => setNewModel(m.id)}
+                      >
+                        <div className="m-project-item-row">
+                          <span className="m-project-item-name">{m.label}</span>
+                          {selected && <span className="m-saved-pill">Selected</span>}
+                        </div>
+                        {m.label !== m.id && (
+                          <span className="m-project-item-path">{m.id}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="m-field">
+                <span>Permissions</span>
+                <div className="m-project-list">
+                  {(Object.keys(APPROVAL_MODE_META) as ApprovalMode[]).map((mode) => {
+                    const meta = APPROVAL_MODE_META[mode];
+                    const selected = newApprovalMode === mode;
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={`m-project-item ${selected ? "selected" : ""}`}
+                        onClick={() => setNewApprovalMode(mode)}
+                      >
+                        <div className="m-project-item-row">
+                          <span className="m-project-item-name">{meta.label}</span>
+                          {selected && <span className="m-saved-pill">Selected</span>}
+                        </div>
+                        <span className="m-project-item-path">{meta.description}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
               <button
                 className="m-btn primary"

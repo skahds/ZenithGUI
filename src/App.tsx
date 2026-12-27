@@ -1740,23 +1740,26 @@ export function App() {
           flushPendingDeltas();
           updateTab(tabId, (t) => ({
             ...t,
-            messages: t.messages.map((m) =>
-              m.id === assistantMsgId
-                ? {
-                    ...m,
-                    permissionRequests: [
-                      ...(m.permissionRequests ?? []),
-                      {
-                        requestId: event.requestId,
-                        toolName: event.toolName,
-                        input: event.input,
-                        reason: event.reason,
-                        status: "pending",
-                      },
-                    ],
-                  }
-                : m
-            ),
+            messages: t.messages.map((m) => {
+              if (m.id !== assistantMsgId) return m;
+              const existing = m.permissionRequests ?? [];
+              if (existing.some((p) => p.requestId === event.requestId)) {
+                return m;
+              }
+              return {
+                ...m,
+                permissionRequests: [
+                  ...existing,
+                  {
+                    requestId: event.requestId,
+                    toolName: event.toolName,
+                    input: event.input,
+                    reason: event.reason,
+                    status: "pending",
+                  },
+                ],
+              };
+            }),
           }));
           const isActive = activeTabIdRef.current === tabId;
           if (isWindowAttentionNeeded(isActive)) {
@@ -2196,6 +2199,61 @@ export function App() {
           skipNextSaveRef.current = false;
         }, 200);
       }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    listen<{
+      tabId: string;
+      requestId: string;
+      decision: "allow" | "always_allow" | "deny";
+      status: "allowed" | "always_allowed" | "denied";
+      toolName?: string | null;
+    }>("mobile-permission-resolved", (ev) => {
+      const payload = ev.payload;
+      if (!payload?.tabId || !payload?.requestId || !payload?.status) return;
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== payload.tabId) return tab;
+          let changed = false;
+          let nextAllowedTools = tab.allowedTools;
+          const messages = tab.messages.map((msg) => {
+            if (!msg.permissionRequests?.length) return msg;
+            let msgChanged = false;
+            const permissionRequests = msg.permissionRequests.map((perm) => {
+              if (perm.requestId === payload.requestId && perm.status !== payload.status) {
+                msgChanged = true;
+                changed = true;
+                if (payload.decision === "always_allow") {
+                  const name = payload.toolName || perm.toolName;
+                  const parts = nextAllowedTools
+                    .split(/[,\n]/)
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  if (name && !parts.includes(name)) {
+                    parts.push(name);
+                    nextAllowedTools = parts.join(", ");
+                  }
+                }
+                return { ...perm, status: payload.status };
+              }
+              return perm;
+            });
+            return msgChanged ? { ...msg, permissionRequests } : msg;
+          });
+          if (!changed) return tab;
+          return { ...tab, allowedTools: nextAllowedTools, messages };
+        })
+      );
     })
       .then((fn) => {
         unlisten = fn;

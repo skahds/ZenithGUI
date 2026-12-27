@@ -1155,7 +1155,49 @@ fn handle_api(
                 }
             };
             match res {
-                Ok(()) => write_json(out, "200 OK", &json!({ "ok": true })),
+                Ok(()) => {
+                    let mapped_status = match decision {
+                        "deny" => "denied",
+                        "always_allow" => "always_allowed",
+                        _ => "allowed",
+                    };
+                    let tool_name = v
+                        .get("toolName")
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string);
+                    let perm_payload = json!({
+                        "tabId": tab_id,
+                        "requestId": request_id,
+                        "decision": decision,
+                        "status": mapped_status,
+                        "toolName": tool_name,
+                    });
+                    // Notify desktop immediately and all other connected mobile clients
+                    let _ = app.emit("mobile-permission-resolved", &perm_payload);
+                    manager.broadcast_event("permission-resolved", &perm_payload);
+                    // Also patch the persisted state on disk so reconnects see the resolution
+                    if let Ok(Some(raw)) = load_app_state(app.clone()) {
+                        if let Ok(mut state_val) = serde_json::from_str::<Value>(&raw) {
+                            let mut resolved = HashMap::new();
+                            resolved.insert(request_id.to_string(), mapped_status.to_string());
+                            let mut changed = false;
+                            if let Some(tabs) = state_val.get_mut("tabs").and_then(|t| t.as_array_mut()) {
+                                for t in tabs {
+                                    if tab_id_of(t) == Some(tab_id) {
+                                        apply_resolved_permissions(t, &resolved);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if changed {
+                                if let Ok(updated_str) = serde_json::to_string(&state_val) {
+                                    let _ = save_app_state(app.clone(), updated_str);
+                                }
+                            }
+                        }
+                    }
+                    write_json(out, "200 OK", &json!({ "ok": true }));
+                }
                 Err(e) => write_error(out, "400 Bad Request", &e),
             }
         }
