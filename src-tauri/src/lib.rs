@@ -104,6 +104,7 @@ fn start_cli_run(
     session_id: Option<String>,
     approval_mode: Option<String>,
     allowed_tools: Option<String>,
+    effort: Option<String>,
 ) -> Result<StartRunResult, String> {
     if harness == "agy" {
         let run_id = next_run_id(&tab_id);
@@ -128,6 +129,7 @@ fn start_cli_run(
                 session_id.as_deref(),
                 approval_mode.as_deref(),
                 allowed_tools.as_deref(),
+                effort.as_deref(),
             ),
             Some(claude::build_interactive_user_message(&prompt)),
         ),

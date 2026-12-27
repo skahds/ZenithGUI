@@ -258,6 +258,7 @@ export async function runCliStream(opts: {
   project: Project;
   harness: HarnessKind;
   model: string;
+  effort?: string;
   prompt: string;
   sessionId?: string;
   approvalMode?: ApprovalMode;
@@ -270,6 +271,7 @@ export async function runCliStream(opts: {
     project,
     harness,
     model,
+    effort,
     prompt,
     sessionId,
     approvalMode,
@@ -340,6 +342,7 @@ export async function runCliStream(opts: {
           sessionId: sessionId ?? null,
           approvalMode: approvalMode ?? "ask",
           allowedTools: allowedTools?.trim() ? allowedTools.trim() : null,
+          effort: effort?.trim() ? effort.trim() : null,
         });
       })
       .then((res) => {

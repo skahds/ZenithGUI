@@ -46,6 +46,7 @@ interface ChatViewProps {
   onChangeDraft: (draft: string) => void;
   onChangeDraftAttachments: (attachments: DraftAttachment[]) => void;
   onChangeHarness: (harness: HarnessKind, model: string) => void;
+  onChangeEffort: (effort: string) => void;
   onChangeApprovalMode: (mode: ApprovalMode) => void;
   onChangeAllowedTools: (tools: string) => void;
   onRespondPermission: (
@@ -535,6 +536,7 @@ export function ChatView({
   onChangeDraft,
   onChangeDraftAttachments,
   onChangeHarness,
+  onChangeEffort,
   onChangeApprovalMode,
   onChangeAllowedTools,
   onRespondPermission,
@@ -1290,10 +1292,12 @@ export function ChatView({
               <ModelPicker
                 harness={tab.harness}
                 model={tab.model}
+                effort={tab.effort}
                 availability={availability}
                 modelsByHarness={modelsByHarness}
                 modelsLoading={modelsLoading}
                 onSelect={onChangeHarness}
+                onChangeEffort={onChangeEffort}
                 onRefresh={onRefreshModels}
               />
               <select

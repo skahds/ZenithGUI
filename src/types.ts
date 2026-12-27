@@ -206,6 +206,7 @@ export interface TabSession {
   projectId: string | null; // null shows the Project Selector before first message
   harness: HarnessKind;
   model: string;
+  effort?: string;
   approvalMode: ApprovalMode;
   allowedTools: string;
   decoration: AgentDecoration;
@@ -230,6 +231,7 @@ export interface HarnessAvailability {
 export interface ModelOption {
   id: string;
   label: string;
+  efforts?: string[];
 }
 
 export const HARNESS_META: Record<

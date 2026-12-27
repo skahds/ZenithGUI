@@ -69,6 +69,7 @@ pub fn build_run_args(
     session_id: Option<&str>,
     approval_mode: Option<&str>,
     allowed_tools: Option<&str>,
+    effort: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -84,6 +85,10 @@ pub fn build_run_args(
     if !model.trim().is_empty() {
         args.push("--model".to_string());
         args.push(model.trim().to_string());
+    }
+    if let Some(level) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--effort".to_string());
+        args.push(level.to_string());
     }
     if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
         args.push("--resume".to_string());
@@ -218,6 +223,36 @@ pub fn format_model_label(model_id: &str) -> String {
     } else {
         words.join(" ")
     }
+}
+
+pub fn parse_effort_levels(help_output: &str) -> Vec<String> {
+    let lines: Vec<&str> = help_output.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.contains("--effort ") {
+            let mut combined = line.to_string();
+            for next in lines.iter().skip(idx + 1).take(3) {
+                let t = next.trim();
+                if t.is_empty() || t.starts_with('-') {
+                    break;
+                }
+                combined.push(' ');
+                combined.push_str(t);
+            }
+            if let (Some(start), Some(end)) = (combined.find('('), combined.rfind(')')) {
+                if end > start {
+                    let levels: Vec<String> = combined[start + 1..end]
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+                        .collect();
+                    if !levels.is_empty() {
+                        return levels;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 pub fn extract_init_model(output: &str) -> Option<String> {
@@ -498,6 +533,7 @@ mod tests {
             Some("sid-abc"),
             Some("auto_edit"),
             Some("Read, Edit, Bash(git status)"),
+            None,
         );
         assert_eq!(
             args,
@@ -560,8 +596,20 @@ mod tests {
 
     #[test]
     fn builds_claude_auto_permission_mode_flag() {
-        let args = build_run_args("hi", "sonnet", None, Some("auto"), None);
+        let args = build_run_args("hi", "sonnet", None, Some("auto"), None, None);
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+    }
+
+    #[test]
+    fn builds_claude_effort_flag_and_parses_help_levels() {
+        let args = build_run_args("hi", "claude-opus-5-6", None, None, None, Some("xhigh"));
+        assert!(args.windows(2).any(|w| w == ["--effort", "xhigh"]));
+
+        let help = "  --effort <level>                      Effort level for the current session\n                                        (low, medium, high, xhigh, max)\n  --env <var>                           Env var\n";
+        assert_eq!(
+            parse_effort_levels(help),
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
     }
 
     #[test]

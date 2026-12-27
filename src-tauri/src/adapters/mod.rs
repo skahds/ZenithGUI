@@ -106,6 +106,8 @@ pub struct HarnessStatus {
 pub struct ModelOption {
     pub id: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -861,6 +863,16 @@ pub fn list_harness_models(harness: &str) -> Result<Vec<ModelOption>, String> {
             }
         }
         "claude" => {
+            let effort_handle = thread::spawn(|| {
+                let out = run_quick_command("claude", &["--help".to_string()]).ok()?;
+                let levels = claude::parse_effort_levels(&out);
+                if levels.is_empty() {
+                    None
+                } else {
+                    Some(levels)
+                }
+            });
+
             let aliases = ["opus", "sonnet", "haiku"];
             let handles: Vec<_> = aliases
                 .iter()
@@ -881,15 +893,18 @@ pub fn list_harness_models(harness: &str) -> Result<Vec<ModelOption>, String> {
                         Some(ModelOption {
                             label: claude::format_model_label(&model_id),
                             id: model_id,
+                            efforts: None,
                         })
                     })
                 })
                 .collect();
 
+            let efforts = effort_handle.join().ok().flatten();
             let mut models = Vec::new();
             for h in handles {
-                if let Ok(Some(opt)) = h.join() {
+                if let Ok(Some(mut opt)) = h.join() {
                     if !models.iter().any(|m: &ModelOption| m.id == opt.id) {
+                        opt.efforts = efforts.clone();
                         models.push(opt);
                     }
                 }

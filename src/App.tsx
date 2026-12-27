@@ -236,24 +236,26 @@ function parseClaudeResetToDate(rawReset: string | null, nowMs: number): Date | 
     return target;
   }
 
-  // Month + Day (+ optional time): "Dec 30, 2:00pm", "Jan 2 at 10am", "Dec 30"
+  // Month + Day (+ optional year) (+ optional time):
+  // "Jan 1, 2027, 8am", "Dec 30, 2:00pm", "Jan 2 at 10am", "Dec 30"
   const mdMatch = trimmed.match(
-    /^([A-Za-z]{3,9})\s+(\d{1,2})(?:[,\s]+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?$/i
+    /^([A-Za-z]{3,9})\s+(\d{1,2})(?:[,\s]+(\d{4}))?(?:[,\s]+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?$/i
   );
   if (mdMatch) {
     const mon = MONTH_INDEX[mdMatch[1].slice(0, 3).toLowerCase()];
     const day = Number(mdMatch[2]);
     if (mon === undefined || day < 1 || day > 31) return null;
-    let hour = mdMatch[3] ? Number(mdMatch[3]) : 0;
-    const min = mdMatch[4] ? Number(mdMatch[4]) : 0;
-    const ampm = mdMatch[5]?.toLowerCase();
+    const explicitYear = mdMatch[3] ? Number(mdMatch[3]) : null;
+    let hour = mdMatch[4] ? Number(mdMatch[4]) : 0;
+    const min = mdMatch[5] ? Number(mdMatch[5]) : 0;
+    const ampm = mdMatch[6]?.toLowerCase();
     if (ampm === "pm" && hour < 12) hour += 12;
     if (ampm === "am" && hour === 12) hour = 0;
     if (hour > 23 || min > 59) return null;
     const now = new Date(nowMs);
-    const target = new Date(now.getFullYear(), mon, day, hour, min, 0, 0);
-    // Handle Dec -> Jan year rollover
-    if (target.getTime() < nowMs - 24 * 60 * 60 * 1000) {
+    const target = new Date(explicitYear ?? now.getFullYear(), mon, day, hour, min, 0, 0);
+    // Handle Dec -> Jan year rollover when year is omitted
+    if (explicitYear === null && target.getTime() < nowMs - 24 * 60 * 60 * 1000) {
       target.setFullYear(target.getFullYear() + 1);
     }
     return target;
@@ -1284,6 +1286,10 @@ export function App() {
     }));
   }
 
+  function handleChangeEffort(tabId: string, effort: string) {
+    updateTab(tabId, (t) => ({ ...t, effort, updatedAt: Date.now() }));
+  }
+
   function handleChangeApprovalMode(tabId: string, approvalMode: ApprovalMode) {
     setLastApprovalMode(approvalMode);
     saveLastApprovalMode(approvalMode);
@@ -2004,6 +2010,7 @@ export function App() {
           project,
           harness: tab.harness,
           model: tab.model,
+          effort: tab.effort,
           prompt: cliPrompt,
           sessionId: tab.cliSessionId,
           approvalMode: tab.approvalMode,
@@ -2722,6 +2729,9 @@ export function App() {
                       }))
                     }
                     onChangeHarness={(h, m) => handleChangeHarness(activeTab.id, h, m)}
+                    onChangeEffort={(effort) =>
+                      handleChangeEffort(activeTab.id, effort)
+                    }
                     onChangeApprovalMode={(mode) =>
                       handleChangeApprovalMode(activeTab.id, mode)
                     }

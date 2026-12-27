@@ -110,6 +110,7 @@ pub fn parse_models_output(output: &str) -> Vec<super::ModelOption> {
                     } else {
                         label.to_string()
                     },
+                    efforts: None,
                 });
             }
         }

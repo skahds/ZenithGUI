@@ -1078,6 +1078,7 @@ fn handle_api(
             let session_id = v.get("sessionId").and_then(|s| s.as_str()).map(str::to_string);
             let approval_mode = v.get("approvalMode").and_then(|s| s.as_str()).map(str::to_string);
             let allowed_tools = v.get("allowedTools").and_then(|s| s.as_str()).map(str::to_string);
+            let effort = v.get("effort").and_then(|s| s.as_str()).map(str::to_string);
 
             let run_id = next_run_id(&tab_id);
             if harness == "agy" {
@@ -1107,6 +1108,7 @@ fn handle_api(
                         session_id.as_deref(),
                         approval_mode.as_deref(),
                         allowed_tools.as_deref(),
+                        effort.as_deref(),
                     ),
                     Some(claude::build_interactive_user_message(&prompt)),
                 ),

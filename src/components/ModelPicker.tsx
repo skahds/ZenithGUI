@@ -11,10 +11,12 @@ import { UiIcons } from "../icons";
 interface ModelPickerProps {
   harness: HarnessKind;
   model: string;
+  effort?: string;
   availability: Record<HarnessKind, HarnessAvailability>;
   modelsByHarness: Record<HarnessKind, ModelOption[]>;
   modelsLoading: boolean;
   onSelect: (harness: HarnessKind, model: string) => void;
+  onChangeEffort?: (effort: string) => void;
   onRefresh: () => void;
 }
 
@@ -38,6 +40,7 @@ interface EffortVariant {
   effort: EffortKey | null;
   effortLabel: string;
   rank: number;
+  efforts?: string[];
 }
 
 interface GroupedModel {
@@ -84,6 +87,12 @@ function parseEffortFromModel(opt: ModelOption): {
   };
 }
 
+function formatEffortLabel(level: string): string {
+  const key = level.trim().toLowerCase();
+  if (key in EFFORT_DISPLAY) return EFFORT_DISPLAY[key as EffortKey];
+  return key ? key.charAt(0).toUpperCase() + key.slice(1) : "";
+}
+
 function groupModels(options: ModelOption[]): GroupedModel[] {
   const byKey = new Map<string, GroupedModel>();
 
@@ -97,6 +106,7 @@ function groupModels(options: ModelOption[]): GroupedModel[] {
       effort: parsed.effort,
       effortLabel: parsed.effortLabel,
       rank: parsed.rank,
+      efforts: opt.efforts,
     };
     if (existing) {
       if (!existing.variants.some((v) => v.id === opt.id)) {
@@ -147,10 +157,12 @@ function pickBestVariant(
 export function ModelPicker({
   harness,
   model,
+  effort,
   availability,
   modelsByHarness,
   modelsLoading,
   onSelect,
+  onChangeEffort,
   onRefresh,
 }: ModelPickerProps) {
   const [modelOpen, setModelOpen] = useState(false);
@@ -220,8 +232,28 @@ export function ModelPicker({
     activeGroupInfo && activeGroupInfo.group.variants.length > 1
       ? activeGroupInfo.group.variants
       : null;
+  const activeExplicitEfforts =
+    !activeEffortVariants &&
+    activeGroupInfo?.variant.efforts &&
+    activeGroupInfo.variant.efforts.length > 1
+      ? activeGroupInfo.variant.efforts
+      : null;
   const currentEffortIndex = activeGroupInfo ? activeGroupInfo.variantIndex : 0;
   const currentEffort = activeGroupInfo?.variant.effort ?? null;
+
+  const explicitEffortIndex = useMemo(() => {
+    if (!activeExplicitEfforts) return 0;
+    if (effort) {
+      const idx = activeExplicitEfforts.findIndex(
+        (lvl) => lvl.toLowerCase() === effort.toLowerCase()
+      );
+      if (idx !== -1) return idx;
+    }
+    const medIdx = activeExplicitEfforts.findIndex(
+      (lvl) => lvl.toLowerCase() === "medium"
+    );
+    return medIdx !== -1 ? medIdx : Math.floor(activeExplicitEfforts.length / 2);
+  }, [activeExplicitEfforts, effort]);
 
   const targetCustomHarness = useMemo(() => {
     if (columns.some((c) => c.harness === customHarness)) return customHarness;
@@ -278,6 +310,18 @@ export function ModelPicker({
                           col.harness === harness &&
                           grp.variants.some((v) => v.id === model);
                         const chosen = pickBestVariant(grp.variants, currentEffort);
+                        const optionEffortCount =
+                          grp.variants.length > 1
+                            ? grp.variants.length
+                            : chosen.efforts && chosen.efforts.length > 1
+                            ? chosen.efforts.length
+                            : 0;
+                        const optionTitle =
+                          grp.variants.length > 1
+                            ? `${grp.baseLabel} (${grp.variants.map((v) => v.effortLabel).join(" / ")})`
+                            : chosen.efforts && chosen.efforts.length > 1
+                            ? `${grp.baseLabel} (${chosen.efforts.map(formatEffortLabel).join(" / ")})`
+                            : chosen.id;
                         return (
                           <button
                             key={grp.key}
@@ -285,11 +329,7 @@ export function ModelPicker({
                             role="option"
                             aria-selected={selected}
                             className={`model-picker-option ${selected ? "selected" : ""}`}
-                            title={
-                              grp.variants.length > 1
-                                ? `${grp.baseLabel} (${grp.variants.map((v) => v.effortLabel).join(" / ")})`
-                                : chosen.id
-                            }
+                            title={optionTitle}
                             onClick={() => {
                               onSelect(col.harness, chosen.id);
                               setModelOpen(false);
@@ -297,9 +337,9 @@ export function ModelPicker({
                           >
                             <span className="model-option-row">
                               <span className="model-option-label">{grp.baseLabel}</span>
-                              {grp.variants.length > 1 && (
+                              {optionEffortCount > 1 && (
                                 <span className="model-effort-count">
-                                  {grp.variants.length} levels
+                                  {optionEffortCount} levels
                                 </span>
                               )}
                             </span>
@@ -395,6 +435,33 @@ export function ModelPicker({
           />
           <span className="effort-inline-label">
             {activeEffortVariants[currentEffortIndex]?.effortLabel}
+          </span>
+        </div>
+      )}
+
+      {activeExplicitEfforts && (
+        <div
+          className="effort-inline"
+          title={`${model} (${formatEffortLabel(activeExplicitEfforts[explicitEffortIndex] ?? "")})`}
+        >
+          <input
+            type="range"
+            className="effort-inline-slider"
+            min={0}
+            max={activeExplicitEfforts.length - 1}
+            step={1}
+            value={explicitEffortIndex}
+            aria-label="Effort level"
+            onChange={(e) => {
+              const nextIdx = Number(e.target.value);
+              const nextEffort = activeExplicitEfforts[nextIdx];
+              if (nextEffort && onChangeEffort) {
+                onChangeEffort(nextEffort);
+              }
+            }}
+          />
+          <span className="effort-inline-label">
+            {formatEffortLabel(activeExplicitEfforts[explicitEffortIndex] ?? "")}
           </span>
         </div>
       )}
