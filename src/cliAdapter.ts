@@ -497,6 +497,51 @@ export async function readFilePreview(
   });
 }
 
+export async function createProjectFile(
+  projectPath: string,
+  parentDir: string | null,
+  name: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Creating files requires the ZenithGUI desktop app.");
+  }
+  return invoke<string>("create_project_file", {
+    projectPath,
+    parentDir,
+    name,
+  });
+}
+
+export async function createProjectDir(
+  projectPath: string,
+  parentDir: string | null,
+  name: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Creating folders requires the ZenithGUI desktop app.");
+  }
+  return invoke<string>("create_project_dir", {
+    projectPath,
+    parentDir,
+    name,
+  });
+}
+
+export async function writeProjectFile(
+  projectPath: string,
+  filePath: string,
+  content: string
+): Promise<number> {
+  if (!isTauriRuntime()) {
+    throw new Error("Saving files requires the ZenithGUI desktop app.");
+  }
+  return invoke<number>("write_project_file", {
+    projectPath,
+    filePath,
+    content,
+  });
+}
+
 export async function revealInExplorer(
   projectPath: string,
   filePath: string

@@ -1,11 +1,12 @@
 use serde::Serialize;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MAX_TEXT_BYTES: usize = 512 * 1024; // 512 KB
 const MAX_MEDIA_BYTES: u64 = 25 * 1024 * 1024; // 25 MB
+const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024; // 2 MB
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,15 +105,36 @@ fn classify_extension(ext: &str, file_name: &str) -> (&'static str, &'static str
     ("unknown", "application/octet-stream", "text")
 }
 
-#[tauri::command]
-pub fn list_project_dir(
-    project_path: String,
-    dir_path: Option<String>,
-) -> Result<Vec<DirEntryItem>, String> {
-    let root = fs::canonicalize(&project_path)
+fn validate_entry_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Name cannot be empty.".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("Invalid name.".to_string());
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err("Name cannot contain path separators.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        if name
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        {
+            return Err("Name contains characters not allowed on Windows.".to_string());
+        }
+    }
+    Ok(name.to_string())
+}
+
+fn resolve_existing_dir_in_project(
+    project_path: &str,
+    dir_path: Option<&str>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let root = fs::canonicalize(project_path)
         .map_err(|e| format!("Invalid project directory '{}': {}", project_path, e))?;
     let target_raw = dir_path
-        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -127,6 +149,15 @@ pub fn list_project_dir(
     if !target.is_dir() {
         return Err("Target path is not a directory.".to_string());
     }
+    Ok((root, target))
+}
+
+#[tauri::command]
+pub fn list_project_dir(
+    project_path: String,
+    dir_path: Option<String>,
+) -> Result<Vec<DirEntryItem>, String> {
+    let (_root, target) = resolve_existing_dir_in_project(&project_path, dir_path.as_deref())?;
 
     let entries = fs::read_dir(&target)
         .map_err(|e| format!("Failed to read directory '{}': {}", target.display(), e))?;
@@ -338,6 +369,86 @@ pub fn reveal_in_explorer(project_path: String, file_path: String) -> Result<(),
     }
 }
 
+#[tauri::command]
+pub fn create_project_file(
+    project_path: String,
+    parent_dir: Option<String>,
+    name: String,
+) -> Result<String, String> {
+    let clean_name = validate_entry_name(&name)?;
+    let (_root, parent) = resolve_existing_dir_in_project(&project_path, parent_dir.as_deref())?;
+    let dest = parent.join(&clean_name);
+    if dest.exists() {
+        return Err(format!("'{}' already exists.", clean_name));
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .map_err(|e| format!("Failed to create file '{}': {}", clean_name, e))?;
+    Ok(normalize_display_path(&dest))
+}
+
+#[tauri::command]
+pub fn create_project_dir(
+    project_path: String,
+    parent_dir: Option<String>,
+    name: String,
+) -> Result<String, String> {
+    let clean_name = validate_entry_name(&name)?;
+    let (_root, parent) = resolve_existing_dir_in_project(&project_path, parent_dir.as_deref())?;
+    let dest = parent.join(&clean_name);
+    if dest.exists() {
+        return Err(format!("'{}' already exists.", clean_name));
+    }
+    fs::create_dir(&dest)
+        .map_err(|e| format!("Failed to create folder '{}': {}", clean_name, e))?;
+    Ok(normalize_display_path(&dest))
+}
+
+#[tauri::command]
+pub fn write_project_file(
+    project_path: String,
+    file_path: String,
+    content: String,
+) -> Result<u64, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("File path cannot be empty.".to_string());
+    }
+    if content.len() > MAX_WRITE_BYTES {
+        return Err("Content exceeds 2 MB write limit.".to_string());
+    }
+
+    let root = fs::canonicalize(&project_path)
+        .map_err(|e| format!("Invalid project directory '{}': {}", project_path, e))?;
+    let candidate = PathBuf::from(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        root.join(candidate)
+    };
+    let canonical = fs::canonicalize(&resolved)
+        .map_err(|e| format!("File not found '{}': {}", resolved.display(), e))?;
+    if !canonical.starts_with(&root) {
+        return Err("File is outside the bound project folder.".to_string());
+    }
+    let meta = fs::metadata(&canonical)
+        .map_err(|e| format!("Cannot read metadata for '{}': {}", canonical.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("Path is not a file: {}", canonical.display()));
+    }
+
+    let bytes = content.as_bytes();
+    let mut file = File::create(&canonical)
+        .map_err(|e| format!("Failed to write file: {}", e))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("Failed to write file: {}", e))?;
+    file.sync_all().ok();
+
+    Ok(bytes.len() as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,5 +459,37 @@ mod tests {
         assert_eq!(classify_extension("mp3", "a.mp3").0, "audio");
         assert_eq!(classify_extension("mp4", "a.mp4").0, "video");
         assert_eq!(classify_extension("rs", "main.rs").0, "text");
+    }
+
+    #[test]
+    fn validates_entry_names() {
+        assert!(validate_entry_name("notes.md").is_ok());
+        assert!(validate_entry_name("src").is_ok());
+        assert!(validate_entry_name("").is_err());
+        assert!(validate_entry_name("   ").is_err());
+        assert!(validate_entry_name("..").is_err());
+        assert!(validate_entry_name("a/b").is_err());
+        assert!(validate_entry_name("a\\b").is_err());
+    }
+
+    #[test]
+    fn creates_and_writes_inside_project_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "zenith_files_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string();
+
+        let sub = create_project_dir(root.clone(), None, "sub".to_string()).unwrap();
+        let file = create_project_file(root.clone(), Some(sub.clone()), "hello.txt".to_string()).unwrap();
+        assert!(create_project_file(root.clone(), Some(sub), "hello.txt".to_string()).is_err());
+
+        let len = write_project_file(root, file.clone(), "hello world".to_string()).unwrap();
+        assert_eq!(len, 11);
+        assert_eq!(fs::read_to_string(file).unwrap(), "hello world");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

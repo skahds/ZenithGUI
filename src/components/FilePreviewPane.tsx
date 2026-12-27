@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { readFilePreview } from "../cliAdapter";
+import { readFilePreview, writeProjectFile } from "../cliAdapter";
 import { FileTypeIcon } from "../fileIcons";
 import { renderHighlightedCode } from "../highlight";
 import { UiIcons } from "../icons";
@@ -34,6 +34,16 @@ export const FilePreviewPane = memo(function FilePreviewPane({
   const [copied, setCopied] = useState(false);
   const [imageActualSize, setImageActualSize] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditing(false);
+    setDraft("");
+    setSaveError(null);
+  }, [target?.path]);
 
   useEffect(() => {
     if (!target) {
@@ -102,6 +112,39 @@ export const FilePreviewPane = memo(function FilePreviewPane({
     data?.ext ??
     (fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() ?? "" : "");
 
+  const canEdit = Boolean(
+    project && data && data.kind === "text" && data.content !== null && !data.truncated
+  );
+  const isDirty = editing && data?.content !== undefined && draft !== data.content;
+
+  function handleStartEdit() {
+    if (!canEdit || !data || data.content === null) return;
+    setDraft(data.content);
+    setSaveError(null);
+    setEditing(true);
+  }
+
+  function handleCancelEdit() {
+    if (saving) return;
+    setEditing(false);
+    setDraft("");
+    setSaveError(null);
+  }
+
+  async function handleSave() {
+    if (!project || !data || !editing || saving) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const size = await writeProjectFile(project.path, data.path, draft);
+      setData((prev) => (prev ? { ...prev, content: draft, size } : prev));
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   function handleCopyPath() {
     navigator.clipboard?.writeText(displayPath).then(() => {
       setCopied(true);
@@ -118,7 +161,14 @@ export const FilePreviewPane = memo(function FilePreviewPane({
       <div className="preview-header">
         <div className="preview-title-wrap" title={displayPath}>
           <FileTypeIcon name={fileName} ext={fileExt} isDir={false} size={15} />
-          <span className="preview-filename">{fileName}</span>
+          <span className="preview-filename">
+            {fileName}
+            {isDirty && (
+              <span className="preview-dirty-dot" title="Unsaved changes">
+                •
+              </span>
+            )}
+          </span>
           {target.lineStart !== undefined && (
             <span className="preview-line-badge">
               L{target.lineStart}
@@ -136,6 +186,43 @@ export const FilePreviewPane = memo(function FilePreviewPane({
         </div>
 
         <div className="preview-actions">
+          {data?.kind === "text" && data.content !== null && !editing && (
+            <button
+              type="button"
+              className="preview-btn"
+              onClick={handleStartEdit}
+              disabled={!canEdit}
+              title={
+                data.truncated
+                  ? "Editing disabled for truncated files (> 512 KB)"
+                  : "Edit file"
+              }
+            >
+              Edit
+            </button>
+          )}
+          {editing && (
+            <>
+              <button
+                type="button"
+                className="preview-btn preview-btn-primary"
+                onClick={() => void handleSave()}
+                disabled={saving || !isDirty}
+                title="Save file (Ctrl+S)"
+              >
+                {saving ? "Saving..." : "Save"}
+              </button>
+              <button
+                type="button"
+                className="preview-btn"
+                onClick={handleCancelEdit}
+                disabled={saving}
+                title="Exit edit mode"
+              >
+                Done
+              </button>
+            </>
+          )}
           {data?.kind === "image" && (
             <button
               type="button"
@@ -190,6 +277,7 @@ export const FilePreviewPane = memo(function FilePreviewPane({
       </div>
 
       {data?.note && <div className="preview-notice">{data.note}</div>}
+      {saveError && <div className="preview-notice preview-save-error">{saveError}</div>}
 
       <div className="preview-body">
         {loading && <div className="preview-state">Loading preview...</div>}
@@ -224,7 +312,30 @@ export const FilePreviewPane = memo(function FilePreviewPane({
         )}
 
         {!loading && !error && data && data.kind === "text" && data.content !== null && (
-          <div className="preview-code-scroll">{highlightedCode}</div>
+          editing ? (
+            <textarea
+              className="preview-editor"
+              value={draft}
+              spellCheck={false}
+              autoFocus
+              aria-label={`Edit ${data.name}`}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                if (saveError) setSaveError(null);
+              }}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+                  e.preventDefault();
+                  void handleSave();
+                } else if (e.key === "Escape" && !isDirty) {
+                  e.preventDefault();
+                  handleCancelEdit();
+                }
+              }}
+            />
+          ) : (
+            <div className="preview-code-scroll">{highlightedCode}</div>
+          )
         )}
 
         {!loading && !error && data && data.kind === "binary" && (
