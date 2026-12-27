@@ -120,11 +120,19 @@ export const mobileApi = {
   getState: (token: string) =>
     apiFetch<PersistedState | null>("/api/state", token),
 
-  saveState: (token: string, state: PersistedState) =>
-    apiFetch<{ ok: boolean }>("/api/state", token, {
-      method: "POST",
-      body: JSON.stringify(state),
-    }),
+  saveState: (token: string, state: PersistedState, opts?: { closeTabId?: string }) => {
+    const qs = opts?.closeTabId
+      ? `?closeTabId=${encodeURIComponent(opts.closeTabId)}`
+      : "";
+    return apiFetch<{ ok: boolean; state?: PersistedState | null }>(
+      `/api/state${qs}`,
+      token,
+      {
+        method: "POST",
+        body: JSON.stringify(state),
+      }
+    );
+  },
 
   getHarnesses: (token: string) =>
     apiFetch<HarnessAvailability[]>("/api/harnesses", token),

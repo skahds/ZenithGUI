@@ -161,6 +161,25 @@ const ThinkingCard = memo(function ThinkingCard({
   );
 });
 
+function formatPermissionPreview(input: Record<string, unknown>): {
+  kind: "command" | "path" | "json";
+  summary: string | null;
+  hasExtra: boolean;
+} {
+  const keys = Object.keys(input);
+  for (const key of ["command", "CommandLine", "cmd"]) {
+    const val = input[key];
+    if (typeof val === "string" && val.trim()) {
+      return { kind: "command", summary: val.trim(), hasExtra: keys.length > 1 };
+    }
+  }
+  const filePath = extractToolFilePath(input);
+  if (filePath) {
+    return { kind: "path", summary: filePath, hasExtra: keys.length > 1 };
+  }
+  return { kind: "json", summary: null, hasExtra: keys.length > 0 };
+}
+
 const PermissionCard = memo(function PermissionCard({
   item,
   onRespond,
@@ -168,43 +187,91 @@ const PermissionCard = memo(function PermissionCard({
   item: PermissionRequestItem;
   onRespond: (decision: "allow" | "always_allow" | "deny") => void;
 }) {
+  const preview = useMemo(() => formatPermissionPreview(item.input), [item.input]);
+  const [showDetails, setShowDetails] = useState(
+    () => preview.kind === "json" && item.status === "pending"
+  );
+  const isPending = item.status === "pending";
+  const hasInput = Object.keys(item.input).length > 0;
+  const statusLabel =
+    item.status === "always_allowed"
+      ? "Always allowed"
+      : item.status === "allowed"
+        ? "Allowed"
+        : item.status === "denied"
+          ? "Declined"
+          : "Waiting for approval";
+
   return (
     <div className={`perm-card status-${item.status}`}>
       <div className="perm-header">
-        <UiIcons.Shield />
-        <span className="perm-title">Permission requested:</span>
-        <code className="inline-code">{item.toolName}</code>
-        {item.status !== "pending" && (
-          <span className={`perm-status status-${item.status}`}>
-            {item.status === "always_allowed"
-              ? "Always allowed"
-              : item.status === "allowed"
-                ? "Allowed"
-                : "Declined"}
+        <span className="perm-icon-badge" aria-hidden="true">
+          <UiIcons.Shield />
+        </span>
+        <div className="perm-heading">
+          <span className="perm-title">
+            {isPending ? "Permission required" : "Permission"}
           </span>
-        )}
+          <code className="perm-tool-chip">{item.toolName}</code>
+        </div>
+        <span className={`perm-status-pill status-${item.status}`}>
+          {isPending && <span className="perm-pulse-dot" aria-hidden="true" />}
+          {statusLabel}
+        </span>
       </div>
+
       {item.reason && <div className="perm-reason">{item.reason}</div>}
-      <pre className="perm-input">{JSON.stringify(item.input, null, 2)}</pre>
-      {item.status === "pending" && (
+
+      {preview.summary && (
+        <div className={`perm-summary-box is-${preview.kind}`}>
+          {preview.kind === "command" && (
+            <span className="perm-summary-prefix" aria-hidden="true">
+              $
+            </span>
+          )}
+          <code className="perm-summary-text">{preview.summary}</code>
+        </div>
+      )}
+
+      {hasInput && (preview.kind === "json" || preview.hasExtra || !isPending) && (
+        <div className="perm-details-wrap">
+          <button
+            type="button"
+            className="perm-details-toggle"
+            onClick={() => setShowDetails((v) => !v)}
+          >
+            <span className={`tool-chevron ${showDetails ? "open" : ""}`}>
+              <UiIcons.ChevronDown />
+            </span>
+            <span>{showDetails ? "Hide parameters" : "View parameters"}</span>
+          </button>
+          <div className={`collapsible ${showDetails ? "is-open" : ""}`}>
+            <div className="collapsible-inner">
+              <pre className="perm-input">{JSON.stringify(item.input, null, 2)}</pre>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isPending && (
         <div className="perm-actions">
           <button
             type="button"
-            className="btn btn-primary btn-sm"
+            className="perm-btn perm-btn-allow"
             onClick={() => onRespond("allow")}
           >
-            Allow
+            Allow once
           </button>
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className="perm-btn perm-btn-always"
             onClick={() => onRespond("always_allow")}
           >
-            Always Allow
+            Always allow
           </button>
           <button
             type="button"
-            className="btn btn-danger btn-sm"
+            className="perm-btn perm-btn-deny"
             onClick={() => onRespond("deny")}
           >
             Decline

@@ -1,4 +1,5 @@
 pub mod agy;
+pub mod agy_acp;
 pub mod claude;
 
 use serde::{Deserialize, Serialize};
@@ -311,6 +312,7 @@ struct RunningProcess {
     pid: u32,
     cancelled: Arc<AtomicBool>,
     stdin: Option<Arc<Mutex<ChildStdin>>>,
+    acp_pending: Option<Arc<Mutex<HashMap<String, agy_acp::AcpPendingPermission>>>>,
 }
 
 #[derive(Default)]
@@ -373,6 +375,44 @@ impl SubprocessManager {
         }
     }
 
+    pub fn respond_acp_permission(
+        &self,
+        tab_id: &str,
+        request_id: &str,
+        decision: &str,
+    ) -> Result<(), String> {
+        let (stdin_arc, pending_opt) = {
+            let guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            let proc_entry = guard
+                .get(tab_id)
+                .ok_or_else(|| format!("No active interactive session for tab '{}'.", tab_id))?;
+            let stdin_arc = proc_entry
+                .stdin
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(|| format!("No active interactive stdin for tab '{}'.", tab_id))?;
+            let pending_opt = proc_entry.acp_pending.as_ref().and_then(|map| {
+                let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+                m.remove(request_id)
+            });
+            (stdin_arc, pending_opt)
+        };
+
+        let pending = pending_opt.ok_or_else(|| {
+            format!(
+                "No pending agy permission request '{}' for tab '{}'.",
+                request_id, tab_id
+            )
+        })?;
+        let line = agy_acp::build_permission_response(&pending, decision);
+        let mut stdin = stdin_arc.lock().unwrap_or_else(|e| e.into_inner());
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("Failed to write permission response to agy ACP stdin: {}", e))
+    }
+
     fn register(
         &self,
         tab_id: &str,
@@ -389,6 +429,29 @@ impl SubprocessManager {
                 pid,
                 cancelled,
                 stdin,
+                acp_pending: None,
+            },
+        );
+    }
+
+    fn register_acp(
+        &self,
+        tab_id: &str,
+        run_id: String,
+        pid: u32,
+        cancelled: Arc<AtomicBool>,
+        stdin: Option<Arc<Mutex<ChildStdin>>>,
+        acp_pending: Arc<Mutex<HashMap<String, agy_acp::AcpPendingPermission>>>,
+    ) {
+        let mut guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            tab_id.to_string(),
+            RunningProcess {
+                run_id,
+                pid,
+                cancelled,
+                stdin,
+                acp_pending: Some(acp_pending),
             },
         );
     }

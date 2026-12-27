@@ -664,9 +664,49 @@ export function App() {
   const anyTabRunning = tabs.some(
     (t) => t.status === "running" || t.status === "compacting"
   );
+  const skipNextSaveRef = useRef(false);
+  const lastSyncedMsgCountRef = useRef(0);
+  const totalMsgCount = tabs.reduce((sum, t) => sum + t.messages.length, 0);
+
+  // Immediately sync when a new message is added on desktop while a run starts
+  useEffect(() => {
+    if (!hydrated) return;
+    if (skipNextSaveRef.current) {
+      lastSyncedMsgCountRef.current = totalMsgCount;
+      return;
+    }
+    if (anyTabRunning && totalMsgCount > lastSyncedMsgCountRef.current) {
+      lastSyncedMsgCountRef.current = totalMsgCount;
+      void savePersistedState({
+        version: 1,
+        projects,
+        tabs,
+        activeTabId: activeTab?.id ?? null,
+        closedTabs,
+        lastSelection,
+        lastApprovalMode,
+      });
+    } else if (!anyTabRunning) {
+      lastSyncedMsgCountRef.current = totalMsgCount;
+    }
+  }, [
+    hydrated,
+    anyTabRunning,
+    totalMsgCount,
+    projects,
+    tabs,
+    activeTab?.id,
+    closedTabs,
+    lastSelection,
+    lastApprovalMode,
+  ]);
 
   useEffect(() => {
     if (!hydrated || anyTabRunning) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
     const timer = window.setTimeout(() => {
       void savePersistedState({
         version: 1,
@@ -2025,13 +2065,136 @@ export function App() {
       projects?: Project[];
       tabs?: TabSession[];
       activeTabId?: string | null;
+      closedTabId?: string | null;
     }>("mobile-state-updated", (ev) => {
       const payload = ev.payload;
       if (!payload) return;
-      if (Array.isArray(payload.projects)) setProjects(payload.projects);
-      if (Array.isArray(payload.tabs)) setTabs(payload.tabs);
-      if (typeof payload.activeTabId === "string" && payload.activeTabId) {
-        setActiveTabId(payload.activeTabId);
+
+      const collectResolvedPerms = (tab: TabSession): Map<string, "allowed" | "always_allowed" | "denied"> => {
+        const resolved = new Map<string, "allowed" | "always_allowed" | "denied">();
+        for (const msg of tab.messages) {
+          for (const perm of msg.permissionRequests ?? []) {
+            if (perm.status !== "pending") {
+              resolved.set(perm.requestId, perm.status);
+            }
+          }
+        }
+        return resolved;
+      };
+
+      const applyResolvedPerms = (
+        tab: TabSession,
+        resolved: Map<string, "allowed" | "always_allowed" | "denied">
+      ): { tab: TabSession; changed: boolean } => {
+        if (resolved.size === 0) return { tab, changed: false };
+        let changed = false;
+        const messages = tab.messages.map((msg) => {
+          if (!msg.permissionRequests?.length) return msg;
+          let msgChanged = false;
+          const permissionRequests = msg.permissionRequests.map((perm) => {
+            if (perm.status === "pending") {
+              const nextStatus = resolved.get(perm.requestId);
+              if (nextStatus) {
+                msgChanged = true;
+                changed = true;
+                return { ...perm, status: nextStatus };
+              }
+            }
+            return perm;
+          });
+          return msgChanged ? { ...msg, permissionRequests } : msg;
+        });
+        return changed ? { tab: { ...tab, messages }, changed: true } : { tab, changed: false };
+      };
+
+      let anyChanged = false;
+
+      if (Array.isArray(payload.projects) && payload.projects.length > 0) {
+        setProjects((prev) => {
+          const existingIds = new Set(prev.map((p) => p.id));
+          const added = payload.projects!.filter((p) => p && !existingIds.has(p.id));
+          if (added.length === 0) return prev;
+          anyChanged = true;
+          return [...prev, ...added];
+        });
+      }
+
+      if (Array.isArray(payload.tabs)) {
+        const explicitCloseId =
+          typeof payload.closedTabId === "string" && payload.closedTabId
+            ? payload.closedTabId
+            : null;
+        setTabs((prev) => {
+          const incomingById = new Map(payload.tabs!.map((t) => [t.id, t]));
+          const nextTabs: TabSession[] = [];
+          const seenIds = new Set<string>();
+          let modified = false;
+
+          for (const cur of prev) {
+            if (explicitCloseId && cur.id === explicitCloseId) {
+              modified = true;
+              continue;
+            }
+            seenIds.add(cur.id);
+            const inc = incomingById.get(cur.id);
+            if (!inc) {
+              nextTabs.push(cur);
+              continue;
+            }
+            const curRunning = cur.status === "running" || cur.status === "compacting";
+            const desktopWins =
+              cur.messages.length > inc.messages.length ||
+              (curRunning && inc.messages.length <= cur.messages.length) ||
+              (cur.messages.length === inc.messages.length && cur.updatedAt >= inc.updatedAt);
+
+            if (desktopWins) {
+              const incResolved = collectResolvedPerms(inc);
+              const applied = applyResolvedPerms(cur, incResolved);
+              if (applied.changed) modified = true;
+              nextTabs.push(applied.tab);
+            } else {
+              const curResolved = collectResolvedPerms(cur);
+              const applied = applyResolvedPerms(inc, curResolved);
+              const mergedTab =
+                !applied.tab.cliSessionId && cur.cliSessionId
+                  ? { ...applied.tab, cliSessionId: cur.cliSessionId }
+                  : applied.tab;
+              modified = true;
+              nextTabs.push(mergedTab);
+            }
+          }
+
+          for (const inc of payload.tabs!) {
+            if (explicitCloseId && inc.id === explicitCloseId) continue;
+            if (!seenIds.has(inc.id)) {
+              seenIds.add(inc.id);
+              nextTabs.push(inc);
+              modified = true;
+            }
+          }
+
+          if (!modified) return prev;
+          anyChanged = true;
+          return nextTabs;
+        });
+
+        // Only update desktop activeTabId if desktop currently has none or its active tab was explicitly closed
+        if (explicitCloseId) {
+          setActiveTabId((prev) => {
+            if (prev && prev !== explicitCloseId) return prev;
+            const remaining = payload.tabs!.filter((t) => t.id !== explicitCloseId);
+            return remaining[0]?.id ?? "";
+          });
+        } else if (typeof payload.activeTabId === "string" && payload.activeTabId) {
+          setActiveTabId((prev) => prev || payload.activeTabId || "");
+        }
+      }
+
+      if (anyChanged) {
+        skipNextSaveRef.current = true;
+        window.setTimeout(() => {
+          skipNextSaveRef.current = false;
+        }, 200);
       }
     })
       .then((fn) => {

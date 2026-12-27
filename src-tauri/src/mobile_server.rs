@@ -575,6 +575,22 @@ fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerMan
         return;
     }
 
+    // Serve service worker directly with proper MIME and scope header
+    if path == "/sw.js" {
+        let candidates = [
+            find_dist_dir(&app).map(|d| d.join("sw.js")),
+            compile_time_repo_root().map(|r| r.join("public").join("sw.js")),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if cand.is_file() {
+                if let Ok(bytes) = fs::read(&cand) {
+                    write_response(&mut out, "200 OK", "application/javascript; charset=utf-8", &bytes);
+                    return;
+                }
+            }
+        }
+    }
+
     // Serve app icon directly (works even if dist/icon.png wasn't rebuilt yet)
     if path == "/icon.png" || path == "/apple-touch-icon.png" || path == "/favicon.ico" {
         let candidates = [
@@ -659,6 +675,226 @@ fn parse_json_body(body: &[u8]) -> Result<Value, String> {
     serde_json::from_slice(body).map_err(|e| format!("Invalid JSON body: {}", e))
 }
 
+fn tab_id_of(tab: &Value) -> Option<&str> {
+    tab.get("id").and_then(|v| v.as_str())
+}
+
+fn msg_count_of(tab: &Value) -> usize {
+    tab.get("messages")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0)
+}
+
+fn updated_at_of(tab: &Value) -> u64 {
+    tab.get("updatedAt")
+        .and_then(|v| v.as_u64())
+        .or_else(|| tab.get("updatedAt").and_then(|v| v.as_f64()).map(|f| f as u64))
+        .unwrap_or(0)
+}
+
+fn is_tab_active_run(tab: &Value) -> bool {
+    matches!(
+        tab.get("status").and_then(|v| v.as_str()),
+        Some("running") | Some("compacting")
+    )
+}
+
+fn collect_resolved_permissions(tab: &Value) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Some(messages) = tab.get("messages").and_then(|v| v.as_array()) {
+        for msg in messages {
+            if let Some(perms) = msg.get("permissionRequests").and_then(|v| v.as_array()) {
+                for perm in perms {
+                    let Some(req_id) = perm.get("requestId").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Some(status) = perm.get("status").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if status != "pending" {
+                        map.insert(req_id.to_string(), status.to_string());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn apply_resolved_permissions(tab: &mut Value, resolved: &HashMap<String, String>) {
+    if resolved.is_empty() {
+        return;
+    }
+    if let Some(messages) = tab.get_mut("messages").and_then(|v| v.as_array_mut()) {
+        for msg in messages {
+            if let Some(perms) = msg
+                .get_mut("permissionRequests")
+                .and_then(|v| v.as_array_mut())
+            {
+                for perm in perms {
+                    let req_id = perm
+                        .get("requestId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let cur_status = perm
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pending");
+                    if cur_status == "pending" {
+                        if let Some(new_status) = resolved.get(req_id) {
+                            if let Some(obj) = perm.as_object_mut() {
+                                obj.insert("status".to_string(), json!(new_status));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn merge_tab_desktop_priority(current: &Value, incoming: &Value) -> Value {
+    let cur_msgs = msg_count_of(current);
+    let inc_msgs = msg_count_of(incoming);
+    let cur_ts = updated_at_of(current);
+    let inc_ts = updated_at_of(incoming);
+    let cur_running = is_tab_active_run(current);
+
+    let desktop_wins = cur_msgs > inc_msgs
+        || (cur_running && inc_msgs <= cur_msgs)
+        || (cur_msgs == inc_msgs && cur_ts >= inc_ts);
+
+    if desktop_wins {
+        let mut merged = current.clone();
+        let inc_resolved = collect_resolved_permissions(incoming);
+        apply_resolved_permissions(&mut merged, &inc_resolved);
+        merged
+    } else {
+        let mut merged = incoming.clone();
+        let cur_resolved = collect_resolved_permissions(current);
+        apply_resolved_permissions(&mut merged, &cur_resolved);
+        if merged.get("cliSessionId").and_then(|v| v.as_str()).is_none() {
+            if let Some(sid) = current.get("cliSessionId").and_then(|v| v.as_str()) {
+                if let Some(obj) = merged.as_object_mut() {
+                    obj.insert("cliSessionId".to_string(), json!(sid));
+                }
+            }
+        }
+        merged
+    }
+}
+
+fn merge_mobile_state_with_desktop(
+    current: &Value,
+    incoming: &Value,
+    explicit_close_tab_id: Option<&str>,
+) -> Value {
+    let Some(cur_obj) = current.as_object() else {
+        return incoming.clone();
+    };
+    let Some(inc_obj) = incoming.as_object() else {
+        return current.clone();
+    };
+
+    // Merge projects: desktop projects always take priority; add new projects from mobile
+    let mut merged_projects: Vec<Value> = cur_obj
+        .get("projects")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut project_ids: std::collections::HashSet<String> = merged_projects
+        .iter()
+        .filter_map(|p| p.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    if let Some(inc_projects) = inc_obj.get("projects").and_then(|v| v.as_array()) {
+        for p in inc_projects {
+            if let Some(id) = p.get("id").and_then(|v| v.as_str()) {
+                if project_ids.insert(id.to_string()) {
+                    merged_projects.push(p.clone());
+                }
+            }
+        }
+    }
+
+    // Index incoming tabs by id
+    let mut inc_tabs_by_id: HashMap<String, &Value> = HashMap::new();
+    let inc_tabs = inc_obj
+        .get("tabs")
+        .and_then(|v| v.as_array())
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    for tab in inc_tabs {
+        if let Some(id) = tab_id_of(tab) {
+            inc_tabs_by_id.insert(id.to_string(), tab);
+        }
+    }
+
+    // Keep all current desktop tabs (except an explicitly closed tab from mobile)
+    let mut merged_tabs: Vec<Value> = Vec::new();
+    let mut seen_tab_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(cur_tabs) = cur_obj.get("tabs").and_then(|v| v.as_array()) {
+        for cur_tab in cur_tabs {
+            let Some(id) = tab_id_of(cur_tab) else {
+                continue;
+            };
+            if explicit_close_tab_id == Some(id) {
+                continue;
+            }
+            seen_tab_ids.insert(id.to_string());
+            if let Some(inc_tab) = inc_tabs_by_id.get(id) {
+                merged_tabs.push(merge_tab_desktop_priority(cur_tab, inc_tab));
+            } else {
+                merged_tabs.push(cur_tab.clone());
+            }
+        }
+    }
+
+    // Append genuinely new tabs created on mobile
+    for inc_tab in inc_tabs {
+        if let Some(id) = tab_id_of(inc_tab) {
+            if explicit_close_tab_id == Some(id) {
+                continue;
+            }
+            if seen_tab_ids.insert(id.to_string()) {
+                merged_tabs.push(inc_tab.clone());
+            }
+        }
+    }
+
+    // Preserve desktop activeTabId if it still exists
+    let cur_active = cur_obj.get("activeTabId").and_then(|v| v.as_str());
+    let inc_active = inc_obj.get("activeTabId").and_then(|v| v.as_str());
+    let resolved_active = cur_active
+        .filter(|id| seen_tab_ids.contains(*id))
+        .or_else(|| inc_active.filter(|id| seen_tab_ids.contains(*id)))
+        .or_else(|| merged_tabs.first().and_then(tab_id_of))
+        .map(|s| json!(s))
+        .unwrap_or(Value::Null);
+
+    let mut out = cur_obj.clone();
+    out.insert("version".to_string(), cur_obj.get("version").cloned().unwrap_or(json!(1)));
+    out.insert("projects".to_string(), Value::Array(merged_projects));
+    out.insert("tabs".to_string(), Value::Array(merged_tabs));
+    out.insert("activeTabId".to_string(), resolved_active);
+    if !out.contains_key("closedTabs") {
+        if let Some(v) = inc_obj.get("closedTabs") {
+            out.insert("closedTabs".to_string(), v.clone());
+        }
+    }
+    if !out.contains_key("lastSelection") {
+        if let Some(v) = inc_obj.get("lastSelection") {
+            out.insert("lastSelection".to_string(), v.clone());
+        }
+    }
+    if !out.contains_key("lastApprovalMode") {
+        if let Some(v) = inc_obj.get("lastApprovalMode") {
+            out.insert("lastApprovalMode".to_string(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 fn handle_api(
     out: &mut TcpStream,
     method: &str,
@@ -704,11 +940,33 @@ fn handle_api(
                     return;
                 }
             };
-            match save_app_state(app.clone(), raw.to_string()) {
+            let close_tab_id = query.get("closeTabId").map(String::as_str);
+            let current_val: Option<Value> = load_app_state(app.clone())
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok());
+            let merged = match current_val {
+                Some(ref cur) => merge_mobile_state_with_desktop(cur, &parsed, close_tab_id),
+                None => parsed,
+            };
+            let merged_str = match serde_json::to_string(&merged) {
+                Ok(s) => s,
+                Err(e) => {
+                    write_error(out, "500 Internal Server Error", &format!("Serialize error: {}", e));
+                    return;
+                }
+            };
+            // save_app_state persists to disk and broadcasts "state-updated" to SSE clients
+            match save_app_state(app.clone(), merged_str) {
                 Ok(()) => {
-                    let _ = app.emit("mobile-state-updated", &parsed);
-                    manager.broadcast_event("state-updated", &parsed);
-                    write_json(out, "200 OK", &json!({ "ok": true }));
+                    let mut desktop_payload = merged.clone();
+                    if let Some(cid) = close_tab_id {
+                        if let Some(obj) = desktop_payload.as_object_mut() {
+                            obj.insert("closedTabId".to_string(), json!(cid));
+                        }
+                    }
+                    let _ = app.emit("mobile-state-updated", &desktop_payload);
+                    write_json(out, "200 OK", &json!({ "ok": true, "state": merged }));
                 }
                 Err(e) => write_error(out, "500 Internal Server Error", &e),
             }
@@ -775,17 +1033,27 @@ fn handle_api(
             let approval_mode = v.get("approvalMode").and_then(|s| s.as_str()).map(str::to_string);
             let allowed_tools = v.get("allowedTools").and_then(|s| s.as_str()).map(str::to_string);
 
+            let run_id = next_run_id(&tab_id);
+            if harness == "agy" {
+                match adapters::agy_acp::spawn_acp_run(
+                    app.clone(),
+                    tab_id.clone(),
+                    run_id.clone(),
+                    model,
+                    project_path,
+                    prompt,
+                    session_id,
+                    approval_mode,
+                ) {
+                    Ok(()) => {
+                        write_json(out, "200 OK", &json!({ "runId": run_id }));
+                    }
+                    Err(e) => write_error(out, "500 Internal Server Error", &e),
+                }
+                return;
+            }
+
             let (args, stdin_line) = match harness.as_str() {
-                "agy" => (
-                    agy::build_run_args(
-                        &prompt,
-                        &model,
-                        session_id.as_deref(),
-                        approval_mode.as_deref(),
-                        allowed_tools.as_deref(),
-                    ),
-                    None,
-                ),
                 "claude" => (
                     claude::build_run_args(
                         &prompt,
@@ -802,7 +1070,6 @@ fn handle_api(
                 }
             };
 
-            let run_id = next_run_id(&tab_id);
             match adapters::spawn_stream_run(
                 app.clone(),
                 tab_id.clone(),
@@ -874,20 +1141,20 @@ fn handle_api(
             let decision = v.get("decision").and_then(|s| s.as_str()).unwrap_or("deny");
             let input = v.get("input").cloned().unwrap_or(json!({}));
 
-            let payload = match harness {
-                "claude" => claude::build_control_response(request_id, decision, &input),
-                "agy" => serde_json::to_string(&json!({
-                    "type": "permission_response",
-                    "request_id": request_id,
-                    "decision": if decision == "deny" { "deny" } else { "allow" }
-                }))
-                .unwrap_or_default(),
+            let res = match harness {
+                "claude" => {
+                    let payload = claude::build_control_response(request_id, decision, &input);
+                    app.state::<SubprocessManager>().send_stdin_line(tab_id, &payload)
+                }
+                "agy" => app
+                    .state::<SubprocessManager>()
+                    .respond_acp_permission(tab_id, request_id, decision),
                 other => {
                     write_error(out, "400 Bad Request", &format!("Unsupported harness '{}'", other));
                     return;
                 }
             };
-            match app.state::<SubprocessManager>().send_stdin_line(tab_id, &payload) {
+            match res {
                 Ok(()) => write_json(out, "200 OK", &json!({ "ok": true })),
                 Err(e) => write_error(out, "400 Bad Request", &e),
             }

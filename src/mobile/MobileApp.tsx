@@ -110,6 +110,35 @@ export default function MobileApp() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeRunIdByTab = useRef<Map<string, string>>(new Map());
+  const catchUpTimerRef = useRef<number | null>(null);
+
+  const applyAuthoritativeState = (incoming: PersistedState) => {
+    setState((prev) => {
+      if (!prev?.activeTabId) return incoming;
+      const keepLocalActive = incoming.tabs.some((t) => t.id === prev.activeTabId);
+      return keepLocalActive ? { ...incoming, activeTabId: prev.activeTabId } : incoming;
+    });
+  };
+
+  const syncFromDesktop = () => {
+    if (!token) return;
+    void mobileApi
+      .getState(token)
+      .then((loaded) => {
+        if (loaded) applyAuthoritativeState(loaded);
+      })
+      .catch(() => {});
+  };
+
+  const scheduleCatchUp = (delayMs = 600) => {
+    if (catchUpTimerRef.current !== null) {
+      window.clearTimeout(catchUpTimerRef.current);
+    }
+    catchUpTimerRef.current = window.setTimeout(() => {
+      catchUpTimerRef.current = null;
+      syncFromDesktop();
+    }, delayMs);
+  };
 
   const activeTab: TabSession | null = useMemo(() => {
     if (!state || state.tabs.length === 0) return null;
@@ -264,7 +293,13 @@ export default function MobileApp() {
           updatedAt: Date.now(),
         };
       });
-      return { ...prev, tabs };
+      const nextState = { ...prev, tabs };
+      stateRef.current = nextState;
+      if (event.type === "done" || event.type === "error") {
+        // Desktop is authoritative: catch up to its persisted state after the run finishes
+        scheduleCatchUp(600);
+      }
+      return nextState;
     });
   };
 
@@ -310,8 +345,17 @@ export default function MobileApp() {
         setLoading(false);
       });
 
+    let hasConnectedOnce = false;
     const unsub = subscribeMobileEvents(token, {
-      onStatusChange: setConnected,
+      onStatusChange: (isConnected) => {
+        setConnected(isConnected);
+        if (isConnected) {
+          if (hasConnectedOnce) {
+            syncFromDesktop();
+          }
+          hasConnectedOnce = true;
+        }
+      },
       onCliEvent: ({ tabId, runId, event }) => {
         const knownRun = activeRunIdByTab.current.get(tabId);
         if (knownRun && knownRun !== runId) return;
@@ -319,19 +363,28 @@ export default function MobileApp() {
         applyCliEvent(tabId, event);
       },
       onStateUpdated: (nextState) => {
-        setState((prev) => {
-          // Preserve in-flight streaming message if the desktop save was older
-          if (!prev) return nextState;
-          return nextState;
-        });
+        // Always catch up to desktop's authoritative state (keep local tab selection if still valid)
+        applyAuthoritativeState(nextState);
       },
       onThemeUpdated: (palette) => {
         applyPaletteToDocument(palette);
       },
     });
 
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        syncFromDesktop();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (catchUpTimerRef.current !== null) {
+        window.clearTimeout(catchUpTimerRef.current);
+        catchUpTimerRef.current = null;
+      }
       unsub();
     };
   }, [token]);
@@ -341,10 +394,40 @@ export default function MobileApp() {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [activeTab?.id, activeTab?.messages.length]);
 
-  const persistState = async (next: PersistedState) => {
+  // Register minimal service worker for installable PWA (requires HTTPS)
+  useEffect(() => {
+    if (
+      typeof window !== "undefined" &&
+      window.isSecureContext &&
+      "serviceWorker" in navigator
+    ) {
+      void navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+  }, []);
+
+  const persistState = async (
+    next: PersistedState,
+    opts?: { closeTabId?: string; preferLocalActive?: boolean }
+  ) => {
     setState(next);
     try {
-      await mobileApi.saveState(token, next);
+      const res = await mobileApi.saveState(token, next, {
+        closeTabId: opts?.closeTabId,
+      });
+      if (res?.state) {
+        const canonical = res.state;
+        setState((prev) => {
+          const desiredActive =
+            opts?.preferLocalActive && next.activeTabId
+              ? next.activeTabId
+              : prev?.activeTabId;
+          const keepActive =
+            desiredActive && canonical.tabs.some((t) => t.id === desiredActive);
+          return keepActive
+            ? { ...canonical, activeTabId: desiredActive }
+            : canonical;
+        });
+      }
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
@@ -371,7 +454,8 @@ export default function MobileApp() {
 
   const handleSelectTab = async (tabId: string) => {
     if (!state) return;
-    await persistState({ ...state, activeTabId: tabId });
+    // Tab selection on mobile is local so it doesn't hijack desktop's active tab
+    setState((prev) => (prev ? { ...prev, activeTabId: tabId } : prev));
   };
 
   const handleSend = async () => {
@@ -589,7 +673,7 @@ export default function MobileApp() {
       activeTabId: tab.id,
     };
     setSheet("none");
-    await persistState(next);
+    await persistState(next, { preferLocalActive: true });
   };
 
   const openHistorySheet = async () => {
@@ -649,12 +733,15 @@ export default function MobileApp() {
         contextLimit: HARNESS_CONTEXT_LIMITS[item.harness],
       };
       setSheet("none");
-      await persistState({
-        ...state,
-        projects,
-        tabs: [...state.tabs, tab],
-        activeTabId: tab.id,
-      });
+      await persistState(
+        {
+          ...state,
+          projects,
+          tabs: [...state.tabs, tab],
+          activeTabId: tab.id,
+        },
+        { preferLocalActive: true }
+      );
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
@@ -767,7 +854,10 @@ export default function MobileApp() {
       state.activeTabId === tabId
         ? remaining[0]?.id ?? null
         : state.activeTabId;
-    await persistState({ ...state, tabs: remaining, activeTabId: nextActiveId });
+    await persistState(
+      { ...state, tabs: remaining, activeTabId: nextActiveId },
+      { closeTabId: tabId, preferLocalActive: true }
+    );
   };
 
   const handleStopTab = async (tabId: string) => {

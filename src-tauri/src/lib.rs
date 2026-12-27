@@ -8,7 +8,7 @@ mod whisper;
 mod window_state;
 
 use adapters::{
-    agy, claude, detect_harnesses as detect_harnesses_impl,
+    agy, agy_acp, claude, detect_harnesses as detect_harnesses_impl,
     list_harness_models as list_harness_models_impl, run_quick_command, spawn_stream_run,
     HarnessStatus, ModelOption, RemoteControlManager, RemoteControlStatus, StartRunResult,
     SubprocessManager,
@@ -98,17 +98,22 @@ fn start_cli_run(
     approval_mode: Option<String>,
     allowed_tools: Option<String>,
 ) -> Result<StartRunResult, String> {
+    if harness == "agy" {
+        let run_id = next_run_id(&tab_id);
+        agy_acp::spawn_acp_run(
+            app,
+            tab_id,
+            run_id.clone(),
+            model,
+            project_path,
+            prompt,
+            session_id,
+            approval_mode,
+        )?;
+        return Ok(StartRunResult { run_id });
+    }
+
     let (args, initial_stdin_line) = match harness.as_str() {
-        "agy" => (
-            agy::build_run_args(
-                &prompt,
-                &model,
-                session_id.as_deref(),
-                approval_mode.as_deref(),
-                allowed_tools.as_deref(),
-            ),
-            None,
-        ),
         "claude" => (
             claude::build_run_args(
                 &prompt,
@@ -184,22 +189,17 @@ fn respond_permission(
     decision: String,
     input: serde_json::Value,
 ) -> Result<(), String> {
-    let payload = match harness.as_str() {
-        "claude" => claude::build_control_response(&request_id, &decision, &input),
-        "agy" => serde_json::to_string(&serde_json::json!({
-            "type": "permission_response",
-            "request_id": request_id,
-            "decision": if decision == "deny" { "deny" } else { "allow" }
-        }))
-        .unwrap_or_default(),
-        other => {
-            return Err(format!(
-                "Permission responses are not supported for '{}'.",
-                other
-            ))
+    match harness.as_str() {
+        "claude" => {
+            let payload = claude::build_control_response(&request_id, &decision, &input);
+            manager.send_stdin_line(&tab_id, &payload)
         }
-    };
-    manager.send_stdin_line(&tab_id, &payload)
+        "agy" => manager.respond_acp_permission(&tab_id, &request_id, &decision),
+        other => Err(format!(
+            "Permission responses are not supported for '{}'.",
+            other
+        )),
+    }
 }
 
 #[tauri::command]
