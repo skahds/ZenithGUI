@@ -47,6 +47,7 @@ struct ServerInner {
     error: Option<String>,
     stop_flag: Option<Arc<AtomicBool>>,
     active_theme: Option<Value>,
+    live_state: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -65,6 +66,7 @@ impl Default for MobileServerManager {
                 error: None,
                 stop_flag: None,
                 active_theme: None,
+                live_state: None,
             })),
             sse_clients: Arc::new(Mutex::new(Vec::new())),
         }
@@ -248,6 +250,23 @@ impl MobileServerManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .active_theme
+            .clone()
+    }
+
+    pub fn set_live_state(&self, state: Option<Value>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.live_state = state.clone();
+        drop(inner);
+        if let Some(ref val) = state {
+            self.broadcast_event("state-updated", val);
+        }
+    }
+
+    pub fn get_live_state(&self) -> Option<Value> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_state
             .clone()
     }
 
@@ -476,7 +495,9 @@ fn handle_sse(mut stream: TcpStream, manager: MobileServerManager) {
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                if stream.write_all(b"event: heartbeat\ndata: {}\n\n").is_err()
+                    || stream.flush().is_err()
+                {
                     break;
                 }
             }
@@ -963,17 +984,23 @@ fn handle_api(
         ("GET", "/api/theme") => {
             write_json(out, "200 OK", &json!({ "palette": manager.get_active_theme() }));
         }
-        ("GET", "/api/state") => match load_app_state(app.clone()) {
-            Ok(Some(raw)) => {
-                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                    write_json(out, "200 OK", &val);
-                } else {
-                    write_json(out, "200 OK", &Value::Null);
-                }
+        ("GET", "/api/state") => {
+            if let Some(live) = manager.get_live_state() {
+                write_json(out, "200 OK", &live);
+                return;
             }
-            Ok(None) => write_json(out, "200 OK", &Value::Null),
-            Err(e) => write_error(out, "500 Internal Server Error", &e),
-        },
+            match load_app_state(app.clone()) {
+                Ok(Some(raw)) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        write_json(out, "200 OK", &val);
+                    } else {
+                        write_json(out, "200 OK", &Value::Null);
+                    }
+                }
+                Ok(None) => write_json(out, "200 OK", &Value::Null),
+                Err(e) => write_error(out, "500 Internal Server Error", &e),
+            }
+        }
         ("POST", "/api/state") => {
             let Ok(raw) = std::str::from_utf8(body) else {
                 write_error(out, "400 Bad Request", "UTF-8 required");
@@ -989,10 +1016,12 @@ fn handle_api(
             let close_tab_id = query.get("closeTabId").map(String::as_str);
             let save_res: Result<Value, String> = {
                 let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
-                let current_val: Option<Value> = load_app_state_unlocked(app)
-                    .ok()
-                    .flatten()
-                    .and_then(|s| serde_json::from_str(&s).ok());
+                let current_val: Option<Value> = manager.get_live_state().or_else(|| {
+                    load_app_state_unlocked(app)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                });
                 let merged = match current_val {
                     Some(ref cur) => merge_mobile_state_with_desktop(cur, &parsed, close_tab_id),
                     None => parsed,

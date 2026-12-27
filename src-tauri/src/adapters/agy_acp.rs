@@ -201,6 +201,23 @@ fn extract_usage_patch(val: &Value) -> Option<UsagePatch> {
     })
 }
 
+fn has_explicit_context_used(val: &Value) -> bool {
+    let Some(u) = val
+        .get("_meta")
+        .and_then(|m| m.get("antigravity"))
+        .and_then(|a| a.get("turnUsage"))
+        .or_else(|| val.get("usage"))
+        .filter(|v| v.is_object())
+    else {
+        return false;
+    };
+    u.get("used")
+        .or_else(|| u.get("contextUsed"))
+        .or_else(|| u.get("context_used"))
+        .and_then(Value::as_u64)
+        .is_some()
+}
+
 fn rpc_error_message(val: &Value, fallback: &str) -> String {
     val.get("error")
         .and_then(|e| e.get("message"))
@@ -224,6 +241,7 @@ pub struct AcpParseState {
     pub tool_names: HashMap<String, String>,
     pub started_tools: HashMap<String, bool>,
     pub perm_counter: u64,
+    pub last_context_used: Option<u64>,
 }
 
 impl AcpParseState {
@@ -347,7 +365,12 @@ impl AcpParseState {
                 events
             }
             "usage_update" => extract_usage_patch(update)
-                .map(|stats| vec![NormalizedEvent::Usage { stats }])
+                .map(|stats| {
+                    if let Some(ctx) = stats.context_used {
+                        self.last_context_used = Some(ctx);
+                    }
+                    vec![NormalizedEvent::Usage { stats }]
+                })
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
@@ -912,7 +935,14 @@ pub fn spawn_acp_run(
                                 },
                             );
                         } else if let Some(res) = val.get("result") {
-                            if let Some(stats) = extract_usage_patch(res) {
+                            if let Some(mut stats) = extract_usage_patch(res) {
+                                // Preserve the live context window from usage_update if result
+                                // only provides cumulative totalTokens.
+                                if !has_explicit_context_used(res)
+                                    && parse_state.last_context_used.is_some()
+                                {
+                                    stats.context_used = parse_state.last_context_used;
+                                }
                                 emit_event(
                                     &app_clone,
                                     &tab_clone,
@@ -1096,5 +1126,36 @@ mod tests {
             Some("default")
         );
         assert_eq!(find_matching_mode_id(&session, Some("bypass")), None);
+    }
+
+    #[test]
+    fn tracks_latest_context_used_across_compaction() {
+        let mut state = AcpParseState::default();
+        let e1 = state.parse_session_update(&json!({
+            "sessionUpdate": "usage_update",
+            "usage": { "used": 240_000, "size": 500_000 }
+        }));
+        assert!(matches!(
+            e1.first(),
+            Some(NormalizedEvent::Usage { stats }) if stats.context_used == Some(240_000)
+        ));
+        assert_eq!(state.last_context_used, Some(240_000));
+
+        // After auto-compaction, usage_update drops to the smaller context size.
+        let e2 = state.parse_session_update(&json!({
+            "sessionUpdate": "usage_update",
+            "usage": { "used": 38_000, "size": 500_000 }
+        }));
+        assert!(matches!(
+            e2.first(),
+            Some(NormalizedEvent::Usage { stats }) if stats.context_used == Some(38_000)
+        ));
+        assert_eq!(state.last_context_used, Some(38_000));
+
+        let res_cumulative = json!({ "usage": { "totalTokens": 1_200_000 } });
+        assert!(!has_explicit_context_used(&res_cumulative));
+
+        let res_explicit = json!({ "usage": { "used": 41_000 } });
+        assert!(has_explicit_context_used(&res_explicit));
     }
 }

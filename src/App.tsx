@@ -7,6 +7,7 @@ import {
   HARNESS_META,
   type AgentDecoration,
   type ApprovalMode,
+  type ChatMessage,
   type ClosedTabRecord,
   type DraftAttachment,
   type FilePreviewTarget,
@@ -690,6 +691,7 @@ export function App() {
         if (!entry) return t;
         return {
           ...t,
+          updatedAt: Date.now(),
           messages: t.messages.map((m) => {
             if (m.id !== entry.messageId) return m;
             return {
@@ -787,7 +789,28 @@ export function App() {
   const lastSyncedMsgCountRef = useRef(0);
   const totalMsgCount = tabs.reduce((sum, t) => sum + t.messages.length, 0);
 
-  // Immediately sync when a new message is added on desktop while a run starts
+  // Immediately sync when a new message is added on desktop while a run starts,
+  // and push throttled live in-memory snapshots to mobile while streaming so
+  // reconnecting phones never lose COT (thinking) or mid-work replies.
+  const lastLiveSyncAtRef = useRef(0);
+  const liveSyncTimerRef = useRef<number | null>(null);
+  const latestStateRef = useRef<{
+    projects: Project[];
+    tabs: TabSession[];
+    activeTabId: string | null;
+    closedTabs: ClosedTabRecord[];
+    lastSelection: LastModelSelection | null;
+    lastApprovalMode: ApprovalMode | null;
+  } | null>(null);
+  latestStateRef.current = {
+    projects,
+    tabs,
+    activeTabId: activeTab?.id ?? null,
+    closedTabs,
+    lastSelection,
+    lastApprovalMode,
+  };
+
   useEffect(() => {
     if (!hydrated) return;
     if (skipNextSaveRef.current) {
@@ -796,6 +819,7 @@ export function App() {
     }
     if (anyTabRunning && totalMsgCount > lastSyncedMsgCountRef.current) {
       lastSyncedMsgCountRef.current = totalMsgCount;
+      lastLiveSyncAtRef.current = Date.now();
       void savePersistedState({
         version: 1,
         projects,
@@ -805,7 +829,31 @@ export function App() {
         lastSelection,
         lastApprovalMode,
       });
+    } else if (anyTabRunning && isTauriRuntime()) {
+      const pushLive = () => {
+        liveSyncTimerRef.current = null;
+        const snap = latestStateRef.current;
+        if (!snap) return;
+        lastLiveSyncAtRef.current = Date.now();
+        void invoke("sync_mobile_live_state", {
+          json: JSON.stringify({ version: 1, ...snap }),
+        }).catch(() => {});
+      };
+      const elapsed = Date.now() - lastLiveSyncAtRef.current;
+      if (elapsed >= 800) {
+        if (liveSyncTimerRef.current !== null) {
+          window.clearTimeout(liveSyncTimerRef.current);
+          liveSyncTimerRef.current = null;
+        }
+        pushLive();
+      } else if (liveSyncTimerRef.current === null) {
+        liveSyncTimerRef.current = window.setTimeout(pushLive, 800 - elapsed);
+      }
     } else if (!anyTabRunning) {
+      if (liveSyncTimerRef.current !== null) {
+        window.clearTimeout(liveSyncTimerRef.current);
+        liveSyncTimerRef.current = null;
+      }
       lastSyncedMsgCountRef.current = totalMsgCount;
     }
   }, [
@@ -819,6 +867,15 @@ export function App() {
     lastSelection,
     lastApprovalMode,
   ]);
+
+  useEffect(() => {
+    return () => {
+      if (liveSyncTimerRef.current !== null) {
+        window.clearTimeout(liveSyncTimerRef.current);
+        liveSyncTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!hydrated || anyTabRunning) return;
@@ -2382,6 +2439,155 @@ export function App() {
           });
           if (!changed) return tab;
           return { ...tab, allowedTools: nextAllowedTools, messages };
+        })
+      );
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    listen<{
+      tabId: string;
+      runId: string;
+      event: NormalizedEvent;
+    }>("cli-event", (ev) => {
+      const payload = ev.payload;
+      if (!payload?.tabId || !payload?.event) return;
+      // Skip runs started directly by this desktop window (already handled by runCliStream).
+      if (abortControllers.current.has(payload.tabId)) return;
+      const { tabId, event } = payload;
+
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== tabId) return tab;
+          const messages = [...tab.messages];
+          let usage = { ...tab.usage };
+          let status = tab.status;
+          let cliSessionId = tab.cliSessionId;
+
+          const ensureAssistantMsg = (): ChatMessage => {
+            const last = messages[messages.length - 1];
+            if (last && last.role === "assistant" && last.isStreaming) {
+              const cloned: ChatMessage = { ...last };
+              messages[messages.length - 1] = cloned;
+              return cloned;
+            }
+            const fresh: ChatMessage = {
+              id: makeId(),
+              role: "assistant",
+              content: "",
+              toolCalls: [],
+              isStreaming: true,
+              createdAt: Date.now(),
+            };
+            messages.push(fresh);
+            return fresh;
+          };
+
+          switch (event.type) {
+            case "init":
+              cliSessionId = event.sessionId;
+              status = tab.status === "compacting" ? "compacting" : "running";
+              break;
+            case "message_delta": {
+              const m = ensureAssistantMsg();
+              m.content += event.text;
+              break;
+            }
+            case "thinking_delta": {
+              const m = ensureAssistantMsg();
+              m.thinking = (m.thinking ?? "") + event.text;
+              break;
+            }
+            case "message_done": {
+              const m = ensureAssistantMsg();
+              if (event.text) m.content = event.text;
+              m.isStreaming = false;
+              break;
+            }
+            case "tool_use": {
+              const m = ensureAssistantMsg();
+              m.toolCalls = [
+                ...(m.toolCalls ?? []),
+                {
+                  id: event.id,
+                  name: event.name,
+                  input: event.input,
+                  status: "running",
+                },
+              ];
+              break;
+            }
+            case "tool_result": {
+              const m = ensureAssistantMsg();
+              m.toolCalls = (m.toolCalls ?? []).map((tc) =>
+                tc.id === event.id
+                  ? {
+                      ...tc,
+                      output: event.output,
+                      status: event.isError ? "error" : "done",
+                      isError: event.isError,
+                    }
+                  : tc
+              );
+              break;
+            }
+            case "permission_request": {
+              const m = ensureAssistantMsg();
+              const existing = m.permissionRequests ?? [];
+              if (!existing.some((p) => p.requestId === event.requestId)) {
+                m.permissionRequests = [
+                  ...existing,
+                  {
+                    requestId: event.requestId,
+                    toolName: event.toolName,
+                    input: event.input,
+                    reason: event.reason,
+                    status: "pending",
+                  },
+                ];
+              }
+              break;
+            }
+            case "usage":
+              usage = { ...usage, ...event.stats };
+              break;
+            case "error":
+              messages.push({
+                id: makeId(),
+                role: "assistant",
+                content: event.message,
+                createdAt: Date.now(),
+                isError: true,
+              });
+              status = "error";
+              break;
+            case "done": {
+              const last = messages[messages.length - 1];
+              if (last && last.role === "assistant" && last.isStreaming) {
+                messages[messages.length - 1] = { ...last, isStreaming: false };
+              }
+              if (status !== "error") status = "idle";
+              break;
+            }
+          }
+
+          return {
+            ...tab,
+            messages,
+            usage,
+            status,
+            cliSessionId,
+            updatedAt: Date.now(),
+          };
         })
       );
     })

@@ -470,7 +470,7 @@ pub(crate) fn save_app_state_unlocked(app: &AppHandle, json: &str) -> Result<(),
     }
     if let Some(ms) = app.try_state::<mobile_server::MobileServerManager>() {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(json) {
-            ms.broadcast_event("state-updated", &val);
+            ms.set_live_state(Some(val));
         }
     }
     Ok(())
@@ -951,6 +951,17 @@ fn sync_mobile_theme(
     ms.set_active_theme(palette);
 }
 
+#[tauri::command]
+fn sync_mobile_live_state(
+    ms: State<'_, mobile_server::MobileServerManager>,
+    json: String,
+) -> Result<(), String> {
+    let val = serde_json::from_str::<serde_json::Value>(&json)
+        .map_err(|e| format!("Invalid live state JSON: {}", e))?;
+    ms.set_live_state(Some(val));
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -983,6 +994,7 @@ pub fn run() {
             stop_mobile_server,
             regenerate_mobile_token,
             sync_mobile_theme,
+            sync_mobile_live_state,
             load_app_state,
             save_app_state,
             save_clipboard_attachment,

@@ -187,7 +187,23 @@ export default function MobileApp() {
       if (!localTab) return incTab;
 
       const isStreamingLocally = activeRunIdByTab.current.has(incTab.id);
-      if (isStreamingLocally) {
+      const isTabActive =
+        incTab.status === "running" ||
+        incTab.status === "compacting" ||
+        localTab.status === "running" ||
+        localTab.status === "compacting";
+
+      // If desktop explicitly finished a run, clear stale run tracking on mobile
+      if (
+        isStreamingLocally &&
+        incTab.status !== "running" &&
+        incTab.status !== "compacting"
+      ) {
+        activeRunIdByTab.current.delete(incTab.id);
+        assistantMsgIdByTab.current.delete(incTab.id);
+      }
+
+      if (isStreamingLocally || isTabActive) {
         const localLast = localTab.messages[localTab.messages.length - 1];
         const incLast = incTab.messages[incTab.messages.length - 1];
         const localAhead =
@@ -198,18 +214,44 @@ export default function MobileApp() {
               (localLast?.toolCalls?.length ?? 0) > (incLast?.toolCalls?.length ?? 0) ||
               (localLast?.permissionRequests?.length ?? 0) >
                 (incLast?.permissionRequests?.length ?? 0)));
-        if (localAhead) {
+        if (localAhead && (isStreamingLocally || localLast?.role === "assistant")) {
           const incResolved = collectResolvedPerms(incTab);
           const patched = applyResolvedPermsToTab(localTab, incResolved);
-          return incTab.allowedTools !== patched.allowedTools
+          // Merge fuller fields from incoming snapshot so neither side loses COT/reply
+          const mergedMessages = patched.messages.map((lm, i) => {
+            const im = incTab.messages[i];
+            if (!im || lm.id !== im.id && !(i === patched.messages.length - 1 && lm.role === "assistant" && im.role === "assistant")) {
+              return lm;
+            }
+            const thinking =
+              (im.thinking?.length ?? 0) > (lm.thinking?.length ?? 0)
+                ? im.thinking
+                : lm.thinking;
+            const content =
+              (im.content?.length ?? 0) > (lm.content?.length ?? 0)
+                ? im.content
+                : lm.content;
+            const toolCalls =
+              (im.toolCalls?.length ?? 0) > (lm.toolCalls?.length ?? 0)
+                ? im.toolCalls
+                : lm.toolCalls;
+            return { ...lm, thinking, content, toolCalls };
+          });
+          const mergedTab: TabSession = {
+            ...patched,
+            messages: mergedMessages,
+            status: incTab.status,
+            cliSessionId: incTab.cliSessionId ?? patched.cliSessionId,
+          };
+          return incTab.allowedTools !== mergedTab.allowedTools
             ? {
-                ...patched,
+                ...mergedTab,
                 allowedTools: mergeAllowedTools(
-                  patched.allowedTools,
+                  mergedTab.allowedTools,
                   incTab.allowedTools
                 ),
               }
-            : patched;
+            : mergedTab;
         }
       }
 
@@ -500,7 +542,15 @@ export default function MobileApp() {
       },
       onCliEvent: ({ tabId, runId, event }) => {
         const knownRun = activeRunIdByTab.current.get(tabId);
-        if (knownRun && knownRun !== runId) return;
+        if (knownRun && knownRun !== runId) {
+          if (event.type === "init") {
+            // A new run started (e.g., steered on desktop or previous done was missed)
+            activeRunIdByTab.current.set(tabId, runId);
+            assistantMsgIdByTab.current.delete(tabId);
+          } else {
+            return;
+          }
+        }
         activeRunIdByTab.current.set(tabId, runId);
         applyCliEvent(tabId, event);
       },
@@ -565,10 +615,16 @@ export default function MobileApp() {
     };
   }, [token]);
 
-  // Auto-scroll to latest message
+  // Auto-scroll to latest message (and as streaming COT/reply grows)
+  const lastMsg = activeTab?.messages[activeTab.messages.length - 1];
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [activeTab?.id, activeTab?.messages.length]);
+  }, [
+    activeTab?.id,
+    activeTab?.messages.length,
+    lastMsg?.content?.length,
+    lastMsg?.thinking?.length,
+  ]);
 
   // Register minimal service worker for installable PWA (requires HTTPS)
   useEffect(() => {

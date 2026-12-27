@@ -9,6 +9,8 @@ pub struct ClaudeParseState {
     pub saw_thinking_delta: bool,
     pub streamed_text: String,
     pub last_tool_names: std::collections::HashMap<String, String>,
+    pub last_context_used: Option<u64>,
+    pub saw_compact_boundary: bool,
 }
 
 impl ClaudeParseState {
@@ -21,6 +23,8 @@ impl ClaudeParseState {
             saw_thinking_delta: false,
             streamed_text: String::new(),
             last_tool_names: std::collections::HashMap::new(),
+            last_context_used: None,
+            saw_compact_boundary: false,
         }
     }
 }
@@ -301,7 +305,22 @@ pub fn parse_line(line: &str, state: &mut ClaudeParseState) -> Vec<NormalizedEve
     match ev_type {
         "system" => {
             let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
-            if subtype == "init" || !state.init_emitted {
+            if subtype == "compact_boundary" {
+                state.saw_compact_boundary = true;
+                let post_tokens = val
+                    .get("compact_metadata")
+                    .and_then(|m| m.get("post_tokens").or_else(|| m.get("postTokens")))
+                    .and_then(Value::as_u64);
+                state.last_context_used = post_tokens;
+                if let Some(post) = post_tokens {
+                    events.push(NormalizedEvent::Usage {
+                        stats: UsagePatch {
+                            context_used: Some(post),
+                            ..Default::default()
+                        },
+                    });
+                }
+            } else if subtype == "init" || !state.init_emitted {
                 if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
                     state.init_emitted = true;
                     events.push(NormalizedEvent::Init {
@@ -432,6 +451,9 @@ pub fn parse_line(line: &str, state: &mut ClaudeParseState) -> Vec<NormalizedEve
                 }
                 if let Some(usage) = msg.get("usage") {
                     if let Some(stats) = parse_usage_obj(usage, None) {
+                        if let Some(ctx) = stats.context_used {
+                            state.last_context_used = Some(ctx);
+                        }
                         events.push(NormalizedEvent::Usage { stats });
                     }
                 }
@@ -493,7 +515,14 @@ pub fn parse_line(line: &str, state: &mut ClaudeParseState) -> Vec<NormalizedEve
 
             let cost = val.get("total_cost_usd").and_then(Value::as_f64);
             if let Some(usage) = val.get("usage") {
-                if let Some(stats) = parse_usage_obj(usage, cost) {
+                if let Some(mut stats) = parse_usage_obj(usage, cost) {
+                    // `result.usage` is cumulative across all API calls/tool steps in the run,
+                    // whereas `state.last_context_used` tracks the latest step's active context window.
+                    if state.last_context_used.is_some() {
+                        stats.context_used = state.last_context_used;
+                    } else if state.saw_compact_boundary {
+                        stats.context_used = None;
+                    }
                     events.push(NormalizedEvent::Usage { stats });
                 }
             } else if cost.is_some() {
@@ -647,5 +676,80 @@ mod tests {
             extract_init_model(sample).as_deref(),
             Some("claude-gamma-2-0")
         );
+    }
+
+    #[test]
+    fn result_usage_does_not_overwrite_step_context_used() {
+        let mut st = ClaudeParseState::new("sonnet", "D:\\proj");
+        let e1 = parse_line(
+            r#"{"type":"assistant","message":{"content":[],"usage":{"input_tokens":100,"cache_read_input_tokens":180000,"cache_creation_input_tokens":2000,"output_tokens":500}}}"#,
+            &mut st,
+        );
+        assert!(e1.iter().any(|ev| matches!(ev, NormalizedEvent::Usage { stats } if stats.context_used == Some(182_600))));
+
+        // Final result.usage is cumulative across many tool steps (24M+), not the active window.
+        let e2 = parse_line(
+            r#"{"type":"result","is_error":false,"result":"Done","total_cost_usd":1.5,"usage":{"input_tokens":2000,"cache_read_input_tokens":24000000,"cache_creation_input_tokens":30000,"output_tokens":5000}}"#,
+            &mut st,
+        );
+        assert!(e2.iter().any(|ev| matches!(
+            ev,
+            NormalizedEvent::Usage { stats }
+                if stats.context_used == Some(182_600)
+                    && stats.input_tokens == Some(24_032_000)
+                    && stats.output_tokens == Some(5_000)
+                    && stats.cost_usd == Some(1.5)
+        )));
+    }
+
+    #[test]
+    fn handles_auto_compact_boundary_and_lower_context() {
+        let mut st = ClaudeParseState::new("sonnet", "D:\\proj");
+        let _ = parse_line(
+            r#"{"type":"assistant","message":{"content":[],"usage":{"input_tokens":1000,"cache_read_input_tokens":250000,"output_tokens":400}}}"#,
+            &mut st,
+        );
+        assert_eq!(st.last_context_used, Some(251_400));
+
+        // Auto-compact mid-run without post_tokens resets stale context tracking.
+        let cb = parse_line(
+            r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":251400}}"#,
+            &mut st,
+        );
+        assert!(cb.is_empty());
+        assert_eq!(st.last_context_used, None);
+
+        // Next assistant message after compaction reports the true smaller context window.
+        let after = parse_line(
+            r#"{"type":"assistant","message":{"content":[],"usage":{"input_tokens":200,"cache_read_input_tokens":32000,"output_tokens":300}}}"#,
+            &mut st,
+        );
+        assert!(after.iter().any(|ev| matches!(ev, NormalizedEvent::Usage { stats } if stats.context_used == Some(32_500))));
+
+        let res = parse_line(
+            r#"{"type":"result","is_error":false,"result":"OK","usage":{"input_tokens":5000,"cache_read_input_tokens":900000,"output_tokens":2000}}"#,
+            &mut st,
+        );
+        assert!(res.iter().any(|ev| matches!(ev, NormalizedEvent::Usage { stats } if stats.context_used == Some(32_500))));
+    }
+
+    #[test]
+    fn compact_boundary_with_post_tokens_and_no_followup_assistant() {
+        let mut st = ClaudeParseState::new("sonnet", "D:\\proj");
+        let _ = parse_line(
+            r#"{"type":"assistant","message":{"content":[],"usage":{"input_tokens":200000,"output_tokens":1000}}}"#,
+            &mut st,
+        );
+        let cb = parse_line(
+            r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":201000,"post_tokens":28000}}"#,
+            &mut st,
+        );
+        assert!(cb.iter().any(|ev| matches!(ev, NormalizedEvent::Usage { stats } if stats.context_used == Some(28_000))));
+
+        let res = parse_line(
+            r#"{"type":"result","is_error":false,"result":"Compacted","usage":{"input_tokens":200000,"output_tokens":1000}}"#,
+            &mut st,
+        );
+        assert!(res.iter().any(|ev| matches!(ev, NormalizedEvent::Usage { stats } if stats.context_used == Some(28_000))));
     }
 }

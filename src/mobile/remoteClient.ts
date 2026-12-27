@@ -296,50 +296,124 @@ export function subscribeMobileEvents(
     onStatusChange?: (connected: boolean) => void;
   }
 ): () => void {
-  const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+  let closed = false;
+  let es: EventSource | null = null;
+  let lastActivityAt = Date.now();
+  let reconnectTimer: number | null = null;
 
-  es.onopen = () => handlers.onStatusChange?.(true);
-  es.onerror = () => handlers.onStatusChange?.(false);
+  const markAlive = () => {
+    lastActivityAt = Date.now();
+  };
 
-  es.addEventListener("cli-event", (ev) => {
-    try {
-      const payload = JSON.parse((ev as MessageEvent).data) as MobileCliEventPayload;
-      handlers.onCliEvent(payload);
-    } catch {
-      // ignore malformed frames
+  const cleanupEs = () => {
+    if (es) {
+      es.close();
+      es = null;
     }
-  });
+  };
 
-  es.addEventListener("state-updated", (ev) => {
-    try {
-      const state = JSON.parse((ev as MessageEvent).data) as PersistedState;
-      handlers.onStateUpdated(state);
-    } catch {
-      // ignore malformed frames
+  const connect = () => {
+    if (closed) return;
+    cleanupEs();
+    markAlive();
+    const nextEs = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+    es = nextEs;
+
+    nextEs.onopen = () => {
+      markAlive();
+      handlers.onStatusChange?.(true);
+    };
+    nextEs.onerror = () => {
+      handlers.onStatusChange?.(false);
+    };
+
+    nextEs.addEventListener("heartbeat", markAlive);
+
+    nextEs.addEventListener("cli-event", (ev) => {
+      markAlive();
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as MobileCliEventPayload;
+        handlers.onCliEvent(payload);
+      } catch {
+        // ignore malformed frames
+      }
+    });
+
+    nextEs.addEventListener("state-updated", (ev) => {
+      markAlive();
+      try {
+        const state = JSON.parse((ev as MessageEvent).data) as PersistedState;
+        handlers.onStateUpdated(state);
+      } catch {
+        // ignore malformed frames
+      }
+    });
+
+    nextEs.addEventListener("permission-resolved", (ev) => {
+      markAlive();
+      try {
+        const payload = JSON.parse(
+          (ev as MessageEvent).data
+        ) as MobilePermissionResolvedPayload;
+        handlers.onPermissionResolved?.(payload);
+      } catch {
+        // ignore malformed frames
+      }
+    });
+
+    nextEs.addEventListener("theme-updated", (ev) => {
+      markAlive();
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as {
+          palette: ThemePalette | null;
+        };
+        handlers.onThemeUpdated(data.palette ?? null);
+      } catch {
+        // ignore malformed frames
+      }
+    });
+  };
+
+  const scheduleReconnect = () => {
+    if (closed) return;
+    handlers.onStatusChange?.(false);
+    cleanupEs();
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, 300);
+  };
+
+  // Detect stalled SSE connections after Wi-Fi <-> cellular switches.
+  const watchdog = window.setInterval(() => {
+    if (closed || document.visibilityState !== "visible") return;
+    if (Date.now() - lastActivityAt > 35_000) {
+      scheduleReconnect();
     }
-  });
+  }, 10_000);
 
-  es.addEventListener("permission-resolved", (ev) => {
-    try {
-      const payload = JSON.parse(
-        (ev as MessageEvent).data
-      ) as MobilePermissionResolvedPayload;
-      handlers.onPermissionResolved?.(payload);
-    } catch {
-      // ignore malformed frames
+  const onOnline = () => scheduleReconnect();
+  const onOffline = () => handlers.onStatusChange?.(false);
+  const onVisibility = () => {
+    if (document.visibilityState === "visible" && Date.now() - lastActivityAt > 20_000) {
+      scheduleReconnect();
     }
-  });
+  };
 
-  es.addEventListener("theme-updated", (ev) => {
-    try {
-      const data = JSON.parse((ev as MessageEvent).data) as {
-        palette: ThemePalette | null;
-      };
-      handlers.onThemeUpdated(data.palette ?? null);
-    } catch {
-      // ignore malformed frames
-    }
-  });
+  window.addEventListener("online", onOnline);
+  window.addEventListener("offline", onOffline);
+  document.addEventListener("visibilitychange", onVisibility);
 
-  return () => es.close();
+  connect();
+
+  return () => {
+    closed = true;
+    window.clearInterval(watchdog);
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    window.removeEventListener("online", onOnline);
+    window.removeEventListener("offline", onOffline);
+    document.removeEventListener("visibilitychange", onVisibility);
+    cleanupEs();
+  };
 }
