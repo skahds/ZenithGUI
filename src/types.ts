@@ -1,4 +1,4 @@
-export type HarnessKind = "mock" | "agy" | "claude" | "codex";
+export type HarnessKind = "mock" | "agy" | "claude" | "dsh" | "codex";
 
 export type ApprovalMode = "ask" | "plan" | "auto_edit" | "auto" | "bypass";
 
@@ -266,6 +266,13 @@ export const HARNESS_META: Record<
     available: true,
     note: "Local claude CLI (aliases always target latest model)",
   },
+  dsh: {
+    label: "DeepSeek Harness (dsh)",
+    shortLabel: "DeepSeek",
+    models: ["deepseek-v4-1-flash-1214"],
+    available: true,
+    note: "Local dsh CLI (headless JSON via Kenari AI / configured provider)",
+  },
   codex: {
     label: "Codex",
     shortLabel: "Codex",
@@ -279,6 +286,7 @@ export const HARNESS_CONTEXT_LIMITS: Record<HarnessKind, number> = {
   mock: 128000,
   agy: 500000,
   claude: 300000,
+  dsh: 1000000,
   codex: 200000,
 };
 

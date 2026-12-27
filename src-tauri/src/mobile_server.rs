@@ -1141,6 +1141,10 @@ fn handle_api(
                     ),
                     Some(claude::build_interactive_user_message(&prompt)),
                 ),
+                "dsh" => (
+                    adapters::dsh::build_run_args(session_id.as_deref(), approval_mode.as_deref()),
+                    Some(prompt.clone()),
+                ),
                 other => {
                     write_error(out, "400 Bad Request", &format!("Unsupported harness '{}'", other));
                     return;

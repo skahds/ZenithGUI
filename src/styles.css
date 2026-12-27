@@ -2163,6 +2163,9 @@ code {
 .model-picker-family.family-claude {
   color: #fbbf24;
 }
+.model-picker-family.family-dsh {
+  color: #2dd4bf;
+}
 .model-picker-family.family-codex {
   color: #a78bfa;
 }
@@ -2305,6 +2308,9 @@ code {
 }
 .model-picker-col-header.family-claude {
   color: #fbbf24;
+}
+.model-picker-col-header.family-dsh {
+  color: #2dd4bf;
 }
 .model-picker-col-header.family-codex {
   color: #a78bfa;

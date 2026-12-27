@@ -163,6 +163,7 @@ export const mobileApi = {
       sessionId?: string | null;
       approvalMode?: ApprovalMode;
       allowedTools?: string | null;
+      effort?: string | null;
     }
   ) =>
     apiFetch<{ runId: string }>("/api/runs/start", token, {

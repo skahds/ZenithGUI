@@ -26,6 +26,11 @@ import {
 } from "../store";
 import { renderFormattedText } from "../components/MarkdownRenderer";
 import {
+  formatEffortLabel,
+  groupModels,
+  pickBestVariant,
+} from "../modelUtils";
+import {
   captureTokenFromUrl,
   clearMobileToken,
   getMobileFileUrl,
@@ -102,6 +107,7 @@ export default function MobileApp() {
   const [showCustomPath, setShowCustomPath] = useState(false);
   const [newHarness, setNewHarness] = useState<HarnessKind>("agy");
   const [newModel, setNewModel] = useState("");
+  const [newEffort, setNewEffort] = useState("");
   const [newApprovalMode, setNewApprovalMode] = useState<ApprovalMode>(() =>
     getDefaultApprovalMode()
   );
@@ -235,7 +241,11 @@ export default function MobileApp() {
               (im.toolCalls?.length ?? 0) > (lm.toolCalls?.length ?? 0)
                 ? im.toolCalls
                 : lm.toolCalls;
-            return { ...lm, thinking, content, toolCalls };
+            const blocks =
+              (im.blocks?.length ?? 0) > (lm.blocks?.length ?? 0)
+                ? im.blocks
+                : lm.blocks;
+            return { ...lm, thinking, content, toolCalls, blocks };
           });
           const mergedTab: TabSession = {
             ...patched,
@@ -730,6 +740,7 @@ export default function MobileApp() {
         sessionId: activeTab.cliSessionId ?? null,
         approvalMode: activeTab.approvalMode,
         allowedTools: activeTab.allowedTools || null,
+        effort: activeTab.effort ?? null,
       });
       activeRunIdByTab.current.set(activeTab.id, res.runId);
     } catch (err) {
@@ -908,7 +919,18 @@ export default function MobileApp() {
       }
       setModelOptions(models);
       if (models.length > 0 && !newModel) {
-        setNewModel(models[0].id);
+        const grouped = groupModels(models);
+        const first = grouped[0];
+        if (first) {
+          const picked = pickBestVariant(first.variants, "medium");
+          setNewModel(picked.id);
+          if (picked.efforts && picked.efforts.length > 1) {
+            const med = picked.efforts.find((l) => l.toLowerCase() === "medium");
+            setNewEffort(med ?? picked.efforts[Math.floor(picked.efforts.length / 2)]);
+          } else {
+            setNewEffort("");
+          }
+        }
       }
     } catch {
       // ignore
@@ -920,10 +942,25 @@ export default function MobileApp() {
     try {
       const models = await mobileApi.getModels(token, h);
       setModelOptions(models);
-      setNewModel(models[0]?.id ?? HARNESS_META[h].models[0] ?? "");
+      const grouped = groupModels(models);
+      const first = grouped[0];
+      if (first) {
+        const picked = pickBestVariant(first.variants, "medium");
+        setNewModel(picked.id);
+        if (picked.efforts && picked.efforts.length > 1) {
+          const med = picked.efforts.find((l) => l.toLowerCase() === "medium");
+          setNewEffort(med ?? picked.efforts[Math.floor(picked.efforts.length / 2)]);
+        } else {
+          setNewEffort("");
+        }
+      } else {
+        setNewModel(HARNESS_META[h].models[0] ?? "");
+        setNewEffort("");
+      }
     } catch {
       setModelOptions([]);
       setNewModel(HARNESS_META[h].models[0] ?? "");
+      setNewEffort("");
     }
   };
 
@@ -948,6 +985,7 @@ export default function MobileApp() {
       project,
       harness: newHarness,
       model: newModel || HARNESS_META[newHarness].models[0] || "",
+      effort: activeNewExplicitEfforts ? newEffort || undefined : undefined,
       approvalMode: newApprovalMode,
       index: state.tabs.length,
     });
@@ -1191,6 +1229,67 @@ export default function MobileApp() {
     );
   }, [state?.projects, discoveredProjects, projectSearch]);
 
+  const effectiveNewModels = useMemo<ModelOption[]>(() => {
+    if (modelOptions.length > 0) return modelOptions;
+    return HARNESS_META[newHarness].models.map((id) => ({
+      id,
+      label: id,
+    }));
+  }, [modelOptions, newHarness]);
+
+  const groupedNewModels = useMemo(
+    () => groupModels(effectiveNewModels),
+    [effectiveNewModels]
+  );
+
+  const activeNewGroupInfo = useMemo(() => {
+    for (const g of groupedNewModels) {
+      const idx = g.variants.findIndex((v) => v.id === newModel);
+      if (idx !== -1) {
+        return {
+          group: g,
+          variantIndex: idx,
+          variant: g.variants[idx],
+        };
+      }
+    }
+    const first = groupedNewModels[0];
+    if (!first) return null;
+    return {
+      group: first,
+      variantIndex: 0,
+      variant: first.variants[0],
+    };
+  }, [groupedNewModels, newModel]);
+
+  const activeNewEffortVariants =
+    activeNewGroupInfo && activeNewGroupInfo.group.variants.length > 1
+      ? activeNewGroupInfo.group.variants
+      : null;
+
+  const activeNewExplicitEfforts =
+    !activeNewEffortVariants &&
+    activeNewGroupInfo?.variant.efforts &&
+    activeNewGroupInfo.variant.efforts.length > 1
+      ? activeNewGroupInfo.variant.efforts
+      : null;
+
+  const newExplicitEffortIndex = useMemo(() => {
+    if (!activeNewExplicitEfforts) return 0;
+    if (newEffort) {
+      const idx = activeNewExplicitEfforts.findIndex(
+        (lvl) => lvl.toLowerCase() === newEffort.toLowerCase()
+      );
+      if (idx !== -1) return idx;
+    }
+    const medIdx = activeNewExplicitEfforts.findIndex(
+      (lvl) => lvl.toLowerCase() === "medium"
+    );
+    return medIdx !== -1
+      ? medIdx
+      : Math.floor(activeNewExplicitEfforts.length / 2);
+  }, [activeNewExplicitEfforts, newEffort]);
+
   const contextUsed = activeTab?.usage.contextUsed ?? 0;
   const contextLimit =
     activeTab?.usage.contextLimit ??
@@ -1307,6 +1406,147 @@ export default function MobileApp() {
         ) : (
           activeTab.messages.map((msg) => {
             const imgs = extractImagePaths(msg.content);
+            const hasOrderedBlocks =
+              msg.role === "assistant" &&
+              Array.isArray(msg.blocks) &&
+              msg.blocks.length > 0;
+            const renderPermCard = (perm: NonNullable<ChatMessage["permissionRequests"]>[number]) => (
+              <div key={perm.requestId} className="m-perm-card">
+                <div>
+                  <strong>Permission needed:</strong> {perm.toolName}
+                </div>
+                {perm.reason && (
+                  <div style={{ color: "var(--text-secondary)" }}>{perm.reason}</div>
+                )}
+                {perm.status === "pending" ? (
+                  <div className="m-perm-actions">
+                    <button
+                      className="m-btn primary"
+                      onClick={() =>
+                        handlePermission(
+                          perm.requestId,
+                          "allow",
+                          perm.input,
+                          perm.toolName
+                        )
+                      }
+                    >
+                      Allow
+                    </button>
+                    <button
+                      className="m-btn"
+                      onClick={() =>
+                        handlePermission(
+                          perm.requestId,
+                          "always_allow",
+                          perm.input,
+                          perm.toolName
+                        )
+                      }
+                    >
+                      Always
+                    </button>
+                    <button
+                      className="m-btn danger"
+                      onClick={() =>
+                        handlePermission(
+                          perm.requestId,
+                          "deny",
+                          perm.input,
+                          perm.toolName
+                        )
+                      }
+                    >
+                      Deny
+                    </button>
+                  </div>
+                ) : (
+                  <div style={{ color: "var(--text-muted)" }}>
+                    Decision: {perm.status}
+                  </div>
+                )}
+              </div>
+            );
+
+            const renderOrderedBlocks = () => {
+              const blocks = msg.blocks ?? [];
+              const toolMap = new Map((msg.toolCalls ?? []).map((tc) => [tc.id, tc]));
+              const permMap = new Map(
+                (msg.permissionRequests ?? []).map((pr) => [pr.requestId, pr])
+              );
+              const nodes: React.ReactNode[] = [];
+              let i = 0;
+
+              while (i < blocks.length) {
+                const b = blocks[i];
+                if (b.type === "thinking") {
+                  nodes.push(
+                    <details className="m-thinking" key={`think-${i}`}>
+                      <summary>Thinking</summary>
+                      <pre>{b.text}</pre>
+                    </details>
+                  );
+                  i += 1;
+                } else if (b.type === "text") {
+                  if (b.text) {
+                    nodes.push(
+                      <div className="m-md" key={`text-${i}`}>
+                        {renderFormattedText(b.text)}
+                      </div>
+                    );
+                  }
+                  i += 1;
+                } else if (b.type === "tool_use") {
+                  const items: NonNullable<ChatMessage["toolCalls"]> = [];
+                  const startIdx = i;
+                  while (i < blocks.length && blocks[i].type === "tool_use") {
+                    const tb = blocks[i];
+                    if (tb.type === "tool_use") {
+                      const item = toolMap.get(tb.id);
+                      if (item) items.push(item);
+                    }
+                    i += 1;
+                  }
+                  if (items.length > 0) {
+                    nodes.push(
+                      <div className="m-tools" key={`tools-${startIdx}`}>
+                        {items.map((tc) => (
+                          <span
+                            key={tc.id}
+                            className={`m-tool-pill ${tc.isError ? "error" : ""}`}
+                          >
+                            {tc.name}
+                          </span>
+                        ))}
+                      </div>
+                    );
+                  }
+                } else if (b.type === "permission_request") {
+                  const startIdx = i;
+                  const items: NonNullable<ChatMessage["permissionRequests"]> = [];
+                  while (i < blocks.length && blocks[i].type === "permission_request") {
+                    const pb = blocks[i];
+                    if (pb.type === "permission_request") {
+                      const item = permMap.get(pb.requestId);
+                      if (item) items.push(item);
+                    }
+                    i += 1;
+                  }
+                  if (items.length > 0) {
+                    nodes.push(
+                      <div key={`perms-${startIdx}`} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        {items.map(renderPermCard)}
+                      </div>
+                    );
+                  }
+                } else {
+                  i += 1;
+                }
+              }
+
+              return nodes;
+            };
+
             return (
               <div
                 key={msg.id}
@@ -1317,109 +1557,78 @@ export default function MobileApp() {
                   {msg.isStreaming && <span style={{ color: "var(--warn)" }}>streaming…</span>}
                 </div>
 
-                {msg.thinking && (
-                  <details className="m-thinking">
-                    <summary>Thinking</summary>
-                    <pre>{msg.thinking}</pre>
-                  </details>
-                )}
-
-                {msg.content && (
-                  msg.role === "user" ? (
-                    <div className="m-msg-text">{msg.content}</div>
-                  ) : (
-                    <div className="m-md">{renderFormattedText(msg.content)}</div>
-                  )
-                )}
-
-                {imgs.length > 0 && (
-                  <div className="m-img-grid">
-                    {imgs.map((p) => {
-                      const url = getMobileFileUrl(p, token);
-                      return (
-                        <img
-                          key={p}
-                          src={url}
-                          alt={basename(p)}
-                          className="m-img-thumb"
-                          loading="lazy"
-                          onClick={() => setLightboxUrl(url)}
-                        />
-                      );
-                    })}
-                  </div>
-                )}
-
-                {msg.toolCalls && msg.toolCalls.length > 0 && (
-                  <div className="m-tools">
-                    {msg.toolCalls.map((tc) => (
-                      <span
-                        key={tc.id}
-                        className={`m-tool-pill ${tc.isError ? "error" : ""}`}
-                      >
-                        {tc.name}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {msg.permissionRequests?.map((perm) => (
-                  <div key={perm.requestId} className="m-perm-card">
-                    <div>
-                      <strong>Permission needed:</strong> {perm.toolName}
-                    </div>
-                    {perm.reason && (
-                      <div style={{ color: "var(--text-secondary)" }}>{perm.reason}</div>
-                    )}
-                    {perm.status === "pending" ? (
-                      <div className="m-perm-actions">
-                        <button
-                          className="m-btn primary"
-                          onClick={() =>
-                            handlePermission(
-                              perm.requestId,
-                              "allow",
-                              perm.input,
-                              perm.toolName
-                            )
-                          }
-                        >
-                          Allow
-                        </button>
-                        <button
-                          className="m-btn"
-                          onClick={() =>
-                            handlePermission(
-                              perm.requestId,
-                              "always_allow",
-                              perm.input,
-                              perm.toolName
-                            )
-                          }
-                        >
-                          Always
-                        </button>
-                        <button
-                          className="m-btn danger"
-                          onClick={() =>
-                            handlePermission(
-                              perm.requestId,
-                              "deny",
-                              perm.input,
-                              perm.toolName
-                            )
-                          }
-                        >
-                          Deny
-                        </button>
-                      </div>
-                    ) : (
-                      <div style={{ color: "var(--text-muted)" }}>
-                        Decision: {perm.status}
+                {hasOrderedBlocks ? (
+                  <>
+                    {renderOrderedBlocks()}
+                    {imgs.length > 0 && (
+                      <div className="m-img-grid">
+                        {imgs.map((p) => {
+                          const url = getMobileFileUrl(p, token);
+                          return (
+                            <img
+                              key={p}
+                              src={url}
+                              alt={basename(p)}
+                              className="m-img-thumb"
+                              loading="lazy"
+                              onClick={() => setLightboxUrl(url)}
+                            />
+                          );
+                        })}
                       </div>
                     )}
-                  </div>
-                ))}
+                  </>
+                ) : (
+                  <>
+                    {msg.thinking && (
+                      <details className="m-thinking">
+                        <summary>Thinking</summary>
+                        <pre>{msg.thinking}</pre>
+                      </details>
+                    )}
+
+                    {msg.content && (
+                      msg.role === "user" ? (
+                        <div className="m-msg-text">{msg.content}</div>
+                      ) : (
+                        <div className="m-md">{renderFormattedText(msg.content)}</div>
+                      )
+                    )}
+
+                    {imgs.length > 0 && (
+                      <div className="m-img-grid">
+                        {imgs.map((p) => {
+                          const url = getMobileFileUrl(p, token);
+                          return (
+                            <img
+                              key={p}
+                              src={url}
+                              alt={basename(p)}
+                              className="m-img-thumb"
+                              loading="lazy"
+                              onClick={() => setLightboxUrl(url)}
+                            />
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {msg.toolCalls && msg.toolCalls.length > 0 && (
+                      <div className="m-tools">
+                        {msg.toolCalls.map((tc) => (
+                          <span
+                            key={tc.id}
+                            className={`m-tool-pill ${tc.isError ? "error" : ""}`}
+                          >
+                            {tc.name}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {msg.permissionRequests?.map(renderPermCard)}
+                  </>
+                )}
               </div>
             );
           })
@@ -1669,14 +1878,18 @@ export default function MobileApp() {
               <div className="m-field">
                 <span>CLI Harness</span>
                 <div className="m-segmented">
-                  {(["agy", "claude"] as HarnessKind[]).map((h) => (
+                  {(["agy", "claude", "dsh"] as HarnessKind[]).map((h) => (
                     <button
                       key={h}
                       type="button"
                       className={`m-seg-btn ${newHarness === h ? "active" : ""}`}
                       onClick={() => void handleNewHarnessChange(h)}
                     >
-                      {h === "agy" ? "Antigravity (agy)" : "Claude Code"}
+                      {h === "agy"
+                        ? "Antigravity"
+                        : h === "claude"
+                          ? "Claude Code"
+                          : "DeepSeek"}
                     </button>
                   ))}
                 </div>
@@ -1684,35 +1897,109 @@ export default function MobileApp() {
 
               <div className="m-field">
                 <span>Model</span>
-                <div className="m-project-list">
-                  {(modelOptions.length > 0
-                    ? modelOptions
-                    : HARNESS_META[newHarness].models.map((id) => ({
-                        id,
-                        label: id,
-                        description: undefined,
-                      }))
-                  ).map((m) => {
-                    const selected = newModel === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={`m-project-item ${selected ? "selected" : ""}`}
-                        onClick={() => setNewModel(m.id)}
-                      >
-                        <div className="m-project-item-row">
-                          <span className="m-project-item-name">{m.label}</span>
-                          {selected && <span className="m-saved-pill">Selected</span>}
-                        </div>
-                        {m.label !== m.id && (
-                          <span className="m-project-item-path">{m.id}</span>
-                        )}
-                      </button>
+                <select
+                  className="m-select"
+                  value={activeNewGroupInfo?.group.key ?? ""}
+                  onChange={(e) => {
+                    const nextGroup = groupedNewModels.find(
+                      (g) => g.key === e.target.value
                     );
-                  })}
-                </div>
+                    if (!nextGroup) return;
+                    const preferredEffort =
+                      activeNewGroupInfo?.variant.effort ?? "medium";
+                    const picked = pickBestVariant(
+                      nextGroup.variants,
+                      preferredEffort
+                    );
+                    setNewModel(picked.id);
+                    if (picked.efforts && picked.efforts.length > 1) {
+                      const matched = newEffort
+                        ? picked.efforts.find(
+                            (l) => l.toLowerCase() === newEffort.toLowerCase()
+                          )
+                        : undefined;
+                      const med = picked.efforts.find(
+                        (l) => l.toLowerCase() === "medium"
+                      );
+                      setNewEffort(
+                        matched ??
+                          med ??
+                          picked.efforts[Math.floor(picked.efforts.length / 2)]
+                      );
+                    } else {
+                      setNewEffort("");
+                    }
+                  }}
+                >
+                  {groupedNewModels.map((grp) => (
+                    <option key={grp.key} value={grp.key}>
+                      {grp.baseLabel}
+                    </option>
+                  ))}
+                </select>
               </div>
+
+              {activeNewEffortVariants && (
+                <div className="m-field">
+                  <div className="m-effort-header">
+                    <span>Effort</span>
+                    <span className="m-effort-label">
+                      {activeNewEffortVariants[
+                        activeNewGroupInfo?.variantIndex ?? 0
+                      ]?.effortLabel ?? ""}
+                    </span>
+                  </div>
+                  <div className="m-effort-row">
+                    <input
+                      type="range"
+                      className="m-effort-slider"
+                      min={0}
+                      max={activeNewEffortVariants.length - 1}
+                      step={1}
+                      value={activeNewGroupInfo?.variantIndex ?? 0}
+                      aria-label="Effort level"
+                      onChange={(e) => {
+                        const nextVariant =
+                          activeNewEffortVariants[Number(e.target.value)];
+                        if (nextVariant) {
+                          setNewModel(nextVariant.id);
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {activeNewExplicitEfforts && (
+                <div className="m-field">
+                  <div className="m-effort-header">
+                    <span>Effort</span>
+                    <span className="m-effort-label">
+                      {formatEffortLabel(
+                        activeNewExplicitEfforts[newExplicitEffortIndex] ?? ""
+                      )}
+                    </span>
+                  </div>
+                  <div className="m-effort-row">
+                    <input
+                      type="range"
+                      className="m-effort-slider"
+                      min={0}
+                      max={activeNewExplicitEfforts.length - 1}
+                      step={1}
+                      value={newExplicitEffortIndex}
+                      aria-label="Effort level"
+                      onChange={(e) => {
+                        const nextEffort =
+                          activeNewExplicitEfforts[Number(e.target.value)];
+                        if (nextEffort) {
+                          setNewEffort(nextEffort);
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
 
               <div className="m-field">
                 <span>Permissions</span>

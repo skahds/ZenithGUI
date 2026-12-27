@@ -51,6 +51,12 @@ export async function detectHarnesses(): Promise<HarnessAvailability[]> {
         note: "Run inside Tauri desktop app to invoke claude",
       },
       {
+        harness: "dsh",
+        available: false,
+        path: null,
+        note: "Run inside Tauri desktop app to invoke dsh",
+      },
+      {
         harness: "codex",
         available: false,
         path: null,

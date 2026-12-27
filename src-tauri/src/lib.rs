@@ -8,7 +8,7 @@ mod whisper;
 mod window_state;
 
 use adapters::{
-    agy, agy_acp, claude, detect_harnesses as detect_harnesses_impl,
+    agy, agy_acp, claude, dsh, detect_harnesses as detect_harnesses_impl,
     list_harness_models as list_harness_models_impl, run_quick_command, spawn_stream_run,
     HarnessStatus, ModelOption, RemoteControlManager, RemoteControlStatus, StartRunResult,
     SubprocessManager,
@@ -132,6 +132,10 @@ fn start_cli_run(
                 effort.as_deref(),
             ),
             Some(claude::build_interactive_user_message(&prompt)),
+        ),
+        "dsh" => (
+            dsh::build_run_args(session_id.as_deref(), approval_mode.as_deref()),
+            Some(prompt.clone()),
         ),
         other => {
             return Err(format!(

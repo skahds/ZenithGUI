@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod agy_acp;
 pub mod claude;
+pub mod dsh;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -555,6 +556,12 @@ fn resolve_cli_uncached(binary: &str) -> Option<PathBuf> {
                     extra_dirs.push(PathBuf::from(appdata).join("npm"));
                 }
             }
+            "dsh" => {
+                extra_dirs.push(PathBuf::from(r"D:\tools\npm-global"));
+                if let Ok(appdata) = env::var("APPDATA") {
+                    extra_dirs.push(PathBuf::from(appdata).join("npm"));
+                }
+            }
             _ => {}
         }
     } else if let Ok(home) = env::var("HOME") {
@@ -626,6 +633,7 @@ pub fn kill_process_tree(pid: u32) {
 pub fn detect_harnesses() -> Vec<HarnessStatus> {
     let agy_path = resolve_cli("agy");
     let claude_path = resolve_cli("claude");
+    let dsh_path = resolve_cli("dsh");
     let codex_path = resolve_cli("codex");
 
     vec![
@@ -646,6 +654,12 @@ pub fn detect_harnesses() -> Vec<HarnessStatus> {
             available: claude_path.is_some(),
             path: claude_path.map(|p| p.to_string_lossy().to_string()),
             note: "Claude Code CLI (stream-json)".to_string(),
+        },
+        HarnessStatus {
+            harness: "dsh".to_string(),
+            available: dsh_path.is_some(),
+            path: dsh_path.map(|p| p.to_string_lossy().to_string()),
+            note: "DeepSeek Harness (headless JSON stream)".to_string(),
         },
         HarnessStatus {
             harness: "codex".to_string(),
@@ -698,13 +712,19 @@ pub fn spawn_stream_run(
         .spawn()
         .map_err(|e| format!("Failed to spawn '{}': {}", exe.display(), e))?;
 
-    let stdin_arc = child.stdin.take().map(|mut s| {
+    let stdin_arc = child.stdin.take().and_then(|mut s| {
         if let Some(ref line) = initial_stdin_line {
             let _ = s.write_all(line.as_bytes());
             let _ = s.write_all(b"\n");
             let _ = s.flush();
         }
-        Arc::new(Mutex::new(s))
+        // dsh reads its one-shot task from stdin (`-`) until EOF.
+        if harness == "dsh" {
+            drop(s);
+            None
+        } else {
+            Some(Arc::new(Mutex::new(s)))
+        }
     });
 
     let pid = child.id();
@@ -744,6 +764,7 @@ pub fn spawn_stream_run(
         let mut emitted_error = false;
         let mut agy_state = agy::AgyParseState::new(&model_clone, &cwd_str);
         let mut claude_state = claude::ClaudeParseState::new(&model_clone, &cwd_str);
+        let mut dsh_state = dsh::DshParseState::new(&model_clone, &cwd_str);
 
         if let Some(out_pipe) = stdout {
             let reader = BufReader::new(out_pipe);
@@ -761,6 +782,7 @@ pub fn spawn_stream_run(
                 let events = match harness_clone.as_str() {
                     "claude" => claude::parse_line(&line, &mut claude_state),
                     "agy" => agy::parse_line(&line, &mut agy_state),
+                    "dsh" => dsh::parse_line(&line, &mut dsh_state),
                     _ => vec![NormalizedEvent::Error {
                         message: format!("Unsupported CLI harness: {}", harness_clone),
                     }],

@@ -426,6 +426,12 @@ export function App() {
       path: null,
       note: HARNESS_META.claude.note,
     },
+    dsh: {
+      harness: "dsh",
+      available: HARNESS_META.dsh.available,
+      path: null,
+      note: HARNESS_META.dsh.note,
+    },
     codex: {
       harness: "codex",
       available: false,
@@ -2138,7 +2144,7 @@ export function App() {
     const cliPrompt = peerHeader ? `${peerHeader}\n\n${fullPrompt}` : fullPrompt;
 
     try {
-      if (tab.harness === "agy" || tab.harness === "claude") {
+      if (tab.harness === "agy" || tab.harness === "claude" || tab.harness === "dsh") {
         await runCliStream({
           tabId,
           project,
@@ -2295,6 +2301,7 @@ export function App() {
       const src = convertFileSrc(icon.path);
       if (id === "agy" || id === "gemini") map.agy = src;
       else if (id === "claude") map.claude = src;
+      else if (id === "dsh" || id === "deepseek") map.dsh = src;
       else if (id === "codex" || id === "gpt") map.codex = src;
     }
     return map;

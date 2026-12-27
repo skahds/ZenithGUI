@@ -105,6 +105,7 @@ export function createNewTab(options?: {
   project?: Project;
   harness?: HarnessKind;
   model?: string;
+  effort?: string;
   approvalMode?: ApprovalMode;
   allowedTools?: string;
   title?: string;
@@ -132,6 +133,7 @@ export function createNewTab(options?: {
     projectId: project ? project.id : null,
     harness,
     model,
+    ...(options?.effort ? { effort: options.effort } : {}),
     approvalMode: options?.approvalMode ?? getDefaultApprovalMode(),
     allowedTools: options?.allowedTools ?? "",
     decoration: {
