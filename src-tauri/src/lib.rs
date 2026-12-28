@@ -88,6 +88,7 @@ async fn get_harness_usage(harness: String) -> Result<String, String> {
                 "text".to_string(),
             ],
         ),
+        "codex" => adapters::codex::fetch_usage(),
         _ => Err(format!("Account usage summary is not exposed by '{}'.", harness)),
     })
     .await

@@ -200,3 +200,98 @@ export function parseClaudeQuota(raw: string | null): ClaudeQuotaParsed | null {
     summaryLines,
   };
 }
+
+export interface CodexQuotaWindow {
+  label: string;
+  windowLabel: string;
+  remaining: number;
+  resetAt: string | null;
+}
+
+export interface CodexQuotaParsed {
+  planType: string | null;
+  ordinaryUsageAllowed: boolean | null;
+  windows: CodexQuotaWindow[];
+  summaryLines: string[];
+}
+
+function formatCodexWindowLabel(
+  mins: number | null | undefined,
+  fallback: string
+): { short: string; full: string } {
+  if (!mins || !Number.isFinite(mins) || mins <= 0) {
+    return { short: fallback, full: fallback };
+  }
+  if (mins === 300) return { short: "5h", full: "5-hour window" };
+  if (mins === 10080) return { short: "wk", full: "Weekly window" };
+  if (mins % 1440 === 0) {
+    const d = mins / 1440;
+    return { short: `${d}d`, full: `${d}-day window` };
+  }
+  if (mins % 60 === 0) {
+    const h = mins / 60;
+    return { short: `${h}h`, full: `${h}-hour window` };
+  }
+  return { short: `${mins}m`, full: `${mins}-min window` };
+}
+
+export function parseCodexQuota(raw: string | null): CodexQuotaParsed | null {
+  if (!raw) return null;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+
+  const byId = parsed.rateLimitsByLimitId as
+    | Record<string, Record<string, unknown>>
+    | undefined;
+  const bucket =
+    byId?.codex ??
+    (parsed.rateLimits as Record<string, unknown> | undefined) ??
+    null;
+  if (!bucket || typeof bucket !== "object") return null;
+
+  const planType =
+    typeof bucket.planType === "string" && bucket.planType.trim()
+      ? bucket.planType.trim()
+      : null;
+  const ordinaryUsageAllowed =
+    typeof parsed.ordinaryUsageAllowed === "boolean"
+      ? parsed.ordinaryUsageAllowed
+      : null;
+
+  const windows: CodexQuotaWindow[] = [];
+  const summaryLines: string[] = [];
+
+  const entries: Array<[string, string]> = [
+    ["primary", "5h"],
+    ["secondary", "wk"],
+  ];
+  for (const [key, fallbackShort] of entries) {
+    const win = bucket[key] as Record<string, unknown> | null | undefined;
+    if (!win || typeof win !== "object") continue;
+    const used = Number(win.usedPercent);
+    if (!Number.isFinite(used)) continue;
+    const remaining = Math.max(0, Math.min(100, Math.round(100 - used)));
+    const mins =
+      typeof win.windowDurationMins === "number"
+        ? win.windowDurationMins
+        : null;
+    const { short, full } = formatCodexWindowLabel(mins, fallbackShort);
+    const resetAt =
+      typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt)
+        ? new Date(win.resetsAt * 1000).toISOString()
+        : null;
+    windows.push({ label: short, windowLabel: full, remaining, resetAt });
+    const resetNote = resetAt
+      ? ` (resets ${new Date(resetAt).toLocaleString()})`
+      : "";
+    summaryLines.push(`${full}: ${remaining}% remaining${resetNote}`);
+  }
+
+  if (windows.length === 0) return null;
+  return { planType, ordinaryUsageAllowed, windows, summaryLines };
+}

@@ -1253,6 +1253,12 @@ fn harness_models_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<ModelO
 }
 
 pub fn list_harness_models(harness: &str) -> Result<Vec<ModelOption>, String> {
+    // `codex::list_models()` caches by `models_cache.json` mtime, so bypass the
+    // 10-minute in-memory TTL to pick up auth/plan changes immediately.
+    if harness == "codex" {
+        return codex::list_models();
+    }
+
     if let Ok(guard) = harness_models_cache().lock() {
         if let Some((at, ref models)) = guard.get(harness) {
             if at.elapsed() < MODEL_LIST_CACHE_TTL {
@@ -1324,7 +1330,6 @@ pub fn list_harness_models(harness: &str) -> Result<Vec<ModelOption>, String> {
                 Ok(models)
             }
         }
-        "codex" => codex::list_models(),
         other => Err(format!(
             "Dynamic model listing is not supported by '{}'.",
             other

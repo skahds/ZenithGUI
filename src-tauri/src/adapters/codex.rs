@@ -1,11 +1,15 @@
-use super::{ModelOption, NormalizedEvent, UsagePatch};
+use super::{build_command, resolve_cli, ModelOption, NormalizedEvent, UsagePatch};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Prompt used when compacting/summarizing an active Codex session.
 pub const COMPACT_PROMPT: &str = "Provide a concise handoff summary of our progress so far: key decisions, files changed, current state, and remaining next steps. Do not modify any files.";
@@ -294,6 +298,118 @@ pub fn list_models() -> Result<Vec<ModelOption>, String> {
     } else {
         Ok(models)
     }
+}
+
+/// Query ChatGPT/Codex account rate limits via `codex app-server --stdio`.
+/// Uses safe subprocess argument arrays and does not touch credentials directly.
+pub fn fetch_usage() -> Result<String, String> {
+    let exe = resolve_cli("codex").ok_or_else(|| "CLI 'codex' not found.".to_string())?;
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let args = vec!["app-server".to_string(), "--stdio".to_string()];
+
+    let mut child = build_command(&exe, &args, &cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to start 'codex app-server': {}", e))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to open stdin for codex app-server.".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to open stdout for codex app-server.".to_string())?;
+
+    let (tx, rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": { "name": "zenithgui", "version": "0.1.0" },
+            "capabilities": {}
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    let send_err = (|| -> Result<(), String> {
+        writeln!(stdin, "{}", init_req).map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())
+    })();
+    if let Err(e) = send_err {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("Failed to initialize codex app-server: {}", e));
+    }
+
+    let mut result: Result<String, String> = Err("Timed out waiting for codex rate limits.".into());
+    let mut initialized_sent = false;
+
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(line) = rx.recv_timeout(remaining) else {
+            break;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let Some(id) = val.get("id").and_then(Value::as_i64) else {
+            continue;
+        };
+        if id == 1 && !initialized_sent {
+            if let Some(err) = val.get("error") {
+                result = Err(format!("codex initialize error: {}", err));
+                break;
+            }
+            let initialized = json!({ "jsonrpc": "2.0", "method": "initialized" });
+            let read_req = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "account/rateLimits/read",
+                "params": { "excludeResetCreditDetails": true }
+            });
+            let write_res = (|| -> Result<(), String> {
+                writeln!(stdin, "{}", initialized).map_err(|e| e.to_string())?;
+                writeln!(stdin, "{}", read_req).map_err(|e| e.to_string())?;
+                stdin.flush().map_err(|e| e.to_string())
+            })();
+            if let Err(e) = write_res {
+                result = Err(format!("Failed to request codex rate limits: {}", e));
+                break;
+            }
+            initialized_sent = true;
+        } else if id == 2 {
+            if let Some(err) = val.get("error") {
+                result = Err(format!("codex rateLimits error: {}", err));
+            } else if let Some(res) = val.get("result") {
+                result = Ok(res.to_string());
+            } else {
+                result = Err("codex rateLimits returned empty result.".into());
+            }
+            break;
+        }
+    }
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    result
 }
 
 fn value_to_output_string(v: &Value) -> String {

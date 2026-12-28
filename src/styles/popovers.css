@@ -69,6 +69,15 @@
   border-color: #fbbf24;
   background: rgba(251, 191, 36, 0.14);
 }
+.quota-chip.quota-codex {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(52, 211, 153, 0.08);
+}
+.quota-chip.quota-codex:hover:not(:disabled) {
+  border-color: #34d399;
+  background: rgba(52, 211, 153, 0.14);
+}
 .quota-chip.level-warn {
   color: var(--warn);
   border-color: rgba(251, 191, 36, 0.45);

@@ -329,17 +329,23 @@ export function App() {
   const {
     agyUsageLoading,
     claudeUsageLoading,
+    codexUsageLoading,
     refreshAgyQuota,
     refreshClaudeQuota,
+    refreshCodexQuota,
     geminiQuotaRows,
     headerQuotaLevel,
     quotaTooltip,
     claudeQuota,
     claudeQuotaLevel,
     claudeQuotaTooltip,
+    codexQuota,
+    codexQuotaLevel,
+    codexQuotaTooltip,
   } = useQuotaPolling({
     agyAvailable: Boolean(availability.agy?.available),
     claudeAvailable: Boolean(availability.claude?.available),
+    codexAvailable: Boolean(availability.codex?.available),
   });
 
   function refreshHarnessesAndModels() {
@@ -1733,6 +1739,8 @@ export function App() {
             refreshAgyQuota();
           } else if (tab.harness === "claude") {
             refreshClaudeQuota();
+          } else if (tab.harness === "codex") {
+            refreshCodexQuota();
           }
           if (nextQueued) {
             window.setTimeout(() => {
@@ -2036,6 +2044,11 @@ export function App() {
             claudeQuotaTooltip={claudeQuotaTooltip}
             claudeUsageLoading={claudeUsageLoading}
             onRefreshClaude={refreshClaudeQuota}
+            codexQuota={codexQuota}
+            codexQuotaLevel={codexQuotaLevel}
+            codexQuotaTooltip={codexQuotaTooltip}
+            codexUsageLoading={codexUsageLoading}
+            onRefreshCodex={refreshCodexQuota}
           />
           <div className="rc-header-wrap" ref={themeRef}>
             <button

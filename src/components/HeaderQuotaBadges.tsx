@@ -3,6 +3,7 @@ import {
   formatClaudeResetCountdown,
   formatResetCountdown,
   type ClaudeQuotaParsed,
+  type CodexQuotaParsed,
   type QuotaRow,
 } from "../utils/quota";
 
@@ -17,6 +18,11 @@ export interface HeaderQuotaBadgesProps {
   claudeQuotaTooltip: string;
   claudeUsageLoading: boolean;
   onRefreshClaude: () => void;
+  codexQuota: CodexQuotaParsed | null;
+  codexQuotaLevel: "ok" | "warn" | "danger";
+  codexQuotaTooltip: string;
+  codexUsageLoading: boolean;
+  onRefreshCodex: () => void;
 }
 
 export function HeaderQuotaBadges({
@@ -30,9 +36,15 @@ export function HeaderQuotaBadges({
   claudeQuotaTooltip,
   claudeUsageLoading,
   onRefreshClaude,
+  codexQuota,
+  codexQuotaLevel,
+  codexQuotaTooltip,
+  codexUsageLoading,
+  onRefreshCodex,
 }: HeaderQuotaBadgesProps) {
   const [quotaNowMs, setQuotaNowMs] = useState(() => Date.now());
-  const hasAnyQuota = geminiQuotaRows.length > 0 || claudeQuota !== null;
+  const hasAnyQuota =
+    geminiQuotaRows.length > 0 || claudeQuota !== null || codexQuota !== null;
 
   useEffect(() => {
     if (!hasAnyQuota) return;
@@ -107,6 +119,29 @@ export function HeaderQuotaBadges({
               {seg.reset && <span className="quota-reset">({seg.reset})</span>}
             </span>
           ))}
+        </button>
+      )}
+      {codexQuota && codexQuota.windows.length > 0 && (
+        <button
+          type="button"
+          className={`summary-chip quota-chip quota-codex level-${codexQuotaLevel}`}
+          title={codexQuotaTooltip}
+          disabled={codexUsageLoading}
+          onClick={onRefreshCodex}
+        >
+          <span>O</span>
+          {codexQuota.windows.map((win, idx) => {
+            const resetCountdown = formatResetCountdown(win.resetAt, quotaNowMs);
+            return (
+              <span key={win.windowLabel} className="quota-segment">
+                {idx > 0 && <span className="quota-sep">·</span>}
+                {win.label} {win.remaining}%
+                {resetCountdown && (
+                  <span className="quota-reset">({resetCountdown})</span>
+                )}
+              </span>
+            );
+          })}
         </button>
       )}
     </>
