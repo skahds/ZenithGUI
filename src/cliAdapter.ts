@@ -163,6 +163,15 @@ export async function cancelCliRun(tabId: string): Promise<void> {
   }
 }
 
+export async function closeCliTab(tabId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("close_cli_tab", { tabId });
+  } catch {
+    // ignore close failures when no warm subprocess exists
+  }
+}
+
 export async function saveClipboardAttachment(
   filename: string,
   dataBase64: string

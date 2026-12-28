@@ -1,10 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchHarnessAccountUsage } from "../cliAdapter";
-import {
-  formatClaudeResetCountdown,
-  parseAgyQuota,
-  parseClaudeQuota,
-} from "../utils/quota";
+import { parseAgyQuota, parseClaudeQuota } from "../utils/quota";
 
 export interface UseQuotaPollingOptions {
   agyAvailable: boolean;
@@ -15,7 +11,6 @@ export function useQuotaPolling({
   agyAvailable,
   claudeAvailable,
 }: UseQuotaPollingOptions) {
-  const [quotaNowMs, setQuotaNowMs] = useState(() => Date.now());
   const [agyUsageRaw, setAgyUsageRaw] = useState<string | null>(null);
   const [agyUsageLoading, setAgyUsageLoading] = useState(false);
   const [claudeUsageRaw, setClaudeUsageRaw] = useState<string | null>(null);
@@ -79,15 +74,6 @@ export function useQuotaPolling({
     };
   }, [claudeAvailable]);
 
-  useEffect(() => {
-    if (!agyUsageRaw && !claudeUsageRaw) return;
-    setQuotaNowMs(Date.now());
-    const timer = window.setInterval(() => {
-      if (!document.hidden) setQuotaNowMs(Date.now());
-    }, 30_000);
-    return () => window.clearInterval(timer);
-  }, [agyUsageRaw, claudeUsageRaw]);
-
   const agyQuotaRows = useMemo(() => parseAgyQuota(agyUsageRaw), [agyUsageRaw]);
   const geminiQuotaRows = useMemo(
     () => agyQuotaRows.filter((r) => r.family.toLowerCase().includes("gemini")),
@@ -122,30 +108,12 @@ export function useQuotaPolling({
     const minPct = Math.min(...vals);
     return minPct < 15 ? "danger" : minPct < 30 ? "warn" : "ok";
   }, [claudeQuota]);
-  const claudeQuotaSegments = useMemo(() => {
-    if (!claudeQuota) return [];
-    const segs: { label: string; reset: string | null }[] = [];
-    if (claudeQuota.sessionRemaining !== null) {
-      segs.push({
-        label: `5h ${claudeQuota.sessionRemaining}%`,
-        reset: formatClaudeResetCountdown(claudeQuota.sessionReset, quotaNowMs),
-      });
-    }
-    if (claudeQuota.weekRemaining !== null) {
-      segs.push({
-        label: `wk ${claudeQuota.weekRemaining}%`,
-        reset: formatClaudeResetCountdown(claudeQuota.weekReset, quotaNowMs),
-      });
-    }
-    return segs;
-  }, [claudeQuota, quotaNowMs]);
   const claudeQuotaTooltip = useMemo(() => {
     if (!claudeQuota) return "Click to refresh Claude quota";
     return `${claudeQuota.summaryLines.join("\n")}\n\nShown as % remaining. Auto-refreshes every 60s and after Claude runs. Click to refresh now.`;
   }, [claudeQuota]);
 
   return {
-    quotaNowMs,
     agyUsageLoading,
     claudeUsageLoading,
     refreshAgyQuota,
@@ -156,7 +124,6 @@ export function useQuotaPolling({
     quotaTooltip,
     claudeQuota,
     claudeQuotaLevel,
-    claudeQuotaSegments,
     claudeQuotaTooltip,
   };
 }

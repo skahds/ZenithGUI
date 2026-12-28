@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ChatMessage,
   HarnessKind,
@@ -87,7 +87,70 @@ function formatToolInput(input: Record<string, unknown> | undefined): string {
   }
 }
 
-function MobileToolGroup({ items }: { items: ToolCallItem[] }) {
+const MobileTextBlock = memo(function MobileTextBlock({
+  text,
+}: {
+  text: string;
+}) {
+  return <div className="m-md">{renderFormattedText(text)}</div>;
+});
+
+const MobileThinkingBlock = memo(function MobileThinkingBlock({
+  text,
+}: {
+  text: string;
+}) {
+  return (
+    <details className="m-thinking">
+      <summary>Thinking</summary>
+      <pre>{text}</pre>
+    </details>
+  );
+});
+
+const MobileToolDetail = memo(function MobileToolDetail({
+  tool,
+}: {
+  tool: ToolCallItem;
+}) {
+  const formattedInput = useMemo(() => formatToolInput(tool.input), [tool.input]);
+  const formattedOutput = useMemo(
+    () => (tool.output ? truncateText(tool.output, 2000) : ""),
+    [tool.output]
+  );
+
+  return (
+    <div className="m-tool-detail">
+      <div className="m-tool-detail-head">
+        <span>{tool.name}</span>
+        <span className="m-tool-detail-status">
+          {tool.isError ? "error" : tool.status}
+        </span>
+      </div>
+      {formattedInput && (
+        <div className="m-tool-detail-sec">
+          <div className="m-tool-detail-label">Input</div>
+          <pre>{formattedInput}</pre>
+        </div>
+      )}
+      {formattedOutput && (
+        <div className="m-tool-detail-sec">
+          <div className="m-tool-detail-label">Output</div>
+          <pre>{formattedOutput}</pre>
+        </div>
+      )}
+      {!formattedInput && !formattedOutput && (
+        <div className="m-tool-detail-empty">No input or output recorded.</div>
+      )}
+    </div>
+  );
+});
+
+const MobileToolGroup = memo(function MobileToolGroup({
+  items,
+}: {
+  items: ToolCallItem[];
+}) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const expanded = expandedId ? items.find((tc) => tc.id === expandedId) : null;
 
@@ -113,34 +176,10 @@ function MobileToolGroup({ items }: { items: ToolCallItem[] }) {
           );
         })}
       </div>
-      {expanded && (
-        <div className="m-tool-detail">
-          <div className="m-tool-detail-head">
-            <span>{expanded.name}</span>
-            <span className="m-tool-detail-status">
-              {expanded.isError ? "error" : expanded.status}
-            </span>
-          </div>
-          {formatToolInput(expanded.input) && (
-            <div className="m-tool-detail-sec">
-              <div className="m-tool-detail-label">Input</div>
-              <pre>{formatToolInput(expanded.input)}</pre>
-            </div>
-          )}
-          {expanded.output && (
-            <div className="m-tool-detail-sec">
-              <div className="m-tool-detail-label">Output</div>
-              <pre>{truncateText(expanded.output, 2000)}</pre>
-            </div>
-          )}
-          {!formatToolInput(expanded.input) && !expanded.output && (
-            <div className="m-tool-detail-empty">No input or output recorded.</div>
-          )}
-        </div>
-      )}
+      {expanded && <MobileToolDetail tool={expanded} />}
     </div>
   );
-}
+});
 
 interface MobileMessageItemProps {
   msg: ChatMessage;
@@ -234,20 +273,11 @@ const MobileMessageItem = memo(function MobileMessageItem({
     while (i < blocks.length) {
       const b = blocks[i];
       if (b.type === "thinking") {
-        nodes.push(
-          <details className="m-thinking" key={`think-${i}`}>
-            <summary>Thinking</summary>
-            <pre>{b.text}</pre>
-          </details>
-        );
+        nodes.push(<MobileThinkingBlock key={`think-${i}`} text={b.text} />);
         i += 1;
       } else if (b.type === "text") {
         if (b.text) {
-          nodes.push(
-            <div className="m-md" key={`text-${i}`}>
-              {renderFormattedText(b.text)}
-            </div>
-          );
+          nodes.push(<MobileTextBlock key={`text-${i}`} text={b.text} />);
         }
         i += 1;
       } else if (b.type === "tool_use") {
@@ -368,18 +398,13 @@ const MobileMessageItem = memo(function MobileMessageItem({
         </>
       ) : (
         <>
-          {msg.thinking && (
-            <details className="m-thinking">
-              <summary>Thinking</summary>
-              <pre>{msg.thinking}</pre>
-            </details>
-          )}
+          {msg.thinking && <MobileThinkingBlock text={msg.thinking} />}
 
           {msg.content &&
             (msg.role === "user" ? (
               <div className="m-msg-text">{msg.content}</div>
             ) : (
-              <div className="m-md">{renderFormattedText(msg.content)}</div>
+              <MobileTextBlock text={msg.content} />
             ))}
 
           {imgs.length > 0 && (

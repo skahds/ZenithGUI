@@ -6,6 +6,7 @@ import {
   type PastConversation,
   type Project,
   type TabSession,
+  type ToolCallItem,
 } from "../types";
 import { DecoratedAgentBadge, UiIcons } from "../icons";
 import { DecorationPicker } from "./DecorationPicker";
@@ -55,6 +56,23 @@ function estimateTokensFromChars(chars: number): number {
   return chars > 0 ? Math.max(1, Math.round(chars / 4)) : 0;
 }
 
+const toolInputLengthCache = new WeakMap<ToolCallItem, number>();
+
+function getToolInputCharLength(tc: ToolCallItem): number {
+  const cached = toolInputLengthCache.get(tc);
+  if (cached !== undefined) return cached;
+  let len = 0;
+  if (tc.input) {
+    try {
+      len = JSON.stringify(tc.input).length;
+    } catch {
+      len = 0;
+    }
+  }
+  toolInputLengthCache.set(tc, len);
+  return len;
+}
+
 function computeContextBreakdown(tab: TabSession): {
   segments: ContextSegment[];
   freeTokens: number;
@@ -84,13 +102,7 @@ function computeContextBreakdown(tab: TabSession): {
     }
     if (m.toolCalls) {
       for (const tc of m.toolCalls) {
-        if (tc.input) {
-          try {
-            toolsChars += JSON.stringify(tc.input).length;
-          } catch {
-            // ignore unserializable tool input
-          }
-        }
+        toolsChars += getToolInputCharLength(tc);
         if (tc.output) toolsChars += tc.output.length;
       }
     }
@@ -211,9 +223,13 @@ export const RightSidebar = memo(function RightSidebar({
     window.addEventListener("pointercancel", onUp);
   }
 
-  const totalTokens = tabs.reduce(
-    (sum, t) => sum + t.usage.inputTokens + t.usage.outputTokens,
-    0
+  const totalTokens = useMemo(
+    () =>
+      tabs.reduce(
+        (sum, t) => sum + t.usage.inputTokens + t.usage.outputTokens,
+        0
+      ),
+    [tabs]
   );
 
   const activeContextPct = activeTab
@@ -227,7 +243,7 @@ export const RightSidebar = memo(function RightSidebar({
 
   const contextBreakdown = useMemo(
     () => (activeTab ? computeContextBreakdown(activeTab) : { segments: [], freeTokens: 0 }),
-    [activeTab?.usage.contextUsed, activeTab?.usage.contextLimit, activeTab?.messages]
+    [activeTab?.id, activeTab?.usage.contextUsed, activeTab?.usage.contextLimit, activeTab?.messages]
   );
 
   return (

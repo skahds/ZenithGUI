@@ -8,14 +8,15 @@ pub mod opencode_acp;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 #[cfg(windows)]
@@ -427,17 +428,23 @@ impl SubprocessManager {
         cancelled: Arc<AtomicBool>,
         stdin: Option<Arc<Mutex<ChildStdin>>>,
     ) {
-        let mut guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
-            tab_id.to_string(),
-            RunningProcess {
-                run_id,
-                pid,
-                cancelled,
-                stdin,
-                acp_pending: None,
-            },
-        );
+        let displaced = {
+            let mut guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                tab_id.to_string(),
+                RunningProcess {
+                    run_id,
+                    pid,
+                    cancelled,
+                    stdin,
+                    acp_pending: None,
+                },
+            )
+        };
+        if let Some(old) = displaced {
+            old.cancelled.store(true, Ordering::SeqCst);
+            kill_process_tree(old.pid);
+        }
     }
 
     fn register_acp(
@@ -449,17 +456,23 @@ impl SubprocessManager {
         stdin: Option<Arc<Mutex<ChildStdin>>>,
         acp_pending: Arc<Mutex<HashMap<String, agy_acp::AcpPendingPermission>>>,
     ) {
-        let mut guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
-            tab_id.to_string(),
-            RunningProcess {
-                run_id,
-                pid,
-                cancelled,
-                stdin,
-                acp_pending: Some(acp_pending),
-            },
-        );
+        let displaced = {
+            let mut guard = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                tab_id.to_string(),
+                RunningProcess {
+                    run_id,
+                    pid,
+                    cancelled,
+                    stdin,
+                    acp_pending: Some(acp_pending),
+                },
+            )
+        };
+        if let Some(old) = displaced {
+            old.cancelled.store(true, Ordering::SeqCst);
+            kill_process_tree(old.pid);
+        }
     }
 
     fn unregister_if_match(&self, tab_id: &str, run_id: &str) {
@@ -470,23 +483,304 @@ impl SubprocessManager {
     }
 }
 
-pub fn emit_event(app: &AppHandle, tab_id: &str, run_id: &str, event: NormalizedEvent) {
+pub(crate) const MAX_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_STDERR_BYTES: usize = 16 * 1024;
+const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(30);
+const DELTA_FLUSH_MAX_BYTES: usize = 8 * 1024;
+const NEGATIVE_CLI_CACHE_TTL: Duration = Duration::from_secs(60);
+const MODEL_LIST_CACHE_TTL: Duration = Duration::from_secs(600);
+
+pub(crate) fn truncate_tool_output(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let notice_reserve = 96;
+    if max_bytes <= notice_reserve {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    }
+    let budget = max_bytes - notice_reserve;
+    let head_target = (budget * 3) / 5;
+    let tail_target = budget - head_target;
+
+    let mut head_end = head_target.min(s.len());
+    while head_end > 0 && !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len().saturating_sub(tail_target);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        return s;
+    }
+    let omitted = tail_start - head_end;
+    let mut out = String::with_capacity(head_end + (s.len() - tail_start) + notice_reserve);
+    out.push_str(&s[..head_end]);
+    out.push_str(&format!("\n\n...[truncated {} bytes]...\n\n", omitted));
+    out.push_str(&s[tail_start..]);
+    out
+}
+
+pub(crate) fn push_stderr_line(
+    buf: &mut VecDeque<String>,
+    total_bytes: &mut usize,
+    line: String,
+    max_bytes: usize,
+) {
+    if line.trim().is_empty() {
+        return;
+    }
+    let line = if line.len() > max_bytes {
+        let mut start = line.len() - max_bytes;
+        while start < line.len() && !line.is_char_boundary(start) {
+            start += 1;
+        }
+        line[start..].to_string()
+    } else {
+        line
+    };
+    *total_bytes += line.len() + 1;
+    buf.push_back(line);
+    while *total_bytes > max_bytes && buf.len() > 1 {
+        if let Some(removed) = buf.pop_front() {
+            *total_bytes = total_bytes.saturating_sub(removed.len() + 1);
+        }
+    }
+}
+
+pub(crate) fn drain_stderr_capped(err_pipe: impl std::io::Read) -> String {
+    let reader = BufReader::new(err_pipe);
+    let mut lines = VecDeque::new();
+    let mut total_bytes = 0usize;
+    for line in reader.lines().map_while(Result::ok) {
+        push_stderr_line(&mut lines, &mut total_bytes, line, MAX_STDERR_BYTES);
+    }
+    let mut out = String::with_capacity(total_bytes);
+    for (i, line) in lines.into_iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+#[derive(PartialEq, Eq)]
+enum DeltaKind {
+    Message,
+    Thinking,
+}
+
+struct BufferedDelta {
+    app: AppHandle,
+    tab_id: String,
+    run_id: String,
+    kind: DeltaKind,
+    text: String,
+    first_at: Instant,
+}
+
+struct DeltaBatcher {
+    pending: HashMap<(String, String), BufferedDelta>,
+    flusher_started: bool,
+}
+
+fn delta_batcher() -> &'static (Mutex<DeltaBatcher>, Condvar) {
+    static BATCHER: OnceLock<(Mutex<DeltaBatcher>, Condvar)> = OnceLock::new();
+    BATCHER.get_or_init(|| {
+        (
+            Mutex::new(DeltaBatcher {
+                pending: HashMap::new(),
+                flusher_started: false,
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+fn spawn_delta_flusher() {
+    thread::spawn(|| {
+        let (lock, cvar) = delta_batcher();
+        loop {
+            let mut ready = Vec::new();
+            {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.pending.is_empty() {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                let now = Instant::now();
+                let earliest = guard
+                    .pending
+                    .values()
+                    .map(|b| b.first_at + DELTA_FLUSH_INTERVAL)
+                    .min();
+                if let Some(deadline) = earliest {
+                    if deadline > now {
+                        let wait_dur = deadline - now;
+                        let (g, _) = cvar
+                            .wait_timeout(guard, wait_dur)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+                    }
+                }
+                let now = Instant::now();
+                let expired_keys: Vec<(String, String)> = guard
+                    .pending
+                    .iter()
+                    .filter(|(_, b)| now.duration_since(b.first_at) >= DELTA_FLUSH_INTERVAL)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in expired_keys {
+                    if let Some(entry) = guard.pending.remove(&k) {
+                        ready.push(entry);
+                    }
+                }
+            }
+            for entry in ready {
+                flush_buffered_delta(entry);
+            }
+        }
+    });
+}
+
+fn flush_buffered_delta(entry: BufferedDelta) {
+    if entry.text.is_empty() {
+        return;
+    }
+    let event = match entry.kind {
+        DeltaKind::Message => NormalizedEvent::MessageDelta { text: entry.text },
+        DeltaKind::Thinking => NormalizedEvent::ThinkingDelta { text: entry.text },
+    };
+    emit_event_immediate(&entry.app, &entry.tab_id, &entry.run_id, event);
+}
+
+fn emit_event_immediate(app: &AppHandle, tab_id: &str, run_id: &str, mut event: NormalizedEvent) {
     use tauri::Manager;
+    if let NormalizedEvent::ToolResult { ref mut output, .. } = event {
+        if output.len() > MAX_TOOL_OUTPUT_BYTES {
+            let owned = std::mem::take(output);
+            *output = truncate_tool_output(owned, MAX_TOOL_OUTPUT_BYTES);
+        }
+    }
     let payload = CliEventPayload {
         tab_id: tab_id.to_string(),
         run_id: run_id.to_string(),
         event,
     };
-    if let Ok(val) = serde_json::to_value(&payload) {
-        if let Some(ms) = app.try_state::<crate::mobile_server::MobileServerManager>() {
-            ms.broadcast_event("cli-event", &val);
+    if let Some(ms) = app.try_state::<crate::mobile_server::MobileServerManager>() {
+        if ms.has_sse_clients() {
+            if let Ok(json_str) = serde_json::to_string(&payload) {
+                ms.broadcast_raw_event("cli-event", &json_str);
+            }
         }
     }
     let _ = app.emit("cli-event", payload);
 }
 
+pub fn emit_event(app: &AppHandle, tab_id: &str, run_id: &str, event: NormalizedEvent) {
+    let (kind, text) = match event {
+        NormalizedEvent::MessageDelta { text } => (DeltaKind::Message, text),
+        NormalizedEvent::ThinkingDelta { text } => (DeltaKind::Thinking, text),
+        other => {
+            // Preserve strict per-(tab_id, run_id) ordering by flushing any buffered delta first.
+            let pending = {
+                let (lock, _) = delta_batcher();
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.pending.is_empty() {
+                    None
+                } else {
+                    guard.pending.remove(&(tab_id.to_string(), run_id.to_string()))
+                }
+            };
+            if let Some(entry) = pending {
+                flush_buffered_delta(entry);
+            }
+            emit_event_immediate(app, tab_id, run_id, other);
+            return;
+        }
+    };
+
+    if text.is_empty() {
+        return;
+    }
+
+    let key = (tab_id.to_string(), run_id.to_string());
+    let mut to_flush: Vec<BufferedDelta> = Vec::new();
+    let mut should_notify = false;
+    let mut should_spawn = false;
+
+    {
+        let (lock, _) = delta_batcher();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handled_existing = false;
+        if let Some(existing) = guard.pending.get_mut(&key) {
+            if existing.kind == kind {
+                handled_existing = true;
+                existing.text.push_str(&text);
+                if existing.text.len() >= DELTA_FLUSH_MAX_BYTES {
+                    if let Some(entry) = guard.pending.remove(&key) {
+                        to_flush.push(entry);
+                    }
+                }
+            }
+        }
+        if !handled_existing {
+            if let Some(prev) = guard.pending.remove(&key) {
+                to_flush.push(prev);
+            }
+            if text.len() >= DELTA_FLUSH_MAX_BYTES {
+                to_flush.push(BufferedDelta {
+                    app: app.clone(),
+                    tab_id: key.0,
+                    run_id: key.1,
+                    kind,
+                    text,
+                    first_at: Instant::now(),
+                });
+            } else {
+                guard.pending.insert(
+                    key,
+                    BufferedDelta {
+                        app: app.clone(),
+                        tab_id: tab_id.to_string(),
+                        run_id: run_id.to_string(),
+                        kind,
+                        text,
+                        first_at: Instant::now(),
+                    },
+                );
+                should_notify = true;
+                if !guard.flusher_started {
+                    guard.flusher_started = true;
+                    should_spawn = true;
+                }
+            }
+        }
+    }
+
+    if should_spawn {
+        spawn_delta_flusher();
+    }
+    if should_notify {
+        let (_, cvar) = delta_batcher();
+        cvar.notify_one();
+    }
+    for entry in to_flush {
+        flush_buffered_delta(entry);
+    }
+}
+
 fn cli_path_cache() -> &'static Mutex<HashMap<String, PathBuf>> {
     static CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cli_miss_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -498,12 +792,24 @@ pub fn resolve_cli(binary: &str) -> Option<PathBuf> {
             }
         }
     }
+    if let Ok(guard) = cli_miss_cache().lock() {
+        if let Some(missed_at) = guard.get(binary) {
+            if missed_at.elapsed() < NEGATIVE_CLI_CACHE_TTL {
+                return None;
+            }
+        }
+    }
 
     let found = resolve_cli_uncached(binary);
     if let Some(ref path) = found {
         if let Ok(mut guard) = cli_path_cache().lock() {
             guard.insert(binary.to_string(), path.clone());
         }
+        if let Ok(mut guard) = cli_miss_cache().lock() {
+            guard.remove(binary);
+        }
+    } else if let Ok(mut guard) = cli_miss_cache().lock() {
+        guard.insert(binary.to_string(), Instant::now());
     }
     found
 }
@@ -823,19 +1129,7 @@ pub fn spawn_stream_run(
     thread::spawn(move || {
         // Collect stderr in parallel so the child never deadlocks on a full pipe.
         let stderr_handle = stderr.map(|err_pipe| {
-            thread::spawn(move || {
-                let reader = BufReader::new(err_pipe);
-                let mut lines = Vec::new();
-                for line in reader.lines().map_while(Result::ok) {
-                    if !line.trim().is_empty() {
-                        lines.push(line);
-                    }
-                    if lines.len() > 200 {
-                        lines.remove(0);
-                    }
-                }
-                lines.join("\n")
-            })
+            thread::spawn(move || drain_stderr_capped(err_pipe))
         });
 
         let mut emitted_init = false;
@@ -953,8 +1247,21 @@ pub fn run_quick_command(binary: &str, args: &[String]) -> Result<String, String
     run_quick_command_in_dir(binary, args, &cwd)
 }
 
+fn harness_models_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<ModelOption>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<ModelOption>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn list_harness_models(harness: &str) -> Result<Vec<ModelOption>, String> {
-    match harness {
+    if let Ok(guard) = harness_models_cache().lock() {
+        if let Some((at, ref models)) = guard.get(harness) {
+            if at.elapsed() < MODEL_LIST_CACHE_TTL {
+                return Ok(models.clone());
+            }
+        }
+    }
+
+    let result = match harness {
         "agy" => {
             let output = run_quick_command("agy", &["models".to_string()])?;
             let models = agy::parse_models_output(&output);
@@ -1022,7 +1329,15 @@ pub fn list_harness_models(harness: &str) -> Result<Vec<ModelOption>, String> {
             "Dynamic model listing is not supported by '{}'.",
             other
         )),
+    };
+
+    if let Ok(ref models) = result {
+        if let Ok(mut guard) = harness_models_cache().lock() {
+            guard.insert(harness.to_string(), (Instant::now(), models.clone()));
+        }
     }
+
+    result
 }
 
 #[cfg(test)]

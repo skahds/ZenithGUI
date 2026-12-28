@@ -171,8 +171,7 @@ pub fn parse_line(line: &str, state: &mut DshParseState) -> Vec<NormalizedEvent>
                 .to_string();
             let name = state
                 .last_tool_names
-                .get(&id)
-                .cloned()
+                .remove(&id)
                 .unwrap_or_else(|| "tool".to_string());
             let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
             let is_error = status == "error" || val.get("error").is_some();

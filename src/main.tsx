@@ -1,6 +1,5 @@
 import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
-import "./styles.css";
 import { isMobileMode } from "./mobile/remoteClient";
 
 const DesktopApp = lazy(() => import("./App"));

@@ -43,6 +43,40 @@ function extractToolCommand(input: Record<string, unknown>): string | null {
   return null;
 }
 
+function formatToolArgPreview(input: Record<string, unknown>): string {
+  const MAX_TOTAL = 160;
+  const MAX_VAL = 80;
+  const parts: string[] = [];
+  let totalLen = 0;
+
+  for (const [k, v] of Object.entries(input)) {
+    let strVal: string;
+    if (typeof v === "string") {
+      strVal = v.length > MAX_VAL ? `${v.slice(0, MAX_VAL)}…` : v;
+    } else if (v === null || typeof v !== "object") {
+      const s = String(v);
+      strVal = s.length > MAX_VAL ? `${s.slice(0, MAX_VAL)}…` : s;
+    } else {
+      strVal = Array.isArray(v) ? `[${v.length}]` : "{…}";
+    }
+    const part = `${k}=${strVal}`;
+    const sepLen = parts.length > 0 ? 3 : 0;
+    if (parts.length > 0 && totalLen + sepLen + part.length > MAX_TOTAL) {
+      const remaining = MAX_TOTAL - totalLen - sepLen;
+      parts.push(remaining > 4 ? `${part.slice(0, remaining)}…` : "…");
+      break;
+    }
+    if (parts.length === 0 && part.length > MAX_TOTAL) {
+      parts.push(`${part.slice(0, MAX_TOTAL)}…`);
+      break;
+    }
+    parts.push(part);
+    totalLen += sepLen + part.length;
+  }
+
+  return parts.join(" · ");
+}
+
 const ToolCallCard = memo(function ToolCallCard({
   item,
   onOpenFile,
@@ -53,6 +87,11 @@ const ToolCallCard = memo(function ToolCallCard({
   const [open, setOpen] = useState(false);
   const filePath = extractToolFilePath(item.input);
   const command = extractToolCommand(item.input);
+  const argPreview = useMemo(() => formatToolArgPreview(item.input), [item.input]);
+  const formattedInput = useMemo(
+    () => (open ? JSON.stringify(item.input, null, 2) : null),
+    [open, item.input]
+  );
 
   return (
     <div className={`tool-card status-${item.status}`}>
@@ -64,11 +103,7 @@ const ToolCallCard = memo(function ToolCallCard({
         >
           <span className={`tool-status-dot ${item.status}`} />
           <span className="tool-name">{item.name}</span>
-          <span className="tool-arg-preview">
-            {Object.entries(item.input)
-              .map(([k, v]) => `${k}=${String(v)}`)
-              .join(" · ")}
-          </span>
+          <span className="tool-arg-preview">{argPreview}</span>
           <span className={`tool-chevron ${open ? "open" : ""}`}>
             <UiIcons.ChevronDown />
           </span>
@@ -86,28 +121,30 @@ const ToolCallCard = memo(function ToolCallCard({
         )}
       </div>
       <div className={`collapsible ${open ? "is-open" : ""}`}>
-        <div className="collapsible-inner">
-          <div className="tool-card-body">
-            <div className="tool-section-row">
-              <div className="tool-section-label">Input</div>
-              {command && (
-                <CopyButton
-                  text={command}
-                  label="Copy cmd"
-                  copiedLabel="Copied"
-                  title="Copy command"
-                />
+        {open && (
+          <div className="collapsible-inner">
+            <div className="tool-card-body">
+              <div className="tool-section-row">
+                <div className="tool-section-label">Input</div>
+                {command && (
+                  <CopyButton
+                    text={command}
+                    label="Copy cmd"
+                    copiedLabel="Copied"
+                    title="Copy command"
+                  />
+                )}
+              </div>
+              <pre>{formattedInput}</pre>
+              {item.output !== undefined && (
+                <>
+                  <div className="tool-section-label">Output</div>
+                  <pre>{item.output}</pre>
+                </>
               )}
             </div>
-            <pre>{JSON.stringify(item.input, null, 2)}</pre>
-            {item.output !== undefined && (
-              <>
-                <div className="tool-section-label">Output</div>
-                <pre>{item.output}</pre>
-              </>
-            )}
           </div>
-        </div>
+        )}
       </div>
     </div>
   );
@@ -139,9 +176,11 @@ const ThinkingCard = memo(function ThinkingCard({
         </span>
       </button>
       <div className={`collapsible ${open ? "is-open" : ""}`}>
-        <div className="collapsible-inner">
-          <div className="thinking-card-body">{text}</div>
-        </div>
+        {open && (
+          <div className="collapsible-inner">
+            <div className="thinking-card-body">{text}</div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -179,6 +218,10 @@ const PermissionCard = memo(function PermissionCard({
   );
   const isPending = item.status === "pending";
   const hasInput = Object.keys(item.input).length > 0;
+  const formattedInput = useMemo(
+    () => (showDetails ? JSON.stringify(item.input, null, 2) : null),
+    [showDetails, item.input]
+  );
   const statusLabel =
     item.status === "always_allowed"
       ? "Always allowed"
@@ -239,9 +282,11 @@ const PermissionCard = memo(function PermissionCard({
             <span>{showDetails ? "Hide parameters" : "View parameters"}</span>
           </button>
           <div className={`collapsible ${showDetails ? "is-open" : ""}`}>
-            <div className="collapsible-inner">
-              <pre className="perm-input">{JSON.stringify(item.input, null, 2)}</pre>
-            </div>
+            {showDetails && (
+              <div className="collapsible-inner">
+                <pre className="perm-input">{formattedInput}</pre>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -410,12 +455,16 @@ const MessageBubble = memo(function MessageBubble({
     () => (message.role === "user" ? parseUserMessageContent(message.content) : null),
     [message.role, message.content]
   );
+  const hasOrderedBlocks =
+    message.role === "assistant" &&
+    Array.isArray(message.blocks) &&
+    message.blocks.length > 0;
+  const shouldFormatContent =
+    Boolean(message.content) &&
+    (message.role === "system" || (message.role !== "user" && !hasOrderedBlocks));
   const formattedContent = useMemo(
-    () =>
-      message.role !== "user" && message.content
-        ? renderFormattedText(message.content, onOpenFile)
-        : null,
-    [message.role, message.content, onOpenFile]
+    () => (shouldFormatContent ? renderFormattedText(message.content, onOpenFile) : null),
+    [shouldFormatContent, message.content, onOpenFile]
   );
   const displayTs =
     message.role === "assistant"
@@ -493,11 +542,6 @@ const MessageBubble = memo(function MessageBubble({
       </div>
     );
   }
-
-  const hasOrderedBlocks =
-    message.role === "assistant" &&
-    Array.isArray(message.blocks) &&
-    message.blocks.length > 0;
 
   const renderOrderedBlocks = () => {
     const blocks = message.blocks ?? [];
@@ -594,7 +638,7 @@ const MessageBubble = memo(function MessageBubble({
   };
 
   return (
-    <div className="msg-row msg-assistant">
+    <div className={`msg-row msg-assistant${message.isStreaming ? " is-streaming" : ""}`}>
       <div className="msg-avatar">
         <DecoratedAgentBadge
           decoration={decoration}
@@ -772,12 +816,25 @@ export const ChatMessageList = forwardRef<ChatMessageListHandle, ChatMessageList
     const anchorRef = useRef<ScrollAnchor | null>(null);
     const isAdjustingScrollRef = useRef(false);
     const adjustRafRef = useRef<number | null>(null);
+    const scrollAnchorRafRef = useRef<number | null>(null);
 
     // Only auto-scroll when the user is already near the bottom of the stream.
     useEffect(() => {
       if (!isPinnedToBottomRef.current) return;
-      endRef.current?.scrollIntoView({ behavior: "auto" });
-    }, [messages]);
+      const el = streamRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
+    }, [messages, streamRef]);
+
+    useEffect(() => {
+      return () => {
+        if (scrollAnchorRafRef.current !== null) {
+          window.cancelAnimationFrame(scrollAnchorRafRef.current);
+          scrollAnchorRafRef.current = null;
+        }
+      };
+    }, []);
 
     // Preserve the user's reading position when the chat stream resizes
     // (e.g. opening, closing, or resizing the file preview pane or sidebars).
@@ -823,8 +880,22 @@ export const ChatMessageList = forwardRef<ChatMessageListHandle, ChatMessageList
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       const pinned = distanceFromBottom < 64;
       isPinnedToBottomRef.current = pinned;
-      anchorRef.current = pinned ? null : findScrollAnchor(el);
       onShowScrollBottomChange(!pinned && el.scrollHeight > el.clientHeight + 120);
+      if (pinned) {
+        if (scrollAnchorRafRef.current !== null) {
+          window.cancelAnimationFrame(scrollAnchorRafRef.current);
+          scrollAnchorRafRef.current = null;
+        }
+        anchorRef.current = null;
+        return;
+      }
+      if (scrollAnchorRafRef.current !== null) return;
+      scrollAnchorRafRef.current = window.requestAnimationFrame(() => {
+        scrollAnchorRafRef.current = null;
+        const curr = streamRef.current;
+        if (!curr || isPinnedToBottomRef.current) return;
+        anchorRef.current = findScrollAnchor(curr);
+      });
     }
 
     function scrollToBottom() {

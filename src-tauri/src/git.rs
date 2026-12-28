@@ -1,7 +1,8 @@
 use crate::adapters::{has_cli, run_quick_command_in_dir};
 use serde::Serialize;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -43,25 +44,70 @@ fn run_git(project_path: &str, args: &[&str]) -> Result<std::process::Output, St
         .map_err(|e| format!("Failed to run git: {}", e))
 }
 
+fn run_git_bounded(
+    project_path: &str,
+    args: &[&str],
+    max_bytes: usize,
+) -> Result<String, String> {
+    let dir = Path::new(project_path);
+    if !dir.is_dir() {
+        return Err(format!("Project directory does not exist: {}", project_path));
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to run git: {}", e))?;
+
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut hit_limit = false;
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut chunk = [0u8; 8192];
+        loop {
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if remaining == 0 {
+                hit_limit = true;
+                break;
+            }
+            let to_read = remaining.min(chunk.len());
+            match stdout.read(&mut chunk[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+    }
+    if hit_limit {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    Ok(String::from_utf8_lossy(&buf).trim().to_string())
+}
+
 #[tauri::command]
 pub async fn git_status_summary(project_path: String) -> Result<GitStatusSummary, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let top = run_git(&project_path, &["rev-parse", "--is-inside-work-tree"])?;
-        if !top.status.success() {
-            return Ok(GitStatusSummary {
-                is_repo: false,
-                branch: String::new(),
-                dirty_count: 0,
-                ahead_count: 0,
-                behind_count: 0,
-                has_remote: false,
-                changed_files: Vec::new(),
-            });
-        }
-
         let status_out = run_git(&project_path, &["status", "--porcelain=v2", "--branch"])?;
         if !status_out.status.success() {
             let err = String::from_utf8_lossy(&status_out.stderr).trim().to_string();
+            if err.to_ascii_lowercase().contains("not a git repository") {
+                return Ok(GitStatusSummary {
+                    is_repo: false,
+                    branch: String::new(),
+                    dirty_count: 0,
+                    ahead_count: 0,
+                    behind_count: 0,
+                    has_remote: false,
+                    changed_files: Vec::new(),
+                });
+            }
             return Err(if err.is_empty() {
                 "Failed to read git status".to_string()
             } else {
@@ -317,20 +363,15 @@ pub async fn git_generate_commit_message(
             return Err("No uncommitted changes to summarize.".to_string());
         }
 
-        let diff_stat = run_git(&project_path, &["diff", "HEAD", "--stat"])
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        let diff_stat = run_git_bounded(&project_path, &["diff", "HEAD", "--stat"], 600 * 4 + 4096)
             .unwrap_or_default();
 
-        let diff_body = run_git(&project_path, &["diff", "HEAD"])
+        let diff_max_bytes = 2200usize.saturating_mul(4).saturating_add(4096);
+        let diff_body = run_git_bounded(&project_path, &["diff", "HEAD"], diff_max_bytes)
             .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                run_git(&project_path, &["diff"])
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_default()
+                run_git_bounded(&project_path, &["diff"], diff_max_bytes).unwrap_or_default()
             });
 
         let mut prompt = String::from(
@@ -364,30 +405,21 @@ pub async fn git_generate_commit_message(
 pub async fn git_diff_summary(project_path: String, max_chars: Option<usize>) -> Result<String, String> {
     let limit = max_chars.unwrap_or(6000).clamp(500, 20000);
     tauri::async_runtime::spawn_blocking(move || {
-        let top = run_git(&project_path, &["rev-parse", "--is-inside-work-tree"])?;
-        if !top.status.success() {
+        let status_out = run_git(&project_path, &["status", "--short"])?;
+        if !status_out.status.success() {
             return Ok(String::new());
         }
+        let status_text = String::from_utf8_lossy(&status_out.stdout).trim().to_string();
 
-        let status_text = run_git(&project_path, &["status", "--short"])
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        let diff_stat = run_git_bounded(&project_path, &["diff", "HEAD", "--stat"], 800 * 4 + 4096)
             .unwrap_or_default();
 
-        let diff_stat = run_git(&project_path, &["diff", "HEAD", "--stat"])
+        let diff_max_bytes = limit.saturating_mul(4).saturating_add(4096);
+        let diff_body = run_git_bounded(&project_path, &["diff", "HEAD"], diff_max_bytes)
             .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-
-        let diff_body = run_git(&project_path, &["diff", "HEAD"])
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                run_git(&project_path, &["diff"])
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_default()
+                run_git_bounded(&project_path, &["diff"], diff_max_bytes).unwrap_or_default()
             });
 
         if status_text.is_empty() && diff_body.is_empty() {

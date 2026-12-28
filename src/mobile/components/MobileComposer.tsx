@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import type { DraftAttachment, Project, TabSession } from "../../types";
 
 interface MobileComposerProps {
@@ -16,7 +16,7 @@ interface MobileComposerProps {
   onCancel: () => void;
 }
 
-export function MobileComposer({
+export const MobileComposer = memo(function MobileComposer({
   activeTab,
   activeProject,
   isBusy,
@@ -125,4 +125,4 @@ export function MobileComposer({
       </div>
     </footer>
   );
-}
+});

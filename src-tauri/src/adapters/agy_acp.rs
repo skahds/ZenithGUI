@@ -355,6 +355,8 @@ impl AcpParseState {
                                 .filter(|s| !s.is_empty())
                         })
                         .unwrap_or_default();
+                    self.tool_names.remove(&id);
+                    self.started_tools.remove(&id);
                     events.push(NormalizedEvent::ToolResult {
                         id,
                         name,
@@ -507,19 +509,7 @@ pub fn spawn_acp_run(
     thread::spawn(move || {
         // Drain stderr so agy acp never deadlocks on a full pipe.
         let stderr_handle = stderr.map(|err_pipe| {
-            thread::spawn(move || {
-                let reader = BufReader::new(err_pipe);
-                let mut lines = Vec::new();
-                for line in reader.lines().map_while(Result::ok) {
-                    if !line.trim().is_empty() {
-                        lines.push(line);
-                    }
-                    if lines.len() > 200 {
-                        lines.remove(0);
-                    }
-                }
-                lines.join("\n")
-            })
+            thread::spawn(move || super::drain_stderr_capped(err_pipe))
         });
 
         let init_req = json!({

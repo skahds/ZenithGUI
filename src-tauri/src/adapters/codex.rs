@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// Prompt used when compacting/summarizing an active Codex session.
 pub const COMPACT_PROMPT: &str = "Provide a concise handoff summary of our progress so far: key decisions, files changed, current state, and remaining next steps. Do not modify any files.";
@@ -153,9 +155,57 @@ fn codex_home_dir() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".codex"))
 }
 
-fn read_models_cache_raw() -> Option<String> {
+struct ParsedModelsCache {
+    path: PathBuf,
+    mtime: SystemTime,
+    models: Vec<ModelOption>,
+    context_limits: HashMap<String, u64>,
+}
+
+fn parsed_models_cache() -> &'static Mutex<Option<ParsedModelsCache>> {
+    static CACHE: OnceLock<Mutex<Option<ParsedModelsCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn load_models_cache_parsed() -> Option<(Vec<ModelOption>, HashMap<String, u64>)> {
     let path = codex_home_dir()?.join("models_cache.json");
-    fs::read_to_string(path).ok()
+    let mtime = fs::metadata(&path).ok()?.modified().ok()?;
+
+    if let Ok(guard) = parsed_models_cache().lock() {
+        if let Some(ref entry) = *guard {
+            if entry.path == path && entry.mtime == mtime {
+                return Some((entry.models.clone(), entry.context_limits.clone()));
+            }
+        }
+    }
+
+    let raw = fs::read_to_string(&path).ok()?;
+    let models = parse_models_cache(&raw);
+    let mut context_limits = HashMap::new();
+    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+        if let Some(arr) = val.get("models").and_then(Value::as_array) {
+            for entry in arr {
+                if let (Some(slug), Some(limit)) = (
+                    entry.get("slug").and_then(Value::as_str).map(str::trim),
+                    entry.get("context_window").and_then(Value::as_u64),
+                ) {
+                    if !slug.is_empty() {
+                        context_limits.insert(slug.to_ascii_lowercase(), limit);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = parsed_models_cache().lock() {
+        *guard = Some(ParsedModelsCache {
+            path,
+            mtime,
+            models: models.clone(),
+            context_limits: context_limits.clone(),
+        });
+    }
+    Some((models, context_limits))
 }
 
 pub fn parse_models_cache(raw: &str) -> Vec<ModelOption> {
@@ -210,6 +260,7 @@ pub fn parse_models_cache(raw: &str) -> Vec<ModelOption> {
     out
 }
 
+#[cfg(test)]
 pub fn parse_model_context_limit(raw: &str, model_slug: &str) -> Option<u64> {
     let target = model_slug.trim();
     if target.is_empty() {
@@ -227,14 +278,17 @@ pub fn parse_model_context_limit(raw: &str, model_slug: &str) -> Option<u64> {
 }
 
 fn lookup_model_context_limit(model_slug: &str) -> Option<u64> {
-    let raw = read_models_cache_raw()?;
-    parse_model_context_limit(&raw, model_slug)
+    let target = model_slug.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    let (_, limits) = load_models_cache_parsed()?;
+    limits.get(&target).copied()
 }
 
 pub fn list_models() -> Result<Vec<ModelOption>, String> {
-    let raw = read_models_cache_raw()
+    let (models, _) = load_models_cache_parsed()
         .ok_or_else(|| "Codex models cache not found. Run 'codex login' first.".to_string())?;
-    let models = parse_models_cache(&raw);
     if models.is_empty() {
         Err("No models found in Codex models_cache.json.".to_string())
     } else {
@@ -396,6 +450,8 @@ pub fn parse_line(line: &str, state: &mut CodexParseState) -> Vec<NormalizedEven
                             .get("aggregated_output")
                             .map(value_to_output_string)
                             .unwrap_or_default();
+                        state.started_tools.remove(&id);
+                        state.last_tool_names.remove(&id);
                         events.push(NormalizedEvent::ToolResult {
                             id,
                             name,
@@ -424,6 +480,8 @@ pub fn parse_line(line: &str, state: &mut CodexParseState) -> Vec<NormalizedEven
                         }
                         let status = item.get("status").and_then(Value::as_str).unwrap_or("");
                         let output = format_file_changes(item);
+                        state.started_tools.remove(&id);
+                        state.last_tool_names.remove(&id);
                         events.push(NormalizedEvent::ToolResult {
                             id,
                             name,
@@ -467,6 +525,8 @@ pub fn parse_line(line: &str, state: &mut CodexParseState) -> Vec<NormalizedEven
                                 .map(value_to_output_string)
                                 .unwrap_or_default()
                         };
+                        state.started_tools.remove(&id);
+                        state.last_tool_names.remove(&id);
                         events.push(NormalizedEvent::ToolResult {
                             id,
                             name,
@@ -497,6 +557,8 @@ pub fn parse_line(line: &str, state: &mut CodexParseState) -> Vec<NormalizedEven
                                 input,
                             });
                         }
+                        state.started_tools.remove(&id);
+                        state.last_tool_names.remove(&id);
                         events.push(NormalizedEvent::ToolResult {
                             id,
                             name,

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import type { Project, TabSession } from "../../types";
 import { formatTokens } from "../utils";
 
@@ -14,7 +14,7 @@ interface MobileTabsBarProps {
   onCompact: () => void;
 }
 
-export function MobileTabsBar({
+export const MobileTabsBar = memo(function MobileTabsBar({
   tabs,
   activeTab,
   activeProject,
@@ -105,4 +105,4 @@ export function MobileTabsBar({
       )}
     </>
   );
-}
+});

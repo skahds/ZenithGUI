@@ -1,4 +1,10 @@
-import { formatResetCountdown, type ClaudeQuotaParsed, type QuotaRow } from "../utils/quota";
+import { useEffect, useMemo, useState } from "react";
+import {
+  formatClaudeResetCountdown,
+  formatResetCountdown,
+  type ClaudeQuotaParsed,
+  type QuotaRow,
+} from "../utils/quota";
 
 export interface HeaderQuotaBadgesProps {
   geminiQuotaRows: QuotaRow[];
@@ -7,12 +13,10 @@ export interface HeaderQuotaBadgesProps {
   agyUsageLoading: boolean;
   onRefreshAgy: () => void;
   claudeQuota: ClaudeQuotaParsed | null;
-  claudeQuotaSegments: { label: string; reset: string | null }[];
   claudeQuotaLevel: "ok" | "warn" | "danger";
   claudeQuotaTooltip: string;
   claudeUsageLoading: boolean;
   onRefreshClaude: () => void;
-  quotaNowMs: number;
 }
 
 export function HeaderQuotaBadges({
@@ -22,13 +26,41 @@ export function HeaderQuotaBadges({
   agyUsageLoading,
   onRefreshAgy,
   claudeQuota,
-  claudeQuotaSegments,
   claudeQuotaLevel,
   claudeQuotaTooltip,
   claudeUsageLoading,
   onRefreshClaude,
-  quotaNowMs,
 }: HeaderQuotaBadgesProps) {
+  const [quotaNowMs, setQuotaNowMs] = useState(() => Date.now());
+  const hasAnyQuota = geminiQuotaRows.length > 0 || claudeQuota !== null;
+
+  useEffect(() => {
+    if (!hasAnyQuota) return;
+    setQuotaNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setQuotaNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasAnyQuota]);
+
+  const claudeQuotaSegments = useMemo(() => {
+    if (!claudeQuota) return [];
+    const segs: { label: string; reset: string | null }[] = [];
+    if (claudeQuota.sessionRemaining !== null) {
+      segs.push({
+        label: `5h ${claudeQuota.sessionRemaining}%`,
+        reset: formatClaudeResetCountdown(claudeQuota.sessionReset, quotaNowMs),
+      });
+    }
+    if (claudeQuota.weekRemaining !== null) {
+      segs.push({
+        label: `wk ${claudeQuota.weekRemaining}%`,
+        reset: formatClaudeResetCountdown(claudeQuota.weekReset, quotaNowMs),
+      });
+    }
+    return segs;
+  }, [claudeQuota, quotaNowMs]);
+
   return (
     <>
       {geminiQuotaRows.length > 0 && (

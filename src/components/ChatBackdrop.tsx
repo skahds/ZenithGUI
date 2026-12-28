@@ -82,7 +82,7 @@ export function ChatBackdrop({ settings, containerRef }: ChatBackdropProps) {
     const ro = new ResizeObserver(resize);
     if (canvas.parentElement) ro.observe(canvas.parentElement);
 
-    const getAccentRgb = () => {
+    const parseAccentRgb = () => {
       const accent = getComputedStyle(document.documentElement)
         .getPropertyValue("--accent")
         .trim();
@@ -98,6 +98,15 @@ export function ChatBackdrop({ settings, containerRef }: ChatBackdropProps) {
       return "255, 216, 102";
     };
 
+    let accentRgb = parseAccentRgb();
+    const mo = new MutationObserver(() => {
+      accentRgb = parseAccentRgb();
+    });
+    mo.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["style", "class"],
+    });
+
     const orbs = Array.from({ length: 16 }, (_, i) => ({
       x: ((i * 73) % 100) / 100,
       y: ((i * 41 + 19) % 100) / 100,
@@ -107,13 +116,24 @@ export function ChatBackdrop({ settings, containerRef }: ChatBackdropProps) {
       alpha: 0.04 + (i % 4) * 0.018,
     }));
 
-    const draw = () => {
-      if (document.hidden) {
-        raf = window.requestAnimationFrame(draw);
-        return;
+    let disposed = false;
+
+    const schedule = () => {
+      if (disposed || document.hidden || raf !== 0) return;
+      raf = window.requestAnimationFrame(draw);
+    };
+
+    const stop = () => {
+      if (raf !== 0) {
+        window.cancelAnimationFrame(raf);
+        raf = 0;
       }
+    };
+
+    const draw = () => {
+      raf = 0;
+      if (disposed || document.hidden) return;
       ctx.clearRect(0, 0, width, height);
-      const rgb = getAccentRgb();
       const cur = cursorRef.current;
       const cx = cur.x * width;
       const cy = cur.y * height;
@@ -140,8 +160,8 @@ export function ChatBackdrop({ settings, containerRef }: ChatBackdropProps) {
             }
           }
           const grad = ctx.createRadialGradient(ox, oy, 0, ox, oy, orb.r);
-          grad.addColorStop(0, `rgba(${rgb}, ${orb.alpha})`);
-          grad.addColorStop(1, `rgba(${rgb}, 0)`);
+          grad.addColorStop(0, `rgba(${accentRgb}, ${orb.alpha})`);
+          grad.addColorStop(1, `rgba(${accentRgb}, 0)`);
           ctx.fillStyle = grad;
           ctx.beginPath();
           ctx.arc(ox, oy, orb.r, 0, Math.PI * 2);
@@ -161,7 +181,7 @@ export function ChatBackdrop({ settings, containerRef }: ChatBackdropProps) {
                 radius += factor * 1.4;
               }
             }
-            ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
+            ctx.fillStyle = `rgba(${accentRgb}, ${alpha.toFixed(3)})`;
             ctx.beginPath();
             ctx.arc(x, y, radius, 0, Math.PI * 2);
             ctx.fill();
@@ -169,12 +189,25 @@ export function ChatBackdrop({ settings, containerRef }: ChatBackdropProps) {
         }
       }
 
-      raf = window.requestAnimationFrame(draw);
+      schedule();
     };
 
-    raf = window.requestAnimationFrame(draw);
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        accentRgb = parseAccentRgb();
+        schedule();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    schedule();
     return () => {
-      window.cancelAnimationFrame(raf);
+      disposed = true;
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      mo.disconnect();
       ro.disconnect();
     };
   }, [settings.cursorEffect]);

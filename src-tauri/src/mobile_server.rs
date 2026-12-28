@@ -3,7 +3,7 @@ use crate::adapters::{
 };
 use crate::{
     compile_time_repo_root, discover_local_projects_impl, ensure_project_dir, git, history,
-    load_app_state, load_app_state_unlocked, next_run_id, save_app_state_unlocked,
+    load_app_state_unlocked, next_run_id, save_app_state_with_value_unlocked,
     save_clipboard_attachment, state_file_lock, write_state_file_only_unlocked,
 };
 use serde::Serialize;
@@ -15,16 +15,18 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 const DEFAULT_PORT: u16 = 4177;
 const SSE_CHANNEL_CAPACITY: usize = 256;
 const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_MOBILE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const NETWORK_IP_CACHE_TTL: Duration = Duration::from_secs(30);
 static NEXT_SSE_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 const IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico", "avif",
@@ -50,24 +52,28 @@ struct ServerInner {
     error: Option<String>,
     stop_flag: Option<Arc<AtomicBool>>,
     active_theme: Option<Value>,
-    live_state: Option<Value>,
+    live_state: Option<Arc<Value>>,
 }
 
 #[derive(Clone)]
 pub struct MobileServerManager {
     inner: Arc<Mutex<ServerInner>>,
-    sse_clients: Arc<Mutex<Vec<(u64, SyncSender<String>)>>>,
+    running: Arc<AtomicBool>,
+    sse_clients: Arc<Mutex<Vec<(u64, SyncSender<Arc<str>>)>>>,
+    sse_client_count: Arc<AtomicUsize>,
 }
 
 struct SseClientGuard {
     id: u64,
-    clients: Arc<Mutex<Vec<(u64, SyncSender<String>)>>>,
+    clients: Arc<Mutex<Vec<(u64, SyncSender<Arc<str>>)>>>,
+    count: Arc<AtomicUsize>,
 }
 
 impl Drop for SseClientGuard {
     fn drop(&mut self) {
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         clients.retain(|(cid, _)| *cid != self.id);
+        self.count.store(clients.len(), Ordering::Relaxed);
     }
 }
 
@@ -83,7 +89,9 @@ impl Default for MobileServerManager {
                 active_theme: None,
                 live_state: None,
             })),
+            running: Arc::new(AtomicBool::new(false)),
             sse_clients: Arc::new(Mutex::new(Vec::new())),
+            sse_client_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -215,9 +223,27 @@ fn detect_network_ips() -> (Option<String>, Option<String>) {
     (lan_ip, tailscale_ip)
 }
 
+fn detect_network_ips_cached() -> (Option<String>, Option<String>) {
+    static CACHE: OnceLock<Mutex<Option<(Instant, (Option<String>, Option<String>))>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, ref ips)) = *guard {
+            if at.elapsed() < NETWORK_IP_CACHE_TTL {
+                return ips.clone();
+            }
+        }
+    }
+    let ips = detect_network_ips();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), ips.clone()));
+    }
+    ips
+}
+
 fn build_status(inner: &ServerInner, client_count: usize) -> MobileServerStatus {
     let (lan_ip, tailscale_ip) = if inner.running {
-        detect_network_ips()
+        detect_network_ips_cached()
     } else {
         (None, None)
     };
@@ -244,12 +270,20 @@ fn build_status(inner: &ServerInner, client_count: usize) -> MobileServerStatus 
 }
 
 impl MobileServerManager {
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn has_sse_clients(&self) -> bool {
+        self.sse_client_count.load(Ordering::Relaxed) > 0
+    }
+
     pub fn status(&self, app: &AppHandle) -> MobileServerStatus {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.token.is_empty() {
             inner.token = load_or_create_token(app);
         }
-        let clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let clients = self.sse_client_count.load(Ordering::Relaxed);
         build_status(&inner, clients)
     }
 
@@ -257,7 +291,9 @@ impl MobileServerManager {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.active_theme = palette.clone();
         drop(inner);
-        self.broadcast_event("theme-updated", &json!({ "palette": palette }));
+        if self.has_sse_clients() {
+            self.broadcast_event("theme-updated", &json!({ "palette": palette }));
+        }
     }
 
     pub fn get_active_theme(&self) -> Option<Value> {
@@ -269,20 +305,23 @@ impl MobileServerManager {
     }
 
     pub fn set_live_state(&self, state: Option<Value>, broadcast: bool) {
+        if !self.is_running() {
+            return;
+        }
+        self.set_live_state_arc(state.map(Arc::new), broadcast);
+    }
+
+    pub fn set_live_state_arc(&self, state: Option<Arc<Value>>, broadcast: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.running {
+            return;
+        }
         inner.live_state = state.clone();
         drop(inner);
-        if broadcast {
+        if broadcast && self.has_sse_clients() {
             if let Some(ref val) = state {
-                let has_clients = !self
-                    .sse_clients
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty();
-                if has_clients {
-                    let mobile_val = state_for_mobile(val);
-                    self.broadcast_event("state-updated", &mobile_val);
-                }
+                let mobile_val = state_for_mobile(val);
+                self.broadcast_event("state-updated", &mobile_val);
             }
         }
     }
@@ -296,9 +335,9 @@ impl MobileServerManager {
         tool_name: Option<&str>,
     ) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut state_val) = inner.live_state {
+        if let Some(ref mut state_arc) = inner.live_state {
             patch_state_value_permission(
-                state_val,
+                Arc::make_mut(state_arc),
                 tab_id,
                 request_id,
                 decision,
@@ -310,9 +349,10 @@ impl MobileServerManager {
 
     pub fn patch_live_state_cancelled(&self, tab_id: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref mut state_val) = inner.live_state else {
+        let Some(ref mut state_arc) = inner.live_state else {
             return;
         };
+        let state_val = Arc::make_mut(state_arc);
         if let Some(tabs) = state_val.get_mut("tabs").and_then(|t| t.as_array_mut()) {
             for t in tabs {
                 if tab_id_of(t) == Some(tab_id) {
@@ -354,7 +394,7 @@ impl MobileServerManager {
         }
     }
 
-    pub fn get_live_state(&self) -> Option<Value> {
+    pub fn get_live_state(&self) -> Option<Arc<Value>> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -372,19 +412,31 @@ impl MobileServerManager {
         // Disconnect existing SSE clients so they must re-pair
         let mut clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
         clients.clear();
+        self.sse_client_count.store(0, Ordering::Relaxed);
         build_status(&inner, 0)
     }
 
-    pub fn broadcast_event(&self, event_name: &str, data: &Value) {
-        let Ok(json_str) = serde_json::to_string(data) else {
+    pub fn broadcast_raw_event(&self, event_name: &str, json_str: &str) {
+        if !self.has_sse_clients() {
             return;
-        };
-        let frame = format!("event: {}\ndata: {}\n\n", event_name, json_str);
+        }
+        let frame: Arc<str> = Arc::from(format!("event: {}\ndata: {}\n\n", event_name, json_str));
         let mut clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
-        clients.retain(|(_, tx)| match tx.try_send(frame.clone()) {
+        clients.retain(|(_, tx)| match tx.try_send(Arc::clone(&frame)) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
         });
+        self.sse_client_count.store(clients.len(), Ordering::Relaxed);
+    }
+
+    pub fn broadcast_event(&self, event_name: &str, data: &Value) {
+        if !self.has_sse_clients() {
+            return;
+        }
+        let Ok(json_str) = serde_json::to_string(data) else {
+            return;
+        };
+        self.broadcast_raw_event(event_name, &json_str);
     }
 
     pub fn start(&self, app: AppHandle, port: Option<u16>) -> Result<MobileServerStatus, String> {
@@ -395,7 +447,7 @@ impl MobileServerManager {
                 inner.token = load_or_create_token(&app);
             }
             if inner.running {
-                let clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner()).len();
+                let clients = self.sse_client_count.load(Ordering::Relaxed);
                 return Ok(build_status(&inner, clients));
             }
             inner.error = None;
@@ -415,6 +467,7 @@ impl MobileServerManager {
             inner.running = true;
             inner.port = target_port;
             inner.stop_flag = Some(Arc::clone(&stop_flag));
+            self.running.store(true, Ordering::Release);
         }
 
         let manager = self.clone();
@@ -431,7 +484,7 @@ impl MobileServerManager {
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(80));
+                        thread::sleep(Duration::from_millis(15));
                     }
                     Err(_) => {
                         thread::sleep(Duration::from_millis(100));
@@ -441,6 +494,8 @@ impl MobileServerManager {
             let mut inner = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.running = false;
             inner.stop_flag = None;
+            inner.live_state = None;
+            manager.running.store(false, Ordering::Release);
         });
 
         Ok(self.status(&app))
@@ -450,6 +505,8 @@ impl MobileServerManager {
         let stop_flag = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.running = false;
+            inner.live_state = None;
+            self.running.store(false, Ordering::Release);
             inner.stop_flag.take()
         };
         if let Some(flag) = stop_flag {
@@ -457,6 +514,7 @@ impl MobileServerManager {
         }
         let mut clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
         clients.clear();
+        self.sse_client_count.store(0, Ordering::Relaxed);
     }
 }
 
@@ -547,16 +605,27 @@ fn find_dist_dir(app: &AppHandle) -> Option<PathBuf> {
     None
 }
 
-fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+fn write_response_with_cache(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    cache_control: &str,
+    body: &[u8],
+) {
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
         status,
         content_type,
-        body.len()
+        body.len(),
+        cache_control
     );
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    write_response_with_cache(stream, status, content_type, "no-store", body);
 }
 
 fn write_json(stream: &mut TcpStream, status: &str, value: &Value) {
@@ -579,14 +648,16 @@ fn handle_sse(mut stream: TcpStream, manager: MobileServerManager) {
     let _ = stream.flush();
 
     let client_id = NEXT_SSE_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = mpsc::sync_channel::<String>(SSE_CHANNEL_CAPACITY);
+    let (tx, rx) = mpsc::sync_channel::<Arc<str>>(SSE_CHANNEL_CAPACITY);
     {
         let mut clients = manager.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
         clients.push((client_id, tx));
+        manager.sse_client_count.store(clients.len(), Ordering::Relaxed);
     }
     let _guard = SseClientGuard {
         id: client_id,
         clients: Arc::clone(&manager.sse_clients),
+        count: Arc::clone(&manager.sse_client_count),
     };
 
     loop {
@@ -656,6 +727,25 @@ fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerMan
         return;
     }
 
+    // Authenticate /api/* requests BEFORE reading or allocating the request body
+    if path.starts_with("/api/") {
+        let expected_token = {
+            let inner = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.token.clone()
+        };
+        let provided = headers
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .map(str::trim)
+            .or_else(|| query.get("token").map(String::as_str))
+            .unwrap_or("");
+
+        if !constant_time_eq(&expected_token, provided) {
+            write_error(&mut out, "401 Unauthorized", "Invalid or missing pairing token");
+            return;
+        }
+    }
+
     let content_length: usize = headers
         .get("content-length")
         .and_then(|v| v.parse().ok())
@@ -668,6 +758,12 @@ fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerMan
     let mut body = vec![0u8; content_length];
     if content_length > 0 && reader.read_exact(&mut body).is_err() {
         write_error(&mut out, "400 Bad Request", "Failed to read request body");
+        return;
+    }
+
+    // Authenticated API routes (token already verified above)
+    if path.starts_with("/api/") {
+        handle_api(&mut out, &method, &path, &query, &body, &app, &manager);
         return;
     }
 
@@ -732,28 +828,6 @@ fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerMan
         }
     }
 
-    // Authenticated API routes
-    if path.starts_with("/api/") {
-        let expected_token = {
-            let inner = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.token.clone()
-        };
-        let provided = headers
-            .get("authorization")
-            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-            .map(str::trim)
-            .or_else(|| query.get("token").map(String::as_str))
-            .unwrap_or("");
-
-        if !constant_time_eq(&expected_token, provided) {
-            write_error(&mut out, "401 Unauthorized", "Invalid or missing pairing token");
-            return;
-        }
-
-        handle_api(&mut out, &method, &path, &query, &body, &app, &manager);
-        return;
-    }
-
     // Static assets / SPA fallback
     let Some(dist_dir) = find_dist_dir(&app) else {
         write_error(
@@ -765,6 +839,7 @@ fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerMan
     };
 
     let rel = path.trim_start_matches('/');
+    let mut is_immutable_asset = false;
     let mut file_path = if rel.is_empty() {
         dist_dir.join("index.html")
     } else {
@@ -772,6 +847,9 @@ fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerMan
         // Prevent path traversal
         if let (Ok(canon_dist), Ok(canon_cand)) = (dist_dir.canonicalize(), candidate.canonicalize()) {
             if canon_cand.starts_with(&canon_dist) && canon_cand.is_file() {
+                if path.starts_with("/assets/") {
+                    is_immutable_asset = true;
+                }
                 canon_cand
             } else {
                 dist_dir.join("index.html")
@@ -783,11 +861,24 @@ fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerMan
 
     if !file_path.is_file() {
         file_path = dist_dir.join("index.html");
+        is_immutable_asset = false;
     }
+
+    let cache_control = if is_immutable_asset {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    };
 
     match fs::read(&file_path) {
         Ok(bytes) => {
-            write_response(&mut out, "200 OK", mime_for_path(&file_path), &bytes);
+            write_response_with_cache(
+                &mut out,
+                "200 OK",
+                mime_for_path(&file_path),
+                cache_control,
+                &bytes,
+            );
         }
         Err(_) => {
             write_error(&mut out, "404 Not Found", "Asset not found");
@@ -1265,7 +1356,11 @@ fn handle_api(
                 write_json(out, "200 OK", &state_for_mobile(&live));
                 return;
             }
-            match load_app_state(app.clone()) {
+            let loaded = {
+                let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+                load_app_state_unlocked(app)
+            };
+            match loaded {
                 Ok(Some(raw)) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                         write_json(out, "200 OK", &state_for_mobile(&val));
@@ -1291,41 +1386,50 @@ fn handle_api(
             };
             let close_tab_id = query.get("closeTabId").map(String::as_str);
             if let Some(cid) = close_tab_id.filter(|s| !s.is_empty()) {
-                let _ = app
-                    .state::<adapters::opencode_acp::OpencodeAcpManager>()
-                    .cancel_tab(cid);
-                let _ = app
-                    .state::<adapters::dsh_acp::DshAcpManager>()
-                    .cancel_tab(cid);
+                app.state::<adapters::opencode_acp::OpencodeAcpManager>()
+                    .close_tab(cid);
+                app.state::<adapters::dsh_acp::DshAcpManager>()
+                    .close_tab(cid);
                 let _ = app.state::<SubprocessManager>().cancel(cid);
             }
-            let save_res: Result<Value, String> = {
+            let save_res: Result<Arc<Value>, String> = {
                 let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
-                let current_val: Option<Value> = manager.get_live_state().or_else(|| {
+                let current_val: Option<Arc<Value>> = manager.get_live_state().or_else(|| {
                     load_app_state_unlocked(app)
                         .ok()
                         .flatten()
                         .and_then(|s| serde_json::from_str(&s).ok())
+                        .map(Arc::new)
                 });
                 let merged = match current_val {
                     Some(ref cur) => merge_mobile_state_with_desktop(cur, &parsed, close_tab_id),
                     None => parsed,
                 };
                 match serde_json::to_string(&merged) {
-                    Ok(merged_str) => save_app_state_unlocked(app, &merged_str).map(|()| merged),
+                    Ok(merged_str) => {
+                        let merged_arc = Arc::new(merged);
+                        save_app_state_with_value_unlocked(
+                            app,
+                            &merged_str,
+                            Arc::clone(&merged_arc),
+                        )
+                        .map(|()| merged_arc)
+                    }
                     Err(e) => Err(format!("Serialize error: {}", e)),
                 }
             };
-            // save_app_state_unlocked persists to disk and broadcasts "state-updated" to SSE clients
+            // save_app_state_with_value_unlocked persists to disk and broadcasts "state-updated" to SSE clients
             match save_res {
                 Ok(merged) => {
-                    let mut desktop_payload = merged.clone();
                     if let Some(cid) = close_tab_id {
+                        let mut desktop_payload = (*merged).clone();
                         if let Some(obj) = desktop_payload.as_object_mut() {
                             obj.insert("closedTabId".to_string(), json!(cid));
                         }
+                        let _ = app.emit("mobile-state-updated", &desktop_payload);
+                    } else {
+                        let _ = app.emit("mobile-state-updated", merged.as_ref());
                     }
-                    let _ = app.emit("mobile-state-updated", &desktop_payload);
                     write_json(
                         out,
                         "200 OK",
@@ -1659,7 +1763,7 @@ fn handle_api(
                     {
                         let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(live_val) = manager.get_live_state() {
-                            if let Ok(updated_str) = serde_json::to_string(&live_val) {
+                            if let Ok(updated_str) = serde_json::to_string(live_val.as_ref()) {
                                 let _ = write_state_file_only_unlocked(app, &updated_str);
                             }
                         } else if let Ok(Some(raw)) = load_app_state_unlocked(app) {
@@ -1787,6 +1891,17 @@ fn handle_api(
             if !file_path.is_file() {
                 write_error(out, "404 Not Found", "Image file not found");
                 return;
+            }
+            match fs::metadata(&file_path) {
+                Ok(meta) if meta.len() > MAX_MOBILE_FILE_BYTES => {
+                    write_error(out, "413 Payload Too Large", "Image file exceeds 32 MB limit");
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    write_error(out, "500 Internal Server Error", &e.to_string());
+                    return;
+                }
             }
             match fs::read(&file_path) {
                 Ok(bytes) => write_response(out, "200 OK", mime_for_path(&file_path), &bytes),
@@ -2018,8 +2133,11 @@ mod tests {
     #[test]
     fn patch_live_state_permission_updates_status_and_allowed_tools_without_broadcast() {
         let mgr = MobileServerManager::default();
-        let (tx, rx) = mpsc::sync_channel::<String>(4);
+        mgr.inner.lock().unwrap().running = true;
+        mgr.running.store(true, Ordering::Release);
+        let (tx, rx) = mpsc::sync_channel::<Arc<str>>(4);
         mgr.sse_clients.lock().unwrap().push((1, tx));
+        mgr.sse_client_count.store(1, Ordering::Relaxed);
 
         let initial = json!({
             "tabs": [{
@@ -2056,8 +2174,11 @@ mod tests {
     #[test]
     fn patch_live_state_cancelled_stops_stream_and_running_tools_without_broadcast() {
         let mgr = MobileServerManager::default();
-        let (tx, rx) = mpsc::sync_channel::<String>(4);
+        mgr.inner.lock().unwrap().running = true;
+        mgr.running.store(true, Ordering::Release);
+        let (tx, rx) = mpsc::sync_channel::<Arc<str>>(4);
         mgr.sse_clients.lock().unwrap().push((1, tx));
+        mgr.sse_client_count.store(1, Ordering::Relaxed);
 
         let initial = json!({
             "tabs": [{
@@ -2093,17 +2214,18 @@ mod tests {
     #[test]
     fn broadcast_event_drops_full_and_disconnected_clients() {
         let mgr = MobileServerManager::default();
-        let (tx_ok, rx_ok) = mpsc::sync_channel::<String>(4);
-        let (tx_full, _rx_full) = mpsc::sync_channel::<String>(1);
-        let (tx_dead, rx_dead) = mpsc::sync_channel::<String>(4);
+        let (tx_ok, rx_ok) = mpsc::sync_channel::<Arc<str>>(4);
+        let (tx_full, _rx_full) = mpsc::sync_channel::<Arc<str>>(1);
+        let (tx_dead, rx_dead) = mpsc::sync_channel::<Arc<str>>(4);
         drop(rx_dead);
-        tx_full.try_send("filler".to_string()).unwrap();
+        tx_full.try_send(Arc::from("filler")).unwrap();
 
         {
             let mut clients = mgr.sse_clients.lock().unwrap();
             clients.push((1, tx_ok));
             clients.push((2, tx_full));
             clients.push((3, tx_dead));
+            mgr.sse_client_count.store(clients.len(), Ordering::Relaxed);
         }
 
         mgr.broadcast_event("ping", &json!({ "ok": true }));
@@ -2111,6 +2233,7 @@ mod tests {
         let clients = mgr.sse_clients.lock().unwrap();
         assert_eq!(clients.len(), 1);
         assert_eq!(clients[0].0, 1);
+        assert_eq!(mgr.sse_client_count.load(Ordering::Relaxed), 1);
         assert!(rx_ok.try_recv().unwrap().contains("event: ping"));
     }
 }

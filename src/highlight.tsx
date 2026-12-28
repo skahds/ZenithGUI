@@ -60,19 +60,33 @@ function usesSlashComment(lang: string): boolean {
   );
 }
 
+const RE_MD_HEADING = /^\s{0,3}#{1,6}\s/;
+const RE_MD_FENCE = /^\s*```/;
+const RE_MD_QUOTE = /^\s*>\s/;
+const RE_COLON_STICKY = /\s*:/y;
+const RE_YAML_KEY_STICKY = /\s*[:=]/y;
+const RE_TAG_HEAD = /[A-Za-z/]/;
+const RE_TAG_CHAR_STICKY = /[A-Za-z0-9_.:-]+/y;
+const RE_DIGIT = /[0-9]/;
+const RE_WORD_CHAR = /[A-Za-z0-9_]/;
+const RE_NUM_CHAR_STICKY = /[0-9a-fA-FxXoObB._]+/y;
+const RE_IDENT_START = /[A-Za-z_$]/;
+const RE_IDENT_CHAR_STICKY = /[A-Za-z0-9_$]+/y;
+const RE_TYPE_NAME = /^[A-Z][A-Za-z0-9_]*$/;
+
 function tokenizeLine(line: string, lang: string): Token[] {
   if (lang === "text" || !line) {
     return [{ kind: "plain", text: line }];
   }
 
   if (lang === "markdown") {
-    if (/^\s{0,3}#{1,6}\s/.test(line)) {
+    if (RE_MD_HEADING.test(line)) {
       return [{ kind: "kw", text: line }];
     }
-    if (/^\s*```/.test(line)) {
+    if (RE_MD_FENCE.test(line)) {
       return [{ kind: "com", text: line }];
     }
-    if (/^\s*>\s/.test(line)) {
+    if (RE_MD_QUOTE.test(line)) {
       return [{ kind: "str", text: line }];
     }
   }
@@ -146,10 +160,11 @@ function tokenizeLine(line: string, lang: string): Token[] {
       }
       const strText = line.slice(i, j);
       // JSON / object key detection: `"key":`
+      RE_COLON_STICKY.lastIndex = j;
       if (
         (lang === "json" || lang === "typescript" || lang === "tsx" || lang === "javascript" || lang === "jsx") &&
         ch === '"' &&
-        /^\s*:/.test(line.slice(j))
+        RE_COLON_STICKY.test(line)
       ) {
         push("key", strText);
       } else {
@@ -163,35 +178,45 @@ function tokenizeLine(line: string, lang: string): Token[] {
     if (
       (lang === "html" || lang === "xml" || lang === "tsx" || lang === "jsx") &&
       ch === "<" &&
-      /[A-Za-z/]/.test(line[i + 1] || "")
+      RE_TAG_HEAD.test(line[i + 1] || "")
     ) {
       let j = i + 1;
       if (line[j] === "/") j++;
-      while (j < len && /[A-Za-z0-9_.:-]/.test(line[j])) j++;
+      RE_TAG_CHAR_STICKY.lastIndex = j;
+      if (RE_TAG_CHAR_STICKY.test(line)) {
+        j = RE_TAG_CHAR_STICKY.lastIndex;
+      }
       push("tag", line.slice(i, j));
       i = j;
       continue;
     }
 
     // Numbers
-    if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]))) {
+    if (RE_DIGIT.test(ch) && (i === 0 || !RE_WORD_CHAR.test(line[i - 1]))) {
       let j = i + 1;
-      while (j < len && /[0-9a-fA-FxXoObB._]/.test(line[j])) j++;
+      RE_NUM_CHAR_STICKY.lastIndex = j;
+      if (RE_NUM_CHAR_STICKY.test(line)) {
+        j = RE_NUM_CHAR_STICKY.lastIndex;
+      }
       push("num", line.slice(i, j));
       i = j;
       continue;
     }
 
     // Identifiers / keywords
-    if (/[A-Za-z_$]/.test(ch)) {
+    if (RE_IDENT_START.test(ch)) {
       let j = i + 1;
-      while (j < len && /[A-Za-z0-9_$]/.test(line[j])) j++;
+      RE_IDENT_CHAR_STICKY.lastIndex = j;
+      if (RE_IDENT_CHAR_STICKY.test(line)) {
+        j = RE_IDENT_CHAR_STICKY.lastIndex;
+      }
       const word = line.slice(i, j);
-      if ((lang === "yaml" || lang === "toml") && /^\s*[:=]/.test(line.slice(j))) {
+      RE_YAML_KEY_STICKY.lastIndex = j;
+      if ((lang === "yaml" || lang === "toml") && RE_YAML_KEY_STICKY.test(line)) {
         push("key", word);
       } else if (KEYWORDS_COMMON.has(word)) {
         push("kw", word);
-      } else if (TYPES_AND_LITERALS.has(word) || /^[A-Z][A-Za-z0-9_]*$/.test(word)) {
+      } else if (TYPES_AND_LITERALS.has(word) || RE_TYPE_NAME.test(word)) {
         push("type", word);
       } else {
         push("plain", word);

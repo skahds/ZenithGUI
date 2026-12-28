@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ChatMessage, NormalizedEvent, PersistedState } from "../types";
-import { applyPaletteToDocument } from "../themes";
-import { makeId } from "../store";
+import { applyPaletteToDocument } from "../utils/themeApply";
+import { makeId } from "../utils/tabHelpers";
 import {
   appendMessageBlockRef,
   appendMessageDelta,
@@ -52,6 +52,7 @@ export function useMobileSync({
   const flushRafRef = useRef<number | null>(null);
   const catchUpTimerRef = useRef<number | null>(null);
   const syncSeqRef = useRef(0);
+  const lastFullSyncAtRef = useRef(0);
   const reconnectRef = useRef<(() => void) | null>(null);
 
   const handleUnauthorized = () => {
@@ -186,6 +187,7 @@ export function useMobileSync({
 
   const syncFromDesktop = () => {
     if (!token) return;
+    lastFullSyncAtRef.current = Date.now();
     const seq = ++syncSeqRef.current;
     void mobileApi
       .getState(token)
@@ -478,17 +480,6 @@ export function useMobileSync({
     });
   };
 
-  // Cancel any pending RAF on unmount
-  useEffect(() => {
-    return () => {
-      if (flushRafRef.current !== null) {
-        window.cancelAnimationFrame(flushRafRef.current);
-        flushRafRef.current = null;
-      }
-      pendingDeltasRef.current.clear();
-    };
-  }, []);
-
   // Load initial state, theme & subscribe to live SSE stream
   useEffect(() => {
     if (!token) {
@@ -506,6 +497,7 @@ export function useMobileSync({
     let cancelled = false;
     setLoading(true);
     setAuthError(null);
+    lastFullSyncAtRef.current = Date.now();
 
     Promise.all([
       mobileApi.getState(token),
@@ -539,7 +531,7 @@ export function useMobileSync({
     const sub = subscribeMobileEvents(token, {
       onStatusChange: (isConnected) => {
         setConnected(isConnected);
-        if (isConnected) {
+        if (isConnected && Date.now() - lastFullSyncAtRef.current >= 2000) {
           syncFromDesktop();
         }
       },

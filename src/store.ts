@@ -3,151 +3,39 @@ import {
   DEFAULT_USAGE,
   HARNESS_CONTEXT_LIMITS,
   HARNESS_META,
-  type AgentDecoration,
-  type AgentIconId,
   type ApprovalMode,
   type ClosedTabRecord,
   type HarnessKind,
-  type LastModelSelection,
   type PersistedState,
   type Project,
   type TabSession,
 } from "./types";
-import { AGENT_COLORS } from "./icons";
 import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "./platform";
+import {
+  getDefaultHarness,
+  getDefaultModel,
+  saveLastApprovalMode,
+  saveLastSelection,
+} from "./utils/tabHelpers";
+
+export {
+  createNewTab,
+  getDefaultApprovalMode,
+  getDefaultHarness,
+  getDefaultModel,
+  loadLastApprovalMode,
+  loadLastSelection,
+  makeId,
+  saveLastApprovalMode,
+  saveLastSelection,
+} from "./utils/tabHelpers";
 
 const PROJECTS_KEY = "lgh.projects.v1";
 const TABS_KEY = "lgh.tabs.v1";
 const ACTIVE_TAB_KEY = "lgh.activeTab.v1";
-const LAST_SELECTION_KEY = "lgh.lastSelection.v1";
-const LAST_APPROVAL_MODE_KEY = "lgh.lastApprovalMode.v1";
-
-export function makeId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
-}
-
-export function loadLastSelection(): LastModelSelection | null {
-  try {
-    const raw = localStorage.getItem(LAST_SELECTION_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<LastModelSelection>;
-    if (
-      typeof parsed.harness === "string" &&
-      parsed.harness in HARNESS_META &&
-      typeof parsed.model === "string"
-    ) {
-      if (isTauriRuntime() && parsed.harness === "mock") return null;
-      return { harness: parsed.harness as HarnessKind, model: parsed.model };
-    }
-  } catch {
-    // ignore corrupt storage
-  }
-  return null;
-}
-
-export function saveLastSelection(sel: LastModelSelection | null): void {
-  try {
-    if (!sel || (isTauriRuntime() && sel.harness === "mock")) return;
-    localStorage.setItem(LAST_SELECTION_KEY, JSON.stringify(sel));
-  } catch {
-    // ignore quota errors
-  }
-}
-
-export function getDefaultHarness(): HarnessKind {
-  const saved = loadLastSelection();
-  if (saved && !(isTauriRuntime() && saved.harness === "mock")) {
-    return saved.harness;
-  }
-  return isTauriRuntime() ? "agy" : "mock";
-}
-
-export function getDefaultModel(harness: HarnessKind = getDefaultHarness()): string {
-  const saved = loadLastSelection();
-  if (saved && saved.harness === harness && saved.model.trim()) {
-    return saved.model;
-  }
-  return HARNESS_META[harness].models[0] ?? "";
-}
-
-export function loadLastApprovalMode(): ApprovalMode | null {
-  try {
-    const raw = localStorage.getItem(LAST_APPROVAL_MODE_KEY);
-    if (raw && raw in APPROVAL_MODE_META) {
-      return raw as ApprovalMode;
-    }
-  } catch {
-    // ignore corrupt storage
-  }
-  return null;
-}
-
-export function saveLastApprovalMode(mode: ApprovalMode | null): void {
-  try {
-    if (!mode) return;
-    localStorage.setItem(LAST_APPROVAL_MODE_KEY, mode);
-  } catch {
-    // ignore quota errors
-  }
-}
-
-export function getDefaultApprovalMode(): ApprovalMode {
-  return loadLastApprovalMode() ?? "ask";
-}
 
 export const INITIAL_PROJECTS: Project[] = [];
-
-export function createNewTab(options?: {
-  project?: Project;
-  harness?: HarnessKind;
-  model?: string;
-  effort?: string;
-  approvalMode?: ApprovalMode;
-  allowedTools?: string;
-  title?: string;
-  decoration?: Partial<AgentDecoration>;
-  index?: number;
-}): TabSession {
-  const idx = options?.index ?? 0;
-  const palette = AGENT_COLORS[idx % AGENT_COLORS.length].value;
-  const defaultIcons: AgentIconId[] = [
-    "spark",
-    "terminal",
-    "orbit",
-    "bolt",
-    "cpu",
-    "shield",
-  ];
-  const project = options?.project ?? null;
-  const harness = options?.harness ?? project?.defaultHarness ?? getDefaultHarness();
-  const model = options?.model ?? project?.defaultModel ?? getDefaultModel(harness);
-  const now = Date.now();
-
-  return {
-    id: makeId(),
-    title: options?.title ?? (project ? project.name : "New Chat"),
-    projectId: project ? project.id : null,
-    harness,
-    model,
-    ...(options?.effort ? { effort: options.effort } : {}),
-    approvalMode: options?.approvalMode ?? getDefaultApprovalMode(),
-    allowedTools: options?.allowedTools ?? "",
-    decoration: {
-      icon: options?.decoration?.icon ?? project?.icon ?? defaultIcons[idx % defaultIcons.length],
-      color: options?.decoration?.color ?? project?.color ?? palette,
-      frame: options?.decoration?.frame ?? "ring",
-    },
-    messages: [],
-    status: "idle",
-    usage: { ...DEFAULT_USAGE, contextLimit: HARNESS_CONTEXT_LIMITS[harness] },
-    createdAt: now,
-    updatedAt: now,
-  };
-}
 
 function normalizeTab(t: TabSession): TabSession {
   const harness: HarnessKind =
@@ -255,7 +143,58 @@ export function saveActiveTabId(id: string | null): void {
 }
 
 const CLOSED_TABS_KEY = "lgh.closedTabs.v1";
-const MAX_CLOSED_TABS = 40;
+const MAX_CLOSED_TABS = 20;
+const MAX_CLOSED_TOOL_OUTPUT_CHARS = 8000;
+
+function sanitizeClosedTab(record: ClosedTabRecord): ClosedTabRecord {
+  const hasPreview = Boolean(record.tab.draftAttachments?.some((a) => a.previewDataUrl));
+  const hasLongOutput = record.tab.messages.some((m) =>
+    Boolean(
+      m.toolCalls?.some(
+        (tc) => typeof tc.output === "string" && tc.output.length > MAX_CLOSED_TOOL_OUTPUT_CHARS
+      )
+    )
+  );
+  if (!hasPreview && !hasLongOutput) return record;
+
+  return {
+    ...record,
+    tab: {
+      ...record.tab,
+      ...(hasPreview
+        ? {
+            draftAttachments: record.tab.draftAttachments?.map(
+              ({ previewDataUrl: _drop, ...rest }) => rest
+            ),
+          }
+        : {}),
+      ...(hasLongOutput
+        ? {
+            messages: record.tab.messages.map((m) => {
+              const needsTrunc = m.toolCalls?.some(
+                (tc) =>
+                  typeof tc.output === "string" &&
+                  tc.output.length > MAX_CLOSED_TOOL_OUTPUT_CHARS
+              );
+              if (!needsTrunc) return m;
+              return {
+                ...m,
+                toolCalls: m.toolCalls?.map((tc) =>
+                  typeof tc.output === "string" &&
+                  tc.output.length > MAX_CLOSED_TOOL_OUTPUT_CHARS
+                    ? {
+                        ...tc,
+                        output: `${tc.output.slice(0, MAX_CLOSED_TOOL_OUTPUT_CHARS)}\n… [truncated]`,
+                      }
+                    : tc
+                ),
+              };
+            }),
+          }
+        : {}),
+    },
+  };
+}
 
 export function loadClosedTabs(): ClosedTabRecord[] {
   try {
@@ -277,7 +216,10 @@ export function loadClosedTabs(): ClosedTabRecord[] {
 export function saveClosedTabs(closedTabs: ClosedTabRecord[]): void {
   if (isTauriRuntime()) return;
   try {
-    localStorage.setItem(CLOSED_TABS_KEY, JSON.stringify(closedTabs.slice(0, MAX_CLOSED_TABS)));
+    localStorage.setItem(
+      CLOSED_TABS_KEY,
+      JSON.stringify(closedTabs.slice(0, MAX_CLOSED_TABS).map(sanitizeClosedTab))
+    );
   } catch {
     // ignore quota errors
   }
@@ -349,17 +291,9 @@ export async function savePersistedState(state: PersistedState): Promise<void> {
             }
           : t
       ),
-      closedTabs: (state.closedTabs ?? []).slice(0, MAX_CLOSED_TABS).map((r) => ({
-        ...r,
-        tab: r.tab.draftAttachments?.some((a) => a.previewDataUrl)
-          ? {
-              ...r.tab,
-              draftAttachments: r.tab.draftAttachments.map(
-                ({ previewDataUrl: _drop, ...rest }) => rest
-              ),
-            }
-          : r.tab,
-      })),
+      closedTabs: (state.closedTabs ?? [])
+        .slice(0, MAX_CLOSED_TABS)
+        .map(sanitizeClosedTab),
     };
     await invoke("save_app_state", { json: JSON.stringify(sanitized) });
   } catch {

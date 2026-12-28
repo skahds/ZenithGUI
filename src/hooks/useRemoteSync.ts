@@ -28,6 +28,7 @@ import type {
 
 export interface UseRemoteSyncOptions {
   hydrated: boolean;
+  mobileServerRunning?: boolean;
   projects: Project[];
   tabs: TabSession[];
   activeTabId: string | null;
@@ -52,6 +53,7 @@ function parseRunSeq(runId: string): number {
 
 export function useRemoteSync({
   hydrated,
+  mobileServerRunning = true,
   projects,
   tabs,
   activeTabId,
@@ -85,7 +87,10 @@ export function useRemoteSync({
   const skipNextSaveRef = useRef(false);
   const didInitSyncRef = useRef(false);
   const prevStructuralSigRef = useRef("");
+  const prevNonDraftSigRef = useRef("");
   const prevRunningCountRef = useRef(0);
+  const mobileServerRunningRef = useRef(mobileServerRunning);
+  mobileServerRunningRef.current = mobileServerRunning;
 
   const runningCount = tabs.filter(
     (t) => t.status === "running" || t.status === "compacting"
@@ -98,13 +103,28 @@ export function useRemoteSync({
         `${t.id}|${t.status}|${t.title}|${t.messages.length}|${t.model}|${t.effort ?? ""}|${t.approvalMode}|${t.allowedTools}|${t.cliSessionId ?? ""}|${t.projectId ?? ""}`
     ),
   ].join(";;");
+  const nonDraftSig = [
+    structuralSig,
+    activeTabId ?? "",
+    closedTabs.length,
+    closedTabs[0]?.tab.id ?? "",
+    lastSelection ? `${lastSelection.harness}:${lastSelection.model}` : "",
+    lastApprovalMode ?? "",
+    projects.map((p) => `${p.id}:${p.name}:${p.lastUsedAt}`).join(","),
+    ...tabs.map((t) => {
+      const lastMsg = t.messages[t.messages.length - 1];
+      return `${t.id}|${t.titleLocked ? 1 : 0}|${t.draftAttachments?.length ?? 0}|${t.queuedPrompts?.length ?? 0}|${t.usage.contextUsed}|${t.decoration.icon}:${t.decoration.color}:${t.decoration.frame}|${lastMsg ? `${lastMsg.id}:${lastMsg.content.length}:${lastMsg.thinking?.length ?? 0}:${lastMsg.toolCalls?.length ?? 0}:${lastMsg.permissionRequests?.length ?? 0}:${lastMsg.isStreaming ? 1 : 0}` : ""}`;
+    }),
+  ].join(";;");
 
   // Immediately save on run completion & structural changes, push silent
-  // throttled live-state updates during pure token streaming, and debounce
-  // idle saves at 600ms so desktop edits appear snappily on mobile.
+  // throttled live-state updates during pure token streaming (only when mobile
+  // server is running, excluding closedTabs and base64 previews), and debounce
+  // idle saves at 600ms for structural/message changes or 4000ms for draft-only edits.
   const lastLiveSyncAtRef = useRef(0);
   const liveSyncTimerRef = useRef<number | null>(null);
   const idleSaveTimerRef = useRef<number | null>(null);
+  const idleSaveIsDraftOnlyRef = useRef(false);
   const latestStateRef = useRef<{
     projects: Project[];
     tabs: TabSession[];
@@ -128,6 +148,7 @@ export function useRemoteSync({
     if (!didInitSyncRef.current) {
       didInitSyncRef.current = true;
       prevStructuralSigRef.current = structuralSig;
+      prevNonDraftSigRef.current = nonDraftSig;
       prevRunningCountRef.current = runningCount;
       return;
     }
@@ -135,13 +156,16 @@ export function useRemoteSync({
     if (skipNextSaveRef.current) {
       skipNextSaveRef.current = false;
       prevStructuralSigRef.current = structuralSig;
+      prevNonDraftSigRef.current = nonDraftSig;
       prevRunningCountRef.current = runningCount;
       return;
     }
 
     const structuralChanged = structuralSig !== prevStructuralSigRef.current;
+    const nonDraftChanged = nonDraftSig !== prevNonDraftSigRef.current;
     const runJustFinished = runningCount < prevRunningCountRef.current;
     prevStructuralSigRef.current = structuralSig;
+    prevNonDraftSigRef.current = nonDraftSig;
     prevRunningCountRef.current = runningCount;
 
     const clearTimers = () => {
@@ -152,6 +176,7 @@ export function useRemoteSync({
       if (idleSaveTimerRef.current !== null) {
         window.clearTimeout(idleSaveTimerRef.current);
         idleSaveTimerRef.current = null;
+        idleSaveIsDraftOnlyRef.current = false;
       }
     };
 
@@ -171,14 +196,38 @@ export function useRemoteSync({
       if (idleSaveTimerRef.current !== null) {
         window.clearTimeout(idleSaveTimerRef.current);
         idleSaveTimerRef.current = null;
+        idleSaveIsDraftOnlyRef.current = false;
+      }
+      if (!mobileServerRunningRef.current) {
+        if (liveSyncTimerRef.current !== null) {
+          window.clearTimeout(liveSyncTimerRef.current);
+          liveSyncTimerRef.current = null;
+        }
+        return;
       }
       const pushLive = () => {
         liveSyncTimerRef.current = null;
+        if (!mobileServerRunningRef.current) return;
         const snap = latestStateRef.current;
         if (!snap) return;
         lastLiveSyncAtRef.current = Date.now();
+        const sanitizedTabs = snap.tabs.map((t) =>
+          t.draftAttachments?.some((a) => a.previewDataUrl)
+            ? {
+                ...t,
+                draftAttachments: t.draftAttachments.map(
+                  ({ previewDataUrl: _drop, ...rest }) => rest
+                ),
+              }
+            : t
+        );
         void invoke("sync_mobile_live_state", {
-          json: JSON.stringify({ version: 1, ...snap }),
+          json: JSON.stringify({
+            version: 1,
+            ...snap,
+            tabs: sanitizedTabs,
+            closedTabs: [],
+          }),
           broadcast: false,
         }).catch(() => {});
       };
@@ -197,24 +246,37 @@ export function useRemoteSync({
         window.clearTimeout(liveSyncTimerRef.current);
         liveSyncTimerRef.current = null;
       }
+      // Keep an already-scheduled faster (non-draft) save intact if only draft changed afterwards
+      const isDraftOnly = !nonDraftChanged;
+      if (
+        isDraftOnly &&
+        idleSaveTimerRef.current !== null &&
+        !idleSaveIsDraftOnlyRef.current
+      ) {
+        return;
+      }
       if (idleSaveTimerRef.current !== null) {
         window.clearTimeout(idleSaveTimerRef.current);
       }
+      idleSaveIsDraftOnlyRef.current = isDraftOnly;
+      const delayMs = isDraftOnly ? 4000 : 600;
       idleSaveTimerRef.current = window.setTimeout(() => {
         idleSaveTimerRef.current = null;
+        idleSaveIsDraftOnlyRef.current = false;
         const snap = latestStateRef.current;
         if (!snap) return;
         void savePersistedState({
           version: 1,
           ...snap,
         });
-      }, 600);
+      }, delayMs);
     }
   }, [
     hydrated,
     anyTabRunning,
     runningCount,
     structuralSig,
+    nonDraftSig,
     projects,
     tabs,
     activeTabId,

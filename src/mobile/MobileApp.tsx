@@ -21,7 +21,7 @@ import {
   getDefaultApprovalMode,
   makeId,
   saveLastApprovalMode,
-} from "../store";
+} from "../utils/tabHelpers";
 import {
   formatEffortLabel,
   groupModels,
@@ -118,12 +118,25 @@ export default function MobileApp() {
     [state?.tabs]
   );
 
-  const pendingPermCount = (tab: TabSession): number =>
-    tab.messages.reduce(
-      (sum, m) =>
-        sum + (m.permissionRequests?.filter((p) => p.status === "pending").length ?? 0),
-      0
-    );
+  const pendingPermCountByTab = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const tab of state?.tabs ?? []) {
+      const count = tab.messages.reduce(
+        (sum, m) =>
+          sum +
+          (m.permissionRequests?.filter((p) => p.status === "pending").length ??
+            0),
+        0
+      );
+      map.set(tab.id, count);
+    }
+    return map;
+  }, [state?.tabs]);
+
+  const pendingPermCount = useCallback(
+    (tab: TabSession): number => pendingPermCountByTab.get(tab.id) ?? 0,
+    [pendingPermCountByTab]
+  );
 
   const allProjectChoices = useMemo(() => {
     const saved = (state?.projects ?? []).map((p) => ({
@@ -249,11 +262,14 @@ export default function MobileApp() {
     setTokenInput("");
   };
 
-  const handleSelectTab = async (tabId: string) => {
-    if (!state) return;
-    // Tab selection on mobile is local so it doesn't hijack desktop's active tab
-    setState((prev) => (prev ? { ...prev, activeTabId: tabId } : prev));
-  };
+  const handleSelectTab = useCallback(
+    async (tabId: string) => {
+      if (!stateRef.current) return;
+      // Tab selection on mobile is local so it doesn't hijack desktop's active tab
+      setState((prev) => (prev ? { ...prev, activeTabId: tabId } : prev));
+    },
+    [setState, stateRef]
+  );
 
   const handleSend = async () => {
     if (sendingRef.current || isBusy) return;
@@ -533,6 +549,37 @@ export default function MobileApp() {
       setUploadingAttachment(false);
     }
   };
+
+  const handleSendRef = useRef(handleSend);
+  handleSendRef.current = handleSend;
+  const stableOnSend = useCallback(() => {
+    void handleSendRef.current();
+  }, []);
+
+  const handleCancelRef = useRef(handleCancel);
+  handleCancelRef.current = handleCancel;
+  const stableOnCancel = useCallback(() => {
+    void handleCancelRef.current();
+  }, []);
+
+  const handleCompactRef = useRef(handleCompact);
+  handleCompactRef.current = handleCompact;
+  const stableOnCompact = useCallback(() => {
+    void handleCompactRef.current();
+  }, []);
+
+  const handleFilePickRef = useRef(handleFilePick);
+  handleFilePickRef.current = handleFilePick;
+  const stableOnFilePick = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      void handleFilePickRef.current(e);
+    },
+    []
+  );
+
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setDraftAttachments((prev) => prev.filter((x) => x.id !== id));
+  }, []);
 
   const openNewChatSheet = async () => {
     setProjectSearch("");
@@ -916,7 +963,7 @@ export default function MobileApp() {
         contextPct={contextPct}
         isBusy={isBusy}
         onSelectTab={handleSelectTab}
-        onCompact={handleCompact}
+        onCompact={stableOnCompact}
       />
 
       <MobileChatStream
@@ -937,12 +984,10 @@ export default function MobileApp() {
         composerText={composerText}
         draftAttachments={draftAttachments}
         onComposerTextChange={setComposerText}
-        onRemoveAttachment={(id) =>
-          setDraftAttachments((prev) => prev.filter((x) => x.id !== id))
-        }
-        onFilePick={handleFilePick}
-        onSend={handleSend}
-        onCancel={handleCancel}
+        onRemoveAttachment={handleRemoveAttachment}
+        onFilePick={stableOnFilePick}
+        onSend={stableOnSend}
+        onCancel={stableOnCancel}
       />
 
       {/* Agents Sheet */}

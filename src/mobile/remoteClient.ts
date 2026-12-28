@@ -11,7 +11,7 @@ import type {
   PersistedState,
   TranscriptMessage,
 } from "../types";
-import type { ThemePalette } from "../themes";
+import type { ThemePalette } from "../utils/themeApply";
 
 const TOKEN_KEY = "zenith.mobile.token.v1";
 

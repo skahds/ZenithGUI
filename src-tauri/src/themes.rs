@@ -294,69 +294,77 @@ fn scan_characters(dir: &Path) -> Vec<ThemeCharacter> {
 }
 
 #[tauri::command]
-pub fn ensure_theme_folder(folder: String) -> Result<String, String> {
-    let trimmed = folder.trim();
-    if trimmed.is_empty() {
-        return Err("Theme folder path cannot be empty.".to_string());
-    }
-    let root = PathBuf::from(trimmed);
-    for sub in ["palettes", "backgrounds", "icons", "characters"] {
-        fs::create_dir_all(root.join(sub))
-            .map_err(|e| format!("Failed to create theme subfolder '{}': {}", sub, e))?;
-    }
-    Ok(root.to_string_lossy().to_string())
+pub async fn ensure_theme_folder(folder: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = folder.trim();
+        if trimmed.is_empty() {
+            return Err("Theme folder path cannot be empty.".to_string());
+        }
+        let root = PathBuf::from(trimmed);
+        for sub in ["palettes", "backgrounds", "icons", "characters"] {
+            fs::create_dir_all(root.join(sub))
+                .map_err(|e| format!("Failed to create theme subfolder '{}': {}", sub, e))?;
+        }
+        Ok(root.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Theme folder task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn scan_theme_folder(folder: String) -> Result<ThemeCatalog, String> {
-    let trimmed = folder.trim();
-    if trimmed.is_empty() {
-        return Ok(ThemeCatalog {
-            root: String::new(),
-            exists: false,
-            palettes: Vec::new(),
-            backgrounds: Vec::new(),
-            icons: Vec::new(),
-            characters: Vec::new(),
-        });
-    }
-    let root = PathBuf::from(trimmed);
-    if !root.exists() || !root.is_dir() {
-        return Ok(ThemeCatalog {
-            root: root.to_string_lossy().to_string(),
-            exists: false,
-            palettes: Vec::new(),
-            backgrounds: Vec::new(),
-            icons: Vec::new(),
-            characters: Vec::new(),
-        });
-    }
+pub async fn scan_theme_folder(folder: String) -> Result<ThemeCatalog, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = folder.trim();
+        if trimmed.is_empty() {
+            return Ok(ThemeCatalog {
+                root: String::new(),
+                exists: false,
+                palettes: Vec::new(),
+                backgrounds: Vec::new(),
+                icons: Vec::new(),
+                characters: Vec::new(),
+            });
+        }
+        let root = PathBuf::from(trimmed);
+        if !root.exists() || !root.is_dir() {
+            return Ok(ThemeCatalog {
+                root: root.to_string_lossy().to_string(),
+                exists: false,
+                palettes: Vec::new(),
+                backgrounds: Vec::new(),
+                icons: Vec::new(),
+                characters: Vec::new(),
+            });
+        }
 
-    let mut palettes = Vec::new();
-    if let Ok(entries) = fs::read_dir(root.join("palettes")) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() && ext_lower(&p) == "json" {
-                if let Some(pal) = parse_palette_file(&p) {
-                    palettes.push(pal);
+        let mut palettes = Vec::new();
+        if let Ok(entries) = fs::read_dir(root.join("palettes")) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && ext_lower(&p) == "json" {
+                    if let Some(pal) = parse_palette_file(&p) {
+                        palettes.push(pal);
+                    }
                 }
             }
         }
-    }
-    palettes.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+        palettes.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
 
-    let backgrounds = scan_assets(&root.join("backgrounds"), BG_EXTS);
-    let icons = scan_assets(&root.join("icons"), IMAGE_EXTS);
-    let characters = scan_characters(&root.join("characters"));
+        let backgrounds = scan_assets(&root.join("backgrounds"), BG_EXTS);
+        let icons = scan_assets(&root.join("icons"), IMAGE_EXTS);
+        let characters = scan_characters(&root.join("characters"));
 
-    Ok(ThemeCatalog {
-        root: root.to_string_lossy().to_string(),
-        exists: true,
-        palettes,
-        backgrounds,
-        icons,
-        characters,
+        Ok(ThemeCatalog {
+            root: root.to_string_lossy().to_string(),
+            exists: true,
+            palettes,
+            backgrounds,
+            icons,
+            characters,
+        })
     })
+    .await
+    .map_err(|e| format!("Theme scan task failed: {}", e))?
 }
 
 #[tauri::command]

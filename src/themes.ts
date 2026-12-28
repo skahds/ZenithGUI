@@ -1,13 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "./platform";
+import type { ThemePalette } from "./utils/themeApply";
 
-export interface ThemePalette {
-  id: string;
-  label: string;
-  mode: string;
-  path: string;
-  variables: Record<string, string>;
-}
+export {
+  MANAGED_CSS_VARS,
+  applyPaletteToDocument,
+  type ThemePalette,
+} from "./utils/themeApply";
 
 export interface ThemeAsset {
   id: string;
@@ -67,25 +66,6 @@ export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
   characterScale: 1,
 };
 
-export const MANAGED_CSS_VARS = [
-  "--bg-root",
-  "--bg-panel",
-  "--bg-elevated",
-  "--bg-hover",
-  "--bg-input",
-  "--border",
-  "--border-strong",
-  "--text-primary",
-  "--text-secondary",
-  "--text-muted",
-  "--accent",
-  "--accent-strong",
-  "--accent-soft",
-  "--indigo",
-  "--warn",
-  "--danger",
-];
-
 export function loadThemeSettings(): ThemeSettings {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -109,26 +89,6 @@ export function saveThemeSettings(settings: ThemeSettings): void {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
   } catch {
     // ignore storage quota errors
-  }
-}
-
-export function applyPaletteToDocument(palette: ThemePalette | null): void {
-  const root = document.documentElement;
-  for (const key of MANAGED_CSS_VARS) {
-    root.style.removeProperty(key);
-  }
-  if (!palette) {
-    root.style.removeProperty("color-scheme");
-    return;
-  }
-  root.style.setProperty(
-    "color-scheme",
-    palette.mode === "light" ? "light" : "dark"
-  );
-  for (const [key, value] of Object.entries(palette.variables)) {
-    if (key.startsWith("--") && typeof value === "string") {
-      root.style.setProperty(key, value);
-    }
   }
 }
 

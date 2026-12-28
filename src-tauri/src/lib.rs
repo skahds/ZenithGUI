@@ -21,7 +21,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
 
@@ -333,17 +333,35 @@ fn cancel_cli_run(
 }
 
 #[tauri::command]
+async fn close_cli_tab(app: AppHandle, tab_id: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let manager = app.state::<SubprocessManager>();
+        let dsh_manager = app.state::<dsh_acp::DshAcpManager>();
+        let oc_manager = app.state::<opencode_acp::OpencodeAcpManager>();
+        manager.cancel(&tab_id);
+        dsh_manager.close_tab(&tab_id);
+        oc_manager.close_tab(&tab_id);
+    })
+    .await;
+}
+
+#[tauri::command]
 fn get_remote_control_status(rc: State<'_, RemoteControlManager>) -> Vec<RemoteControlStatus> {
     rc.statuses()
 }
 
 #[tauri::command]
-fn start_remote_control(
-    rc: State<'_, RemoteControlManager>,
+async fn start_remote_control(
+    app: AppHandle,
     harness: String,
     project_path: Option<String>,
 ) -> Result<RemoteControlStatus, String> {
-    rc.start(&harness, project_path.as_deref())
+    tauri::async_runtime::spawn_blocking(move || {
+        let rc = app.state::<RemoteControlManager>();
+        rc.start(&harness, project_path.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Failed to start remote control: {}", e))?
 }
 
 #[tauri::command]
@@ -587,26 +605,50 @@ pub(crate) fn write_state_file_only_unlocked(app: &AppHandle, json: &str) -> Res
     Ok(())
 }
 
+pub(crate) fn save_app_state_with_value_unlocked(
+    app: &AppHandle,
+    json: &str,
+    value: Arc<serde_json::Value>,
+) -> Result<(), String> {
+    write_state_file_only_unlocked(app, json)?;
+    if let Some(ms) = app.try_state::<mobile_server::MobileServerManager>() {
+        if ms.is_running() {
+            ms.set_live_state_arc(Some(value), true);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn save_app_state_unlocked(app: &AppHandle, json: &str) -> Result<(), String> {
     write_state_file_only_unlocked(app, json)?;
     if let Some(ms) = app.try_state::<mobile_server::MobileServerManager>() {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json) {
-            ms.set_live_state(Some(val), true);
+        if ms.is_running() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(json) {
+                ms.set_live_state(Some(val), true);
+            }
         }
     }
     Ok(())
 }
 
 #[tauri::command]
-fn load_app_state(app: AppHandle) -> Result<Option<String>, String> {
-    let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
-    load_app_state_unlocked(&app)
+async fn load_app_state(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+        load_app_state_unlocked(&app)
+    })
+    .await
+    .map_err(|e| format!("Failed to load app state: {}", e))?
 }
 
 #[tauri::command]
-fn save_app_state(app: AppHandle, json: String) -> Result<(), String> {
-    let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
-    save_app_state_unlocked(&app, &json)
+async fn save_app_state(app: AppHandle, json: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+        save_app_state_unlocked(&app, &json)
+    })
+    .await
+    .map_err(|e| format!("Failed to save app state: {}", e))?
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -1031,11 +1073,25 @@ async fn generate_session_title(
 }
 
 #[tauri::command]
-fn get_mobile_server_status(
+async fn get_mobile_server_status(
     app: AppHandle,
-    ms: State<'_, mobile_server::MobileServerManager>,
 ) -> mobile_server::MobileServerStatus {
-    ms.status(&app)
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ms = app_clone.state::<mobile_server::MobileServerManager>();
+        ms.status(&app_clone)
+    })
+    .await
+    .unwrap_or_else(|_| mobile_server::MobileServerStatus {
+        running: false,
+        port: 4177,
+        token: String::new(),
+        urls: Vec::new(),
+        lan_ip: None,
+        tailscale_ip: None,
+        client_count: 0,
+        error: Some("Failed to query mobile server status".to_string()),
+    })
 }
 
 #[tauri::command]
@@ -1073,15 +1129,30 @@ fn sync_mobile_theme(
 }
 
 #[tauri::command]
-fn sync_mobile_live_state(
-    ms: State<'_, mobile_server::MobileServerManager>,
+async fn sync_mobile_live_state(
+    app: AppHandle,
     json: String,
     broadcast: Option<bool>,
 ) -> Result<(), String> {
-    let val = serde_json::from_str::<serde_json::Value>(&json)
-        .map_err(|e| format!("Invalid live state JSON: {}", e))?;
-    ms.set_live_state(Some(val), broadcast.unwrap_or(false));
-    Ok(())
+    {
+        let ms = app.state::<mobile_server::MobileServerManager>();
+        if !ms.is_running() {
+            return Ok(());
+        }
+    }
+    let do_broadcast = broadcast.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let ms = app.state::<mobile_server::MobileServerManager>();
+        if !ms.is_running() {
+            return Ok(());
+        }
+        let val = serde_json::from_str::<serde_json::Value>(&json)
+            .map_err(|e| format!("Invalid live state JSON: {}", e))?;
+        ms.set_live_state(Some(val), do_broadcast);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Failed to sync mobile live state: {}", e))?
 }
 
 #[tauri::command]
@@ -1155,6 +1226,7 @@ pub fn run() {
             start_cli_compact,
             respond_permission,
             cancel_cli_run,
+            close_cli_tab,
             get_remote_control_status,
             start_remote_control,
             stop_remote_control,

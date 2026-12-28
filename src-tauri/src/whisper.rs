@@ -196,12 +196,13 @@ pub async fn transcribe_audio(
         );
     };
 
-    let wav_bytes = decode_base64(&wav_base64)?;
-    if wav_bytes.len() < 44 {
-        return Ok(String::new());
-    }
-
     tauri::async_runtime::spawn_blocking(move || {
+        let wav_bytes = decode_base64(&wav_base64)?;
+        drop(wav_base64);
+        if wav_bytes.len() < 44 {
+            return Ok(String::new());
+        }
+
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -210,6 +211,7 @@ pub async fn transcribe_audio(
         let tmp_wav = std::env::temp_dir().join(format!("zenith-whisper-{}-{}.wav", ts, seq));
         fs::write(&tmp_wav, &wav_bytes)
             .map_err(|e| format!("Failed to write temp audio file: {}", e))?;
+        drop(wav_bytes);
         let _guard = TempFileGuard(tmp_wav.clone());
 
         let mut cmd = Command::new(&bin);

@@ -509,8 +509,7 @@ pub fn parse_line(line: &str, state: &mut ClaudeParseState) -> Vec<NormalizedEve
                             .to_string();
                         let name = state
                             .last_tool_names
-                            .get(&id)
-                            .cloned()
+                            .remove(&id)
                             .unwrap_or_else(|| "tool".to_string());
                         let output = block
                             .get("content")

@@ -13,6 +13,12 @@ export function useChatFind({ streamRef, messages }: UseChatFindOptions) {
   const [findMatchCount, setFindMatchCount] = useState(0);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const findRangesRef = useRef<Range[]>([]);
+  const prevTriggerRef = useRef({
+    findOpen: false,
+    findQuery: "",
+    findMatchIdx: 0,
+  });
+  const debounceTimerRef = useRef<number | null>(null);
 
   // Open custom find bar on Ctrl+F (dispatched from App.tsx)
   useEffect(() => {
@@ -31,7 +37,19 @@ export function useChatFind({ streamRef, messages }: UseChatFindOptions) {
     return () => window.removeEventListener("zenith-open-find", onOpenFind);
   }, []);
 
-  // Recompute text matches in .chat-stream using CSS Custom Highlight API (no DOM mutation)
+  // Clear CSS highlights on unmount
+  useEffect(() => {
+    return () => {
+      const cssAny = CSS as unknown as {
+        highlights?: Map<string, unknown>;
+      };
+      cssAny.highlights?.delete("chat-find");
+      cssAny.highlights?.delete("chat-find-active");
+    };
+  }, []);
+
+  // Recompute text matches in .chat-stream using CSS Custom Highlight API (no DOM mutation).
+  // Runs immediately on query/open/index changes; debounces streaming `messages` updates.
   useEffect(() => {
     const cssAny = CSS as unknown as {
       highlights?: Map<string, unknown>;
@@ -45,6 +63,18 @@ export function useChatFind({ streamRef, messages }: UseChatFindOptions) {
       cssAny.highlights?.delete("chat-find-active");
     };
 
+    const prev = prevTriggerRef.current;
+    const immediateChange =
+      prev.findOpen !== findOpen ||
+      prev.findQuery !== findQuery ||
+      prev.findMatchIdx !== findMatchIdx;
+    prevTriggerRef.current = { findOpen, findQuery, findMatchIdx };
+
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+
     const needle = findOpen ? findQuery.trim().toLowerCase() : "";
     const container = streamRef.current;
     if (!needle || !container) {
@@ -55,44 +85,60 @@ export function useChatFind({ streamRef, messages }: UseChatFindOptions) {
       return;
     }
 
-    const ranges: Range[] = [];
-    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-    let node: Node | null;
-    while ((node = walker.nextNode())) {
-      const text = node.textContent ?? "";
-      const lower = text.toLowerCase();
-      let from = 0;
-      while (from <= lower.length - needle.length) {
-        const idx = lower.indexOf(needle, from);
-        if (idx === -1) break;
-        const range = document.createRange();
-        range.setStart(node, idx);
-        range.setEnd(node, idx + needle.length);
-        ranges.push(range);
-        from = idx + needle.length;
+    const runScan = () => {
+      const ranges: Range[] = [];
+      const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+      let node: Node | null;
+      while ((node = walker.nextNode())) {
+        const text = node.textContent ?? "";
+        const lower = text.toLowerCase();
+        let from = 0;
+        while (from <= lower.length - needle.length) {
+          const idx = lower.indexOf(needle, from);
+          if (idx === -1) break;
+          const range = document.createRange();
+          range.setStart(node, idx);
+          range.setEnd(node, idx + needle.length);
+          ranges.push(range);
+          from = idx + needle.length;
+        }
       }
-    }
 
-    findRangesRef.current = ranges;
-    setFindMatchCount(ranges.length);
-    const clampedIdx = ranges.length > 0 ? Math.min(findMatchIdx, ranges.length - 1) : 0;
-    if (clampedIdx !== findMatchIdx) {
-      setFindMatchIdx(clampedIdx);
-    }
-
-    if (cssAny.highlights && HighlightCtor) {
-      if (ranges.length > 0) {
-        cssAny.highlights.set("chat-find", new HighlightCtor(...ranges));
-        cssAny.highlights.set(
-          "chat-find-active",
-          new HighlightCtor(ranges[clampedIdx])
-        );
-      } else {
-        clearHighlights();
+      findRangesRef.current = ranges;
+      setFindMatchCount(ranges.length);
+      const clampedIdx = ranges.length > 0 ? Math.min(findMatchIdx, ranges.length - 1) : 0;
+      if (clampedIdx !== findMatchIdx) {
+        setFindMatchIdx(clampedIdx);
       }
+
+      if (cssAny.highlights && HighlightCtor) {
+        if (ranges.length > 0) {
+          cssAny.highlights.set("chat-find", new HighlightCtor(...ranges));
+          cssAny.highlights.set(
+            "chat-find-active",
+            new HighlightCtor(ranges[clampedIdx])
+          );
+        } else {
+          clearHighlights();
+        }
+      }
+    };
+
+    if (immediateChange) {
+      runScan();
+    } else {
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        runScan();
+      }, 220);
     }
 
-    return clearHighlights;
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
   }, [findOpen, findQuery, findMatchIdx, messages, streamRef]);
 
   function scrollToFindMatch(index: number) {

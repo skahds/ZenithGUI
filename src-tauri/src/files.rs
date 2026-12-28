@@ -153,169 +153,177 @@ fn resolve_existing_dir_in_project(
 }
 
 #[tauri::command]
-pub fn list_project_dir(
+pub async fn list_project_dir(
     project_path: String,
     dir_path: Option<String>,
 ) -> Result<Vec<DirEntryItem>, String> {
-    let (_root, target) = resolve_existing_dir_in_project(&project_path, dir_path.as_deref())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_root, target) = resolve_existing_dir_in_project(&project_path, dir_path.as_deref())?;
 
-    let entries = fs::read_dir(&target)
-        .map_err(|e| format!("Failed to read directory '{}': {}", target.display(), e))?;
+        let entries = fs::read_dir(&target)
+            .map_err(|e| format!("Failed to read directory '{}': {}", target.display(), e))?;
 
-    let mut items = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let is_dir = meta.is_dir();
-        let ext = if is_dir {
-            String::new()
-        } else {
-            path.extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default()
-        };
-        items.push(DirEntryItem {
-            name,
-            path: normalize_display_path(&path),
-            is_dir,
-            size: if is_dir { 0 } else { meta.len() },
-            ext,
+        let mut items = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let is_dir = meta.is_dir();
+            let ext = if is_dir {
+                String::new()
+            } else {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default()
+            };
+            items.push(DirEntryItem {
+                name,
+                path: normalize_display_path(&path),
+                is_dir,
+                size: if is_dir { 0 } else { meta.len() },
+                ext,
+            });
+        }
+
+        items.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
         });
-    }
 
-    items.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-    });
-
-    Ok(items)
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("Directory listing task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn read_file_preview(
+pub async fn read_file_preview(
     project_path: String,
     file_path: String,
 ) -> Result<FilePreviewData, String> {
-    let trimmed = file_path.trim();
-    if trimmed.is_empty() {
-        return Err("File path cannot be empty.".to_string());
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = file_path.trim();
+        if trimmed.is_empty() {
+            return Err("File path cannot be empty.".to_string());
+        }
 
-    let candidate = PathBuf::from(trimmed);
-    let resolved = if candidate.is_absolute() {
-        candidate
-    } else {
-        PathBuf::from(&project_path).join(candidate)
-    };
+        let candidate = PathBuf::from(trimmed);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else {
+            PathBuf::from(&project_path).join(candidate)
+        };
 
-    let canonical = fs::canonicalize(&resolved)
-        .map_err(|e| format!("File not found '{}': {}", resolved.display(), e))?;
-    let meta = fs::metadata(&canonical)
-        .map_err(|e| format!("Cannot read metadata for '{}': {}", canonical.display(), e))?;
+        let canonical = fs::canonicalize(&resolved)
+            .map_err(|e| format!("File not found '{}': {}", resolved.display(), e))?;
+        let meta = fs::metadata(&canonical)
+            .map_err(|e| format!("Cannot read metadata for '{}': {}", canonical.display(), e))?;
 
-    if !meta.is_file() {
-        return Err(format!("Path is not a file: {}", canonical.display()));
-    }
+        if !meta.is_file() {
+            return Err(format!("Path is not a file: {}", canonical.display()));
+        }
 
-    let size = meta.len();
-    let name = canonical
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file")
-        .to_string();
-    let ext = canonical
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+        let size = meta.len();
+        let name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let ext = canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
 
-    let (mut kind, mime, language) = classify_extension(&ext, &name);
-    let display_path = normalize_display_path(&canonical);
+        let (mut kind, mime, language) = classify_extension(&ext, &name);
+        let display_path = normalize_display_path(&canonical);
 
-    if kind == "image" || kind == "audio" || kind == "video" {
-        if size > MAX_MEDIA_BYTES {
+        if kind == "image" || kind == "audio" || kind == "video" {
+            if size > MAX_MEDIA_BYTES {
+                return Ok(FilePreviewData {
+                    path: display_path,
+                    name,
+                    ext,
+                    kind: "binary".to_string(),
+                    mime: mime.to_string(),
+                    size,
+                    content: None,
+                    truncated: false,
+                    language: language.to_string(),
+                    note: Some("File exceeds 25 MB inline preview limit.".to_string()),
+                });
+            }
+            // Media is streamed directly from disk via Tauri's asset:// protocol on the frontend,
+            // avoiding loading up to 25 MB into RAM and base64-encoding it over JSON IPC.
             return Ok(FilePreviewData {
                 path: display_path,
                 name,
                 ext,
-                kind: "binary".to_string(),
+                kind: kind.to_string(),
                 mime: mime.to_string(),
                 size,
                 content: None,
                 truncated: false,
                 language: language.to_string(),
-                note: Some("File exceeds 25 MB inline preview limit.".to_string()),
+                note: None,
             });
         }
-        // Media is streamed directly from disk via Tauri's asset:// protocol on the frontend,
-        // avoiding loading up to 25 MB into RAM and base64-encoding it over JSON IPC.
-        return Ok(FilePreviewData {
+
+        let mut file = File::open(&canonical)
+            .map_err(|e| format!("Failed to open file: {}", e))?;
+        let to_read = (size as usize).min(MAX_TEXT_BYTES);
+        let mut buf = vec![0u8; to_read];
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read file: {}", e))?;
+        buf.truncate(n);
+
+        if kind == "unknown" {
+            let probe_len = n.min(8192);
+            if buf[..probe_len].contains(&0) {
+                return Ok(FilePreviewData {
+                    path: display_path,
+                    name,
+                    ext,
+                    kind: "binary".to_string(),
+                    mime: mime.to_string(),
+                    size,
+                    content: None,
+                    truncated: false,
+                    language: "text".to_string(),
+                    note: Some("Binary file cannot be previewed as text.".to_string()),
+                });
+            }
+            kind = "text";
+        }
+
+        let truncated = size as usize > MAX_TEXT_BYTES;
+        let text = String::from_utf8_lossy(&buf).into_owned();
+
+        Ok(FilePreviewData {
             path: display_path,
             name,
             ext,
             kind: kind.to_string(),
             mime: mime.to_string(),
             size,
-            content: None,
-            truncated: false,
+            content: Some(text),
+            truncated,
             language: language.to_string(),
-            note: None,
-        });
-    }
-
-    let mut file = File::open(&canonical)
-        .map_err(|e| format!("Failed to open file: {}", e))?;
-    let to_read = (size as usize).min(MAX_TEXT_BYTES);
-    let mut buf = vec![0u8; to_read];
-    let n = file
-        .read(&mut buf)
-        .map_err(|e| format!("Failed to read file: {}", e))?;
-    buf.truncate(n);
-
-    if kind == "unknown" {
-        let probe_len = n.min(8192);
-        if buf[..probe_len].contains(&0) {
-            return Ok(FilePreviewData {
-                path: display_path,
-                name,
-                ext,
-                kind: "binary".to_string(),
-                mime: mime.to_string(),
-                size,
-                content: None,
-                truncated: false,
-                language: "text".to_string(),
-                note: Some("Binary file cannot be previewed as text.".to_string()),
-            });
-        }
-        kind = "text";
-    }
-
-    let truncated = size as usize > MAX_TEXT_BYTES;
-    let text = String::from_utf8_lossy(&buf).into_owned();
-
-    Ok(FilePreviewData {
-        path: display_path,
-        name,
-        ext,
-        kind: kind.to_string(),
-        mime: mime.to_string(),
-        size,
-        content: Some(text),
-        truncated,
-        language: language.to_string(),
-        note: if truncated {
-            Some("Showing first 512 KB of file.".to_string())
-        } else {
-            None
-        },
+            note: if truncated {
+                Some("Showing first 512 KB of file.".to_string())
+            } else {
+                None
+            },
+        })
     })
+    .await
+    .map_err(|e| format!("File preview task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -406,11 +414,10 @@ pub fn create_project_dir(
     Ok(normalize_display_path(&dest))
 }
 
-#[tauri::command]
-pub fn write_project_file(
-    project_path: String,
-    file_path: String,
-    content: String,
+fn write_project_file_impl(
+    project_path: &str,
+    file_path: &str,
+    content: &str,
 ) -> Result<u64, String> {
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
@@ -420,7 +427,7 @@ pub fn write_project_file(
         return Err("Content exceeds 2 MB write limit.".to_string());
     }
 
-    let root = fs::canonicalize(&project_path)
+    let root = fs::canonicalize(project_path)
         .map_err(|e| format!("Invalid project directory '{}': {}", project_path, e))?;
     let candidate = PathBuf::from(trimmed);
     let resolved = if candidate.is_absolute() {
@@ -447,6 +454,19 @@ pub fn write_project_file(
     file.sync_all().ok();
 
     Ok(bytes.len() as u64)
+}
+
+#[tauri::command]
+pub async fn write_project_file(
+    project_path: String,
+    file_path: String,
+    content: String,
+) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        write_project_file_impl(&project_path, &file_path, &content)
+    })
+    .await
+    .map_err(|e| format!("File write task failed: {}", e))?
 }
 
 fn resolve_existing_path_in_project(
@@ -592,17 +612,16 @@ fn unique_copy_dest(dest_dir: &Path, name: &str, is_dir: bool) -> PathBuf {
     candidate
 }
 
-#[tauri::command]
-pub fn copy_project_entry(
-    project_path: String,
-    source_path: String,
-    target_dir: String,
+fn copy_project_entry_impl(
+    project_path: &str,
+    source_path: &str,
+    target_dir: &str,
 ) -> Result<String, String> {
-    let (root, source) = resolve_existing_path_in_project(&project_path, &source_path)?;
+    let (root, source) = resolve_existing_path_in_project(project_path, source_path)?;
     if source == root {
         return Err("Cannot copy the project root folder.".to_string());
     }
-    let (_root2, dest_dir) = resolve_existing_dir_in_project(&project_path, Some(&target_dir))?;
+    let (_root2, dest_dir) = resolve_existing_dir_in_project(project_path, Some(target_dir))?;
     if source.is_dir() && dest_dir.starts_with(&source) {
         return Err("Cannot copy a folder into itself or a subfolder.".to_string());
     }
@@ -621,12 +640,29 @@ pub fn copy_project_entry(
 }
 
 #[tauri::command]
-pub fn delete_project_entry(project_path: String, entry_path: String) -> Result<(), String> {
-    let (root, target) = resolve_existing_path_in_project(&project_path, &entry_path)?;
-    if target == root {
-        return Err("Cannot delete the project root folder.".to_string());
-    }
-    trash::delete(&target).map_err(|e| format!("Failed to move item to Recycle Bin: {}", e))
+pub async fn copy_project_entry(
+    project_path: String,
+    source_path: String,
+    target_dir: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_project_entry_impl(&project_path, &source_path, &target_dir)
+    })
+    .await
+    .map_err(|e| format!("Copy task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn delete_project_entry(project_path: String, entry_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (root, target) = resolve_existing_path_in_project(&project_path, &entry_path)?;
+        if target == root {
+            return Err("Cannot delete the project root folder.".to_string());
+        }
+        trash::delete(&target).map_err(|e| format!("Failed to move item to Recycle Bin: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Delete task failed: {}", e))?
 }
 
 #[cfg(test)]
@@ -666,7 +702,7 @@ mod tests {
         let file = create_project_file(root.clone(), Some(sub.clone()), "hello.txt".to_string()).unwrap();
         assert!(create_project_file(root.clone(), Some(sub.clone()), "hello.txt".to_string()).is_err());
 
-        let len = write_project_file(root.clone(), file.clone(), "hello world".to_string()).unwrap();
+        let len = write_project_file_impl(&root, &file, "hello world").unwrap();
         assert_eq!(len, 11);
         assert_eq!(fs::read_to_string(&file).unwrap(), "hello world");
 
@@ -674,13 +710,13 @@ mod tests {
         assert!(Path::new(&renamed).is_file());
 
         // Copy into same folder gets a "copy" suffix
-        let copied = copy_project_entry(root.clone(), renamed.clone(), sub.clone()).unwrap();
+        let copied = copy_project_entry_impl(&root, &renamed, &sub).unwrap();
         assert!(Path::new(&copied).is_file());
         assert!(copied.ends_with("renamed copy.txt"));
 
         // Cannot move or copy folder into itself
         assert!(move_project_entry(root.clone(), sub.clone(), sub.clone()).is_err());
-        assert!(copy_project_entry(root.clone(), sub.clone(), sub.clone()).is_err());
+        assert!(copy_project_entry_impl(&root, &sub, &sub).is_err());
 
         // Move file from sub to root
         let moved = move_project_entry(root.clone(), renamed, root.clone()).unwrap();

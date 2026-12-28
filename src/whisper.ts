@@ -195,20 +195,35 @@ export class VoiceRecorder {
 
   snapshotWavBase64(maxSeconds?: number): string | null {
     if (this.chunks.length === 0) return null;
-    let total = 0;
-    for (const c of this.chunks) total += c.length;
-    if (total < this.sampleRate * 0.4) return null;
+    const minSamples = this.sampleRate * 0.4;
+    const maxSamples =
+      maxSeconds && maxSeconds > 0
+        ? Math.floor(this.sampleRate * maxSeconds)
+        : Infinity;
+    const stopSamples = Math.max(maxSamples, minSamples);
 
-    const merged = new Float32Array(total);
+    // Collect chunks backwards from the tail so we only merge the last maxSeconds.
+    const selected: Float32Array[] = [];
+    let collected = 0;
+    for (let i = this.chunks.length - 1; i >= 0; i--) {
+      const chunk = this.chunks[i];
+      selected.push(chunk);
+      collected += chunk.length;
+      if (collected >= stopSamples) break;
+    }
+    if (collected < minSamples) return null;
+
+    selected.reverse();
+    const merged = new Float32Array(collected);
     let offset = 0;
-    for (const c of this.chunks) {
+    for (const c of selected) {
       merged.set(c, offset);
       offset += c.length;
     }
 
     const slice =
-      maxSeconds && merged.length > this.sampleRate * maxSeconds
-        ? merged.subarray(merged.length - Math.floor(this.sampleRate * maxSeconds))
+      collected > maxSamples
+        ? merged.subarray(collected - maxSamples)
         : merged;
 
     const downsampled = downsampleTo16kHz(slice, this.sampleRate);

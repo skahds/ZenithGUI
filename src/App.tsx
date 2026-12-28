@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import "./styles.css";
 import {
   DEFAULT_USAGE,
   HARNESS_CONTEXT_LIMITS,
@@ -42,6 +43,7 @@ import { mockAdapter } from "./mockAdapter";
 import {
   cancelCliRun,
   checkLocalUpdate,
+  closeCliTab,
   detectHarnesses,
   discoverLocalProjects,
   fetchGitDiffSummary,
@@ -113,7 +115,7 @@ import {
 export function App() {
   const [projects, setProjects] = useState<Project[]>(() => loadProjects());
   const [tabs, setTabs] = useState<TabSession[]>(() => {
-    const existing = loadTabs();
+    const existing = isTauriRuntime() ? [] : loadTabs();
     if (existing.length > 0) return existing;
     return [createNewTab({ index: 0 })];
   });
@@ -122,7 +124,7 @@ export function App() {
     return saved ?? "";
   });
   const [closedTabs, setClosedTabs] = useState<ClosedTabRecord[]>(() =>
-    loadClosedTabs()
+    isTauriRuntime() ? [] : loadClosedTabs()
   );
   const [lastSelection, setLastSelection] = useState<LastModelSelection | null>(() =>
     loadLastSelection()
@@ -192,6 +194,7 @@ export function App() {
     { harness: "agy", running: false, pid: null, lastLine: null, error: null },
     { harness: "claude", running: false, pid: null, lastLine: null, error: null },
   ]);
+  const [mobileServerRunning, setMobileServerRunning] = useState(false);
   const [modelsByHarness, setModelsByHarness] = useState<
     Record<HarnessKind, ModelOption[]>
   >(() => defaultModelsMap());
@@ -324,7 +327,6 @@ export function App() {
   }, []);
 
   const {
-    quotaNowMs,
     agyUsageLoading,
     claudeUsageLoading,
     refreshAgyQuota,
@@ -334,7 +336,6 @@ export function App() {
     quotaTooltip,
     claudeQuota,
     claudeQuotaLevel,
-    claudeQuotaSegments,
     claudeQuotaTooltip,
   } = useQuotaPolling({
     agyAvailable: Boolean(availability.agy?.available),
@@ -408,6 +409,31 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let mounted = true;
+    const poll = () => {
+      invoke<{ running: boolean }>("get_mobile_server_status")
+        .then((st) => {
+          if (mounted) setMobileServerRunning(Boolean(st?.running));
+        })
+        .catch(() => {});
+    };
+    poll();
+    if (!rcOpen) {
+      return () => {
+        mounted = false;
+      };
+    }
+    const timer = window.setInterval(() => {
+      if (!document.hidden) poll();
+    }, 2000);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+    };
+  }, [rcOpen]);
+
+  useEffect(() => {
     if (!rcOpen) return;
     const onPointerDown = (e: MouseEvent) => {
       if (rcRef.current && !rcRef.current.contains(e.target as Node)) {
@@ -438,6 +464,14 @@ export function App() {
     for (const p of projects) map[p.id] = p;
     return map;
   }, [projects]);
+
+  const projectsByIdRef = useRef(projectsById);
+  projectsByIdRef.current = projectsById;
+  const availabilityRef = useRef(availability);
+  availabilityRef.current = availability;
+  const modelsByHarnessRef = useRef(modelsByHarness);
+  modelsByHarnessRef.current = modelsByHarness;
+  activeTabIdRef.current = activeTab?.id ?? activeTabId;
 
   useEffect(() => {
     if (activeTab && activeTab.id !== activeTabId) {
@@ -471,6 +505,7 @@ export function App() {
 
   const { anyRemoteRunning } = useRemoteSync({
     hydrated,
+    mobileServerRunning,
     projects,
     tabs,
     activeTabId: activeTab?.id ?? null,
@@ -486,9 +521,12 @@ export function App() {
     setActiveTabId,
   });
 
-  function updateTab(tabId: string, updater: (t: TabSession) => TabSession) {
-    setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
-  }
+  const updateTab = useCallback(
+    (tabId: string, updater: (t: TabSession) => TabSession) => {
+      setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
+    },
+    []
+  );
 
   function handleNewTab() {
     const tab = createNewTab({
@@ -516,12 +554,13 @@ export function App() {
         projectName: t.projectId ? projectsById[t.projectId]?.name : undefined,
       }));
     if (closedNow.length > 0) {
-      setClosedTabs((prev) => [...closedNow, ...prev].slice(0, 40));
+      setClosedTabs((prev) => [...closedNow, ...prev].slice(0, 20));
     }
     for (const id of idsToClose) {
       abortControllers.current.get(id)?.abort();
       abortControllers.current.delete(id);
       void cancelCliRun(id);
+      void closeCliTab(id);
     }
     setTabs((prev) => {
       const firstClosedIdx = prev.findIndex((t) => closeSet.has(t.id));
@@ -702,13 +741,53 @@ export function App() {
     closeTabsByIds(tabs.slice(idx + 1).map((t) => t.id));
   }
 
-  function handleOpenFileFromChat(target: FilePreviewTarget) {
+  const handleOpenFileFromChat = useCallback((target: FilePreviewTarget) => {
     if (isImageFilePath(target.path)) {
       setImagePopupTarget(target);
       return;
     }
     setPreviewTarget(target);
-  }
+  }, []);
+
+  const handleClosePreview = useCallback(() => {
+    setPreviewTarget(null);
+  }, []);
+
+  const handleTabContextMenu = useCallback(
+    (tabId: string, x: number, y: number) => {
+      setTabContextMenu({ tabId, x, y });
+    },
+    []
+  );
+
+  const handleCloseImagePopup = useCallback(() => {
+    setImagePopupTarget(null);
+  }, []);
+
+  const handleOpenImageInPreview = useCallback((target: FilePreviewTarget) => {
+    setPreviewTarget(target);
+  }, []);
+
+  const handlePathChanged = useCallback(
+    (oldPath: string, newPath: string | null) => {
+      setPreviewTarget((prev) => {
+        if (!prev) return prev;
+        const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+        const cur = norm(prev.path);
+        const oldN = norm(oldPath);
+        if (cur === oldN) {
+          return newPath ? { ...prev, path: newPath } : null;
+        }
+        if (cur.startsWith(`${oldN}/`)) {
+          if (!newPath) return null;
+          const suffix = prev.path.slice(oldPath.length);
+          return { ...prev, path: `${newPath}${suffix}` };
+        }
+        return prev;
+      });
+    },
+    []
+  );
 
   function startResize(panel: "left" | "right" | "preview", e: React.PointerEvent) {
     if (e.button !== 0) return;
@@ -952,67 +1031,82 @@ export function App() {
     }
   }
 
-  function handleRespondPermission(
-    tabId: string,
-    messageId: string,
-    requestId: string,
-    decision: "allow" | "always_allow" | "deny"
-  ) {
-    const tab = tabs.find((t) => t.id === tabId);
-    if (!tab) return;
-    const msg = tab.messages.find((m) => m.id === messageId);
-    const req = msg?.permissionRequests?.find((r) => r.requestId === requestId);
-    if (!req) return;
+  const handleRespondPermission = useCallback(
+    (
+      tabId: string,
+      messageId: string,
+      requestId: string,
+      decision: "allow" | "always_allow" | "deny"
+    ) => {
+      const tab = tabsRef.current.find((t) => t.id === tabId);
+      if (!tab) return;
+      const msg = tab.messages.find((m) => m.id === messageId);
+      const req = msg?.permissionRequests?.find((r) => r.requestId === requestId);
+      if (!req) return;
 
-    updateTab(tabId, (t) => {
-      let nextAllowedTools = t.allowedTools;
-      if (decision === "always_allow") {
-        const parts = t.allowedTools
-          .split(/[,\n]/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-        if (!parts.includes(req.toolName)) {
-          parts.push(req.toolName);
-          nextAllowedTools = parts.join(", ");
+      updateTab(tabId, (t) => {
+        let nextAllowedTools = t.allowedTools;
+        if (decision === "always_allow") {
+          const parts = t.allowedTools
+            .split(/[,\n]/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (!parts.includes(req.toolName)) {
+            parts.push(req.toolName);
+            nextAllowedTools = parts.join(", ");
+          }
         }
-      }
-      return {
-        ...t,
-        allowedTools: nextAllowedTools,
-        messages: t.messages.map((m) =>
-          m.id === messageId
-            ? {
-                ...m,
-                permissionRequests: (m.permissionRequests ?? []).map((pr) =>
-                  pr.requestId === requestId
-                    ? {
-                        ...pr,
-                        status:
-                          decision === "deny"
-                            ? "denied"
-                            : decision === "always_allow"
-                              ? "always_allowed"
-                              : "allowed",
-                      }
-                    : pr
-                ),
-              }
-            : m
-        ),
-      };
-    });
+        return {
+          ...t,
+          allowedTools: nextAllowedTools,
+          messages: t.messages.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  permissionRequests: (m.permissionRequests ?? []).map((pr) =>
+                    pr.requestId === requestId
+                      ? {
+                          ...pr,
+                          status:
+                            decision === "deny"
+                              ? "denied"
+                              : decision === "always_allow"
+                                ? "always_allowed"
+                                : "allowed",
+                        }
+                      : pr
+                  ),
+                }
+              : m
+          ),
+        };
+      });
 
-    void respondPermission({
-      tabId,
-      harness: tab.harness,
-      requestId,
-      decision,
-      input: req.input,
-      toolName: req.toolName,
-    }).catch(() => {
-      // ignore if process already ended
-    });
-  }
+      void respondPermission({
+        tabId,
+        harness: tab.harness,
+        requestId,
+        decision,
+        input: req.input,
+        toolName: req.toolName,
+      }).catch(() => {
+        // ignore if process already ended
+      });
+    },
+    [updateTab]
+  );
+
+  const handleRespondPermissionForActive = useCallback(
+    (
+      messageId: string,
+      requestId: string,
+      decision: "allow" | "always_allow" | "deny"
+    ) => {
+      const id = activeTabIdRef.current;
+      if (id) handleRespondPermission(id, messageId, requestId, decision);
+    },
+    [handleRespondPermission]
+  );
 
   function handleStop(tabId: string) {
     flushPendingDeltas();
@@ -1233,12 +1327,16 @@ export function App() {
     setActiveTabId(newTab.id);
   }
 
-  async function handleAskPeerReview(sourceTabId: string) {
+  const handleAskPeerReview = useCallback(async (sourceTabId: string) => {
     const source = tabsRef.current.find((t) => t.id === sourceTabId);
     if (!source || !source.projectId) return;
-    const project = projectsById[source.projectId];
+    const project = projectsByIdRef.current[source.projectId];
     if (!project) return;
-    const alt = pickAlternateHarness(source.harness, availability, modelsByHarness);
+    const alt = pickAlternateHarness(
+      source.harness,
+      availabilityRef.current,
+      modelsByHarnessRef.current
+    );
     const diffSummary = await fetchGitDiffSummary(project.path, 6000);
     const prompt = buildReviewPrompt(source, project, diffSummary);
     const baseTitle = source.title.replace(/^Review:\s*/i, "");
@@ -1255,7 +1353,14 @@ export function App() {
     newTab.draft = prompt;
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(newTab.id);
-  }
+  }, []);
+
+  const handleAskPeerReviewVoid = useCallback(
+    (sourceTabId: string) => {
+      void handleAskPeerReview(sourceTabId);
+    },
+    [handleAskPeerReview]
+  );
 
   async function handleSend(
     tabId: string,
@@ -1813,10 +1918,34 @@ export function App() {
   const activeProject =
     activeTab && activeTab.projectId ? projectsById[activeTab.projectId] ?? null : null;
 
-  const peerBadges = useMemo(
-    () => buildPeerBadgesForProject(activeProject, tabs, activeTab?.id ?? null),
-    [activeProject, tabs, activeTab?.id]
-  );
+  const peerBadgesKey = activeProject
+    ? [
+        activeProject.id,
+        activeTab?.id ?? "",
+        ...tabs
+          .filter((t) => t.projectId === activeProject.id && t.id !== activeTab?.id)
+          .map(
+            (t) =>
+              `${t.id}|${t.title}|${t.decoration.color}|${t.status === "running" ? 1 : 0}|${t.messages
+                .slice(-8)
+                .map((m) => `${m.id}:${m.toolCalls?.length ?? 0}`)
+                .join(",")}`
+          ),
+      ].join(";;")
+    : "";
+  const peerBadgesCacheRef = useRef<{
+    key: string;
+    value: ReturnType<typeof buildPeerBadgesForProject>;
+  }>({ key: "", value: {} });
+  const peerBadges = useMemo(() => {
+    if (peerBadgesCacheRef.current.key === peerBadgesKey) {
+      return peerBadgesCacheRef.current.value;
+    }
+    const next = buildPeerBadgesForProject(activeProject, tabs, activeTab?.id ?? null);
+    peerBadgesCacheRef.current = { key: peerBadgesKey, value: next };
+    return next;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [peerBadgesKey]);
 
   useEffect(() => {
     if (!previewTarget) return;
@@ -1903,12 +2032,10 @@ export function App() {
             agyUsageLoading={agyUsageLoading}
             onRefreshAgy={refreshAgyQuota}
             claudeQuota={claudeQuota}
-            claudeQuotaSegments={claudeQuotaSegments}
             claudeQuotaLevel={claudeQuotaLevel}
             claudeQuotaTooltip={claudeQuotaTooltip}
             claudeUsageLoading={claudeUsageLoading}
             onRefreshClaude={refreshClaudeQuota}
-            quotaNowMs={quotaNowMs}
           />
           <div className="rc-header-wrap" ref={themeRef}>
             <button
@@ -2021,23 +2148,7 @@ export function App() {
             selectedPath={previewTarget?.path ?? null}
             peerBadges={peerBadges}
             onSelectFile={setPreviewTarget}
-            onPathChanged={(oldPath, newPath) => {
-              setPreviewTarget((prev) => {
-                if (!prev) return prev;
-                const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase();
-                const cur = norm(prev.path);
-                const oldN = norm(oldPath);
-                if (cur === oldN) {
-                  return newPath ? { ...prev, path: newPath } : null;
-                }
-                if (cur.startsWith(`${oldN}/`)) {
-                  if (!newPath) return null;
-                  const suffix = prev.path.slice(oldPath.length);
-                  return { ...prev, path: `${newPath}${suffix}` };
-                }
-                return prev;
-              });
-            }}
+            onPathChanged={handlePathChanged}
           />
         </div>
         {leftSidebarOpen && (
@@ -2057,7 +2168,7 @@ export function App() {
                   target={previewTarget}
                   width={previewWidth}
                   isResizing={resizingPanel === "preview"}
-                  onClose={() => setPreviewTarget(null)}
+                  onClose={handleClosePreview}
                 />
                 <div
                   className={`resize-handle ${resizingPanel === "preview" ? "active" : ""}`}
@@ -2127,9 +2238,7 @@ export function App() {
                     onChangeAllowedTools={(tools) =>
                       handleChangeAllowedTools(activeTab.id, tools)
                     }
-                    onRespondPermission={(msgId, reqId, decision) =>
-                      handleRespondPermission(activeTab.id, msgId, reqId, decision)
-                    }
+                    onRespondPermission={handleRespondPermissionForActive}
                     onRebindProject={() => handleRebindProject(activeTab.id)}
                     onOpenFile={handleOpenFileFromChat}
                     customIconSrc={harnessIconSrcs[activeTab.harness] ?? null}
@@ -2165,7 +2274,7 @@ export function App() {
             onNewTab={handleNewTab}
             onCloseTab={handleCloseTab}
             onReorderTabs={handleReorderTabs}
-            onTabContextMenu={(tabId, x, y) => setTabContextMenu({ tabId, x, y })}
+            onTabContextMenu={handleTabContextMenu}
             onReopenClosed={handleReopenClosedTab}
             onRemoveClosed={handleRemoveClosedTab}
             onClearClosed={handleClearClosedTabs}
@@ -2174,7 +2283,7 @@ export function App() {
             onUpdateDecoration={handleUpdateDecoration}
             onCompact={handleCompact}
             onHandoffTab={handleHandoffTab}
-            onAskPeerReview={(id) => void handleAskPeerReview(id)}
+            onAskPeerReview={handleAskPeerReviewVoid}
             character={activeCharacter}
             characterScale={themeSettings.characterScale}
             harnessIconSrcs={harnessIconSrcs}
@@ -2187,7 +2296,7 @@ export function App() {
         tabs={tabs}
         onClose={() => setTabContextMenu(null)}
         onHandoffTab={handleHandoffTab}
-        onAskPeerReview={(id) => void handleAskPeerReview(id)}
+        onAskPeerReview={handleAskPeerReviewVoid}
         onCloseTab={handleCloseTab}
         onCloseOtherTabs={handleCloseOtherTabs}
         onCloseTabsToLeft={handleCloseTabsToLeft}
@@ -2207,8 +2316,8 @@ export function App() {
       <ImagePopupModal
         project={activeProject}
         target={imagePopupTarget}
-        onClose={() => setImagePopupTarget(null)}
-        onOpenInPreview={(target) => setPreviewTarget(target)}
+        onClose={handleCloseImagePopup}
+        onOpenInPreview={handleOpenImageInPreview}
       />
 
       {collisionNotices.length > 0 && (

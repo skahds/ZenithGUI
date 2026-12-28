@@ -1,6 +1,4 @@
 import React, { useState } from "react";
-import { openExternalUrl } from "../cliAdapter";
-import { isTauriRuntime } from "../platform";
 import type { FilePreviewTarget } from "../types";
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -85,9 +83,9 @@ function ExternalLink({
   children: React.ReactNode;
 }) {
   const handleClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
-    if (isTauriRuntime()) {
+    if ("__TAURI_INTERNALS__" in window) {
       e.preventDefault();
-      void openExternalUrl(href);
+      void import("../cliAdapter").then((m) => m.openExternalUrl(href));
     }
   };
   return (
@@ -379,6 +377,9 @@ function findClosingBracket(text: string, openIdx: number): number {
   return -1;
 }
 
+const AUTOLINK_STICKY_RE = /<((?:https?:\/\/|mailto:)[^>\s]+)>/iy;
+const BARE_URL_STICKY_RE = /https?:\/\/[^\s<>()]+/y;
+
 function isSafeExternalUrl(href: string): boolean {
   return /^(https?:\/\/|mailto:)/i.test(href.trim());
 }
@@ -553,7 +554,8 @@ export function renderInline(
 
     // Autolink <https://...> or <mailto:...>
     if (ch === "<") {
-      const autoMatch = text.slice(i).match(/^<((?:https?:\/\/|mailto:)[^>\s]+)>/i);
+      AUTOLINK_STICKY_RE.lastIndex = i;
+      const autoMatch = AUTOLINK_STICKY_RE.exec(text);
       if (autoMatch) {
         flush();
         const url = autoMatch[1];
@@ -658,7 +660,8 @@ export function renderInline(
       (ch === "h" || ch === "H") &&
       (i === 0 || /[\s(]/.test(text[i - 1]))
     ) {
-      const urlMatch = text.slice(i).match(/^https?:\/\/[^\s<>()]+/);
+      BARE_URL_STICKY_RE.lastIndex = i;
+      const urlMatch = BARE_URL_STICKY_RE.exec(text);
       if (urlMatch) {
         let url = urlMatch[0];
         // Strip trailing punctuation that is rarely part of the URL

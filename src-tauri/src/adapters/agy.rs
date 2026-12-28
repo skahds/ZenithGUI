@@ -381,13 +381,15 @@ pub fn parse_line(line: &str, state: &mut AgyParseState) -> Vec<NormalizedEvent>
                             || step_state.eq_ignore_ascii_case("ERROR")
                             || step_state.eq_ignore_ascii_case("FAILED")
                         {
-                            let id = if let Some(id) = existing_id {
+                            let id = if let Some(idx) = step_index {
+                                state.step_tool_ids.remove(&idx)
+                            } else {
+                                None
+                            };
+                            let id = if let Some(id) = id {
                                 id
                             } else {
                                 let new_id = state.next_tool_id();
-                                if let Some(idx) = step_index {
-                                    state.step_tool_ids.insert(idx, new_id.clone());
-                                }
                                 events.push(NormalizedEvent::ToolUse {
                                     id: new_id.clone(),
                                     name: name.clone(),

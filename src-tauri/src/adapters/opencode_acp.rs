@@ -10,7 +10,10 @@ use std::process::{ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 use tauri::AppHandle;
+
+const MAX_WARM_SESSIONS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct OpencodePermissionOption {
@@ -79,6 +82,7 @@ struct OpencodeSessionShared {
     next_rpc_id: u64,
     pending_rpc: HashMap<u64, PendingRpcKind>,
     active_turn: Option<ActiveTurn>,
+    last_used_at: Instant,
 }
 
 impl OpencodeSessionShared {
@@ -96,6 +100,7 @@ impl OpencodeSessionShared {
             next_rpc_id: 1,
             pending_rpc: HashMap::new(),
             active_turn: None,
+            last_used_at: Instant::now(),
         }
     }
 
@@ -143,6 +148,58 @@ pub struct OpencodeAcpManager {
 }
 
 impl OpencodeAcpManager {
+    pub fn close_tab(&self, tab_id: &str) {
+        let removed = {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(tab_id)
+        };
+        if let Some(sess) = removed {
+            sess.kill();
+        }
+    }
+
+    fn prune_and_evict_sessions(&self, exclude_tab_id: &str) {
+        let mut to_kill: Vec<Arc<OpencodeAcpSession>> = Vec::new();
+        {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let dead_keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, s)| !s.is_alive())
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in dead_keys {
+                if let Some(s) = guard.remove(&k) {
+                    to_kill.push(s);
+                }
+            }
+            while guard.len() >= MAX_WARM_SESSIONS {
+                let oldest_idle = guard
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != exclude_tab_id)
+                    .filter_map(|(k, s)| {
+                        let st = s.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.active_turn.is_none() {
+                            Some((k.clone(), st.last_used_at))
+                        } else {
+                            None
+                        }
+                    })
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k);
+                if let Some(evict_key) = oldest_idle {
+                    if let Some(s) = guard.remove(&evict_key) {
+                        to_kill.push(s);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        for sess in to_kill {
+            sess.kill();
+        }
+    }
+
     pub fn cancel_tab(&self, tab_id: &str) -> bool {
         let session = {
             let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -154,6 +211,7 @@ impl OpencodeAcpManager {
 
         let (sid_opt, turn_meta) = {
             let mut st = sess.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.last_used_at = Instant::now();
             if let Some(turn) = st.active_turn.take() {
                 turn.cancelled.store(true, Ordering::SeqCst);
                 let sid = st.session_id.clone();
@@ -255,6 +313,7 @@ impl OpencodeAcpManager {
             if sess.is_alive() && sess.cwd == cwd_str {
                 let (cancel_prev_sid, action) = {
                     let mut st = sess_lock(&sess);
+                    st.last_used_at = Instant::now();
                     let prev_sid = if st.active_turn.is_some() {
                         if let Some(prev) = st.active_turn.take() {
                             prev.cancelled.store(true, Ordering::SeqCst);
@@ -414,6 +473,8 @@ impl OpencodeAcpManager {
         cwd_str: String,
         turn: ActiveTurn,
     ) -> Result<(), String> {
+        self.prune_and_evict_sessions(&tab_id);
+
         let exe = resolve_cli("opencode")
             .ok_or_else(|| "CLI 'opencode' not found on PATH or standard install locations.".to_string())?;
         let args = build_acp_args();
@@ -448,9 +509,12 @@ impl OpencodeAcpManager {
             shared: Arc::clone(&shared),
         });
 
-        {
+        let displaced = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(tab_id.clone(), Arc::clone(&session));
+            guard.insert(tab_id.clone(), Arc::clone(&session))
+        };
+        if let Some(old) = displaced {
+            old.kill();
         }
 
         let stdout = child.stdout.take();
@@ -459,19 +523,7 @@ impl OpencodeAcpManager {
 
         thread::spawn(move || {
             let stderr_handle = stderr.map(|err_pipe| {
-                thread::spawn(move || {
-                    let reader = BufReader::new(err_pipe);
-                    let mut lines = Vec::new();
-                    for line in reader.lines().map_while(Result::ok) {
-                        if !line.trim().is_empty() {
-                            lines.push(line);
-                        }
-                        if lines.len() > 200 {
-                            lines.remove(0);
-                        }
-                    }
-                    lines.join("\n")
-                })
+                thread::spawn(move || super::drain_stderr_capped(err_pipe))
             });
 
             if let Some(out_pipe) = stdout {
@@ -1114,6 +1166,7 @@ fn handle_incoming_message(sess: &Arc<OpencodeAcpSession>, cwd_str: &str, val: &
                 }
             }
             PendingRpcKind::Prompt => {
+                st.last_used_at = Instant::now();
                 if let Some(mut turn) = st.active_turn.take() {
                     if !turn.cancelled.load(Ordering::SeqCst) {
                         if val.get("error").is_some() {
@@ -1283,6 +1336,8 @@ fn parse_session_update(turn: &mut ActiveTurn, update: &Value) -> Vec<Normalized
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or_default();
+                turn.tool_names.remove(&id);
+                turn.started_tools.remove(&id);
                 events.push(NormalizedEvent::ToolResult {
                     id,
                     name,

@@ -15,22 +15,45 @@ export function SidebarCharacter({
   scale = 1,
 }: SidebarCharacterProps) {
   const slotRef = useRef<HTMLDivElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const posXRef = useRef(0.5); // 0..1 normalized along floor
+  const facingRightRef = useRef(true);
+  const slotSizeRef = useRef({ width: 0, height: 0 });
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+
   const [slotSize, setSlotSize] = useState({ width: 0, height: 0 });
-  const [posX, setPosX] = useState(0.5); // 0..1 normalized along floor
-  const [facingRight, setFacingRight] = useState(true);
   const [isWalking, setIsWalking] = useState(false);
   const [frameIdx, setFrameIdx] = useState(0);
 
   const hasCharacter = Boolean(character && isTauriRuntime());
 
+  const applyTransform = () => {
+    const img = imgRef.current;
+    if (!img) return;
+    const { width, height } = slotSizeRef.current;
+    const heightPx = Math.round(
+      Math.min(104, Math.max(52, height - 10)) * scaleRef.current
+    );
+    const approxSpriteWidth = heightPx * 0.72;
+    const travelRange = Math.max(0, width - approxSpriteWidth - 12);
+    const translateX = 6 + posXRef.current * travelRange;
+    const flip = facingRightRef.current ? 1 : -1;
+    img.style.transform = `translateX(${translateX.toFixed(1)}px) scaleX(${flip})`;
+  };
+
   useEffect(() => {
     const el = slotRef.current;
     if (!el || !hasCharacter) return;
     const rect = el.getBoundingClientRect();
+    slotSizeRef.current = { width: rect.width, height: rect.height };
     setSlotSize({ width: rect.width, height: rect.height });
     const ro = new ResizeObserver((entries) => {
       const cr = entries[0]?.contentRect;
-      if (cr) setSlotSize({ width: cr.width, height: cr.height });
+      if (cr) {
+        slotSizeRef.current = { width: cr.width, height: cr.height };
+        setSlotSize({ width: cr.width, height: cr.height });
+      }
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -50,7 +73,7 @@ export function SidebarCharacter({
     let cancelled = false;
     let timer = 0;
     let raf = 0;
-    let currentX = 0.5;
+    let currentX = posXRef.current;
 
     const scheduleNext = () => {
       if (cancelled) return;
@@ -67,7 +90,8 @@ export function SidebarCharacter({
       if (Math.abs(targetX - currentX) < 0.18) {
         targetX = currentX > 0.5 ? 0.14 : 0.86;
       }
-      setFacingRight(targetX > currentX);
+      facingRightRef.current = targetX > currentX;
+      applyTransform();
       setIsWalking(true);
 
       const startX = currentX;
@@ -79,14 +103,16 @@ export function SidebarCharacter({
         if (cancelled) return;
         if (document.hidden) {
           currentX = targetX;
-          setPosX(targetX);
+          posXRef.current = targetX;
+          applyTransform();
           setIsWalking(false);
           timer = window.setTimeout(scheduleNext, 1200);
           return;
         }
         const t = Math.min(1, (now - startTime) / durationMs);
         currentX = startX + (targetX - startX) * t;
-        setPosX(currentX);
+        posXRef.current = currentX;
+        applyTransform();
         if (t < 1) {
           raf = window.requestAnimationFrame(step);
         } else {
@@ -117,11 +143,18 @@ export function SidebarCharacter({
     return () => window.clearInterval(interval);
   }, [isWalking, activeFrames.length, character?.frameMs]);
 
+  const enoughSpace = slotSize.height >= 64;
+
+  useEffect(() => {
+    if (enoughSpace) {
+      applyTransform();
+    }
+  }, [enoughSpace, slotSize.width, slotSize.height, scale]);
+
   if (!character || !isTauriRuntime() || activeFrames.length === 0) {
     return null;
   }
 
-  const enoughSpace = slotSize.height >= 64;
   const activePath = activeFrames[frameIdx % activeFrames.length];
   const src = convertFileSrc(activePath);
 
@@ -131,7 +164,8 @@ export function SidebarCharacter({
   );
   const approxSpriteWidth = heightPx * 0.72;
   const travelRange = Math.max(0, slotSize.width - approxSpriteWidth - 12);
-  const leftPx = Math.round(6 + posX * travelRange);
+  const initialTranslateX = 6 + posXRef.current * travelRange;
+  const initialFlip = facingRightRef.current ? 1 : -1;
 
   return (
     <div
@@ -141,14 +175,16 @@ export function SidebarCharacter({
     >
       {enoughSpace && (
         <img
+          ref={imgRef}
           src={src}
           alt={character.label}
           title={character.label}
           className="sidebar-character-img"
           style={{
             height: `${heightPx}px`,
-            left: `${leftPx}px`,
-            transform: facingRight ? "scaleX(1)" : "scaleX(-1)",
+            left: 0,
+            transform: `translateX(${initialTranslateX.toFixed(1)}px) scaleX(${initialFlip})`,
+            willChange: "transform",
           }}
           draggable={false}
         />

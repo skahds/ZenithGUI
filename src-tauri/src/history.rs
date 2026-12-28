@@ -1,6 +1,7 @@
 use crate::adapters;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -549,7 +550,7 @@ pub async fn load_claude_transcript(
             .map(system_time_to_ms)
             .unwrap_or(0);
 
-        let mut messages: Vec<TranscriptMessage> = Vec::new();
+        let mut messages: VecDeque<TranscriptMessage> = VecDeque::with_capacity(200);
         for line in reader.lines().map_while(Result::ok) {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -575,24 +576,23 @@ pub async fn load_claude_transcript(
             if text.is_empty() || (rec_type == "user" && is_probe_prompt(&text)) {
                 continue;
             }
-            if let Some(last) = messages.last_mut() {
+            if let Some(last) = messages.back_mut() {
                 if last.role == rec_type && last.content == text {
                     continue;
                 }
             }
-            messages.push(TranscriptMessage {
+            // Keep at most the most recent 200 messages while streaming so old entries are evicted immediately.
+            if messages.len() >= 200 {
+                messages.pop_front();
+            }
+            messages.push_back(TranscriptMessage {
                 role: rec_type.to_string(),
                 content: text,
                 created_at: fallback_ts,
             });
         }
 
-        // Keep at most the most recent 200 messages to keep reopened tabs responsive.
-        if messages.len() > 200 {
-            let drain_count = messages.len() - 200;
-            messages.drain(0..drain_count);
-        }
-        Ok(messages)
+        Ok(messages.into_iter().collect())
     })
     .await
     .map_err(|e| format!("Transcript load task failed: {}", e))?
