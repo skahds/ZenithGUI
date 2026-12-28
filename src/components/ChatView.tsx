@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import type {
   ApprovalMode,
+  DelegationMode,
   DraftAttachment,
   FilePreviewTarget,
   HarnessAvailability,
@@ -21,9 +22,9 @@ interface ChatViewProps {
   modelsByHarness: Record<HarnessKind, ModelOption[]>;
   modelsLoading: boolean;
   onRefreshModels: () => void;
-  onSend: (prompt: string, attachments?: DraftAttachment[]) => void;
-  onSteer: (prompt: string, attachments?: DraftAttachment[]) => void;
-  onQueue: (prompt: string, attachments?: DraftAttachment[]) => void;
+  onSend: (prompt: string, attachments?: DraftAttachment[], mode?: DelegationMode) => void;
+  onSteer: (prompt: string, attachments?: DraftAttachment[], mode?: DelegationMode) => void;
+  onQueue: (prompt: string, attachments?: DraftAttachment[], mode?: DelegationMode) => void;
   onRemoveQueued: (queueId: string) => void;
   onSendQueuedNow: (queueId: string) => void;
   onStop: () => void;
@@ -31,6 +32,8 @@ interface ChatViewProps {
   onChangeDraftAttachments: (attachments: DraftAttachment[]) => void;
   onChangeHarness: (harness: HarnessKind, model: string) => void;
   onChangeEffort: (effort: string) => void;
+  onToggleDelegated: () => void;
+  onChangeDiscussor: (harness: HarnessKind, model: string, effort?: string) => void;
   onChangeApprovalMode: (mode: ApprovalMode) => void;
   onChangeAllowedTools: (tools: string) => void;
   onRespondPermission: (
@@ -59,6 +62,8 @@ export function ChatView({
   onChangeDraftAttachments,
   onChangeHarness,
   onChangeEffort,
+  onToggleDelegated,
+  onChangeDiscussor,
   onChangeApprovalMode,
   onChangeAllowedTools,
   onRespondPermission,
@@ -179,6 +184,8 @@ export function ChatView({
         onChangeDraftAttachments={onChangeDraftAttachments}
         onChangeHarness={onChangeHarness}
         onChangeEffort={onChangeEffort}
+        onToggleDelegated={onToggleDelegated}
+        onChangeDiscussor={onChangeDiscussor}
         onChangeApprovalMode={onChangeApprovalMode}
         onChangeAllowedTools={onChangeAllowedTools}
         onOpenFile={onOpenFile}

@@ -96,7 +96,7 @@ async fn get_harness_usage(harness: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn start_cli_run(
+async fn start_cli_run(
     app: AppHandle,
     tab_id: String,
     harness: String,
@@ -107,7 +107,35 @@ fn start_cli_run(
     approval_mode: Option<String>,
     allowed_tools: Option<String>,
     effort: Option<String>,
+    images: Option<Vec<String>>,
 ) -> Result<StartRunResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        start_cli_run_impl(
+            app, tab_id, harness, model, project_path, prompt, session_id,
+            approval_mode, allowed_tools, effort, images,
+        )
+    }).await.map_err(|err| err.to_string())?
+}
+
+fn start_cli_run_impl(
+    app: AppHandle,
+    tab_id: String,
+    harness: String,
+    model: String,
+    project_path: String,
+    prompt: String,
+    session_id: Option<String>,
+    approval_mode: Option<String>,
+    allowed_tools: Option<String>,
+    effort: Option<String>,
+    images: Option<Vec<String>>,
+) -> Result<StartRunResult, String> {
+    adapters::validate_cwd(&project_path)?;
+    let approval_mode = if tab_id.ends_with(":discussor") {
+        Some("plan".to_owned())
+    } else {
+        approval_mode
+    };
     if harness == "agy" {
         let run_id = next_run_id(&tab_id);
         agy_acp::spawn_acp_run(
@@ -178,7 +206,9 @@ fn start_cli_run(
                 session_id.as_deref(),
                 approval_mode.as_deref(),
                 effort.as_deref(),
-            ),
+                &project_path,
+                images.as_deref().unwrap_or_default(),
+            )?,
             Some(prompt),
         ),
         other => {
@@ -212,6 +242,11 @@ fn start_cli_compact(
     project_path: String,
     session_id: Option<String>,
 ) -> Result<StartRunResult, String> {
+    if harness == "codex" {
+        let run_id = next_run_id(&tab_id);
+        codex::start_compact(app, tab_id, run_id.clone(), model, project_path, session_id)?;
+        return Ok(StartRunResult { run_id });
+    }
     if (harness == "dsh" || harness == "opencode") && should_use_opencode(&harness, &model) {
         let run_id = next_run_id(&tab_id);
         let oc_manager = app.state::<opencode_acp::OpencodeAcpManager>();
@@ -233,10 +268,6 @@ fn start_cli_compact(
     let (args, initial_stdin_line) = match harness.as_str() {
         "agy" => (agy::build_compact_args(&model, session_id.as_deref()), None),
         "claude" => (claude::build_compact_args(&model, session_id.as_deref()), None),
-        "codex" => (
-            codex::build_compact_args(&model, session_id.as_deref())?,
-            Some(codex::COMPACT_PROMPT.to_string()),
-        ),
         other => {
             return Err(format!(
                 "Compaction for '{}' is not implemented yet.",
@@ -1010,69 +1041,6 @@ fn run_local_update() -> Result<(), String> {
     }
 }
 
-fn clean_generated_session_title(raw: &str) -> String {
-    let first_line = raw
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("```"))
-        .unwrap_or("");
-    let without_label = first_line
-        .strip_prefix("Title:")
-        .or_else(|| first_line.strip_prefix("title:"))
-        .unwrap_or(first_line)
-        .trim();
-    let cleaned = without_label
-        .trim_matches(|c: char| c == '"' || c == '\'' || c == '`' || c == '*' || c == '#' || c == '-')
-        .trim_end_matches('.')
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if cleaned.chars().count() > 40 {
-        let mut s: String = cleaned.chars().take(39).collect();
-        s = s.trim_end().to_string();
-        s.push('…');
-        s
-    } else {
-        cleaned
-    }
-}
-
-#[tauri::command]
-async fn generate_session_title(
-    project_path: String,
-    preferred_harness: Option<String>,
-    user_prompt: String,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let trimmed = user_prompt.trim();
-        if trimmed.is_empty() {
-            return Err("Empty prompt.".to_string());
-        }
-        let snippet: String = if trimmed.chars().count() > 600 {
-            trimmed.chars().take(600).collect()
-        } else {
-            trimmed.to_string()
-        };
-        let prompt = format!(
-            "Write a short session title (3 to 6 words, max 40 chars) summarizing what the user wants to do. Return only the title with no quotes, markdown, or trailing period.\n\nUser request:\n{}",
-            snippet
-        );
-        let raw = git::run_cheap_summary_prompt(
-            &project_path,
-            preferred_harness.as_deref(),
-            prompt,
-        )?;
-        let title = clean_generated_session_title(&raw);
-        if title.is_empty() {
-            Err("CLI returned an empty title.".to_string())
-        } else {
-            Ok(title)
-        }
-    })
-    .await
-    .map_err(|e| format!("Session title task failed: {}", e))?
-}
-
 #[tauri::command]
 async fn get_mobile_server_status(
     app: AppHandle,
@@ -1259,7 +1227,6 @@ pub fn run() {
             git::git_push,
             git::git_generate_commit_message,
             git::git_diff_summary,
-            generate_session_title,
             whisper::get_whisper_status,
             whisper::transcribe_audio,
             themes::ensure_theme_folder,

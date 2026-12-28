@@ -7,6 +7,7 @@ import {
   type ModelOption,
 } from "../types";
 import {
+  effortIndex,
   formatEffortLabel,
   groupModels,
   pickBestVariant,
@@ -17,6 +18,8 @@ interface ModelPickerProps {
   harness: HarnessKind;
   model: string;
   effort?: string;
+  roleLabel?: string;
+  disabled?: boolean;
   availability: Record<HarnessKind, HarnessAvailability>;
   modelsByHarness: Record<HarnessKind, ModelOption[]>;
   modelsLoading: boolean;
@@ -49,6 +52,8 @@ export function ModelPicker({
   harness,
   model,
   effort,
+  roleLabel,
+  disabled,
   availability,
   modelsByHarness,
   modelsLoading,
@@ -84,6 +89,10 @@ export function ModelPicker({
   useEffect(() => {
     setCustomHarness(harness);
   }, [harness]);
+
+  useEffect(() => {
+    if (disabled) setModelOpen(false);
+  }, [disabled]);
 
   useEffect(() => {
     if (!modelOpen) return;
@@ -162,19 +171,7 @@ export function ModelPicker({
   const currentEffortIndex = activeGroupInfo ? activeGroupInfo.variantIndex : 0;
   const currentEffort = activeGroupInfo?.variant.effort ?? null;
 
-  const explicitEffortIndex = useMemo(() => {
-    if (!activeExplicitEfforts) return 0;
-    if (effort) {
-      const idx = activeExplicitEfforts.findIndex(
-        (lvl) => lvl.toLowerCase() === effort.toLowerCase()
-      );
-      if (idx !== -1) return idx;
-    }
-    const medIdx = activeExplicitEfforts.findIndex(
-      (lvl) => lvl.toLowerCase() === "medium"
-    );
-    return medIdx !== -1 ? medIdx : Math.floor(activeExplicitEfforts.length / 2);
-  }, [activeExplicitEfforts, effort]);
+  const explicitEffortIndex = effortIndex(activeExplicitEfforts, effort);
 
   const targetCustomHarness = useMemo(() => {
     if (columns.some((c) => c.harness === customHarness)) return customHarness;
@@ -195,8 +192,10 @@ export function ModelPicker({
         <button
           type="button"
           className={`model-picker-trigger ${modelOpen ? "open" : ""}`}
-          aria-haspopup="listbox"
-          aria-expanded={modelOpen}
+          aria-label={roleLabel ? `${roleLabel} model, ${HARNESS_META[harness].label} ${activeLabel}` : undefined}
+          aria-haspopup="dialog"
+          aria-expanded={modelOpen && !disabled}
+          disabled={disabled}
           onClick={() => {
             setModelOpen((v) => !v);
           }}
@@ -212,8 +211,8 @@ export function ModelPicker({
           </span>
         </button>
 
-        {modelOpen && (
-          <div className="model-picker-popover" role="dialog" aria-label="Select model">
+        {modelOpen && !disabled && (
+          <div className="model-picker-popover" role="dialog" aria-label={roleLabel ? `Select ${roleLabel} model` : "Select model"}>
             {columns.length === 0 ? (
               <div className="model-picker-empty">
                 No local CLIs detected. Click refresh to retry.
@@ -363,7 +362,9 @@ export function ModelPicker({
             max={activeEffortVariants.length - 1}
             step={1}
             value={currentEffortIndex}
-            aria-label="Effort level"
+            aria-label={roleLabel ? `${roleLabel} effort level` : "Effort level"}
+            aria-valuetext={activeEffortVariants[currentEffortIndex]?.effortLabel}
+            disabled={disabled}
             onChange={(e) => {
               const nextIdx = Number(e.target.value);
               const nextVariant = activeEffortVariants[nextIdx];
@@ -390,7 +391,9 @@ export function ModelPicker({
             max={activeExplicitEfforts.length - 1}
             step={1}
             value={explicitEffortIndex}
-            aria-label="Effort level"
+            aria-label={roleLabel ? `${roleLabel} effort level` : "Effort level"}
+            aria-valuetext={formatEffortLabel(activeExplicitEfforts[explicitEffortIndex] ?? "")}
+            disabled={disabled}
             onChange={(e) => {
               const nextIdx = Number(e.target.value);
               const nextEffort = activeExplicitEfforts[nextIdx];

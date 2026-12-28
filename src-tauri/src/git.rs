@@ -1,6 +1,6 @@
-use crate::adapters::{has_cli, run_quick_command_in_dir};
+use crate::adapters::{build_command, resolve_cli, run_quick_command_in_dir, validate_cwd};
 use serde::Serialize;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -301,24 +301,33 @@ fn clean_generated_commit_msg(raw: &str) -> String {
     }
 }
 
-pub(crate) fn run_cheap_summary_prompt(
+fn run_commit_summary(
     project_path: &str,
     preferred_harness: Option<&str>,
     prompt: String,
 ) -> Result<String, String> {
-    let prefer = preferred_harness.unwrap_or_default();
-    let use_claude = if prefer == "agy" && has_cli("agy") {
-        false
-    } else if has_cli("claude") {
-        true
-    } else if has_cli("agy") {
-        false
-    } else {
-        return Err("No supported CLI (claude or agy) found to generate summary.".to_string());
-    };
-
-    let dir = Path::new(project_path);
-    if use_claude {
+    let cwd = validate_cwd(project_path)?;
+    let dir = cwd.as_path();
+    // Never fall back to another provider for repository contents.
+    let harness = preferred_harness.unwrap_or_default();
+    if harness == "codex" {
+        let exe = resolve_cli("codex").ok_or("Codex CLI not found.")?;
+        let args = ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "-"]
+            .map(String::from);
+        let mut child = build_command(&exe, &args, dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|err| err.to_string())?;
+        let mut stdin = child.stdin.take().ok_or("Could not open Codex input.")?;
+        let writer = std::thread::spawn(move || stdin.write_all(prompt.as_bytes()));
+        let output = child.wait_with_output().map_err(|err| err.to_string())?;
+        writer.join().map_err(|_| "Codex input thread failed.")?.map_err(|err| err.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    if harness == "claude" {
         run_quick_command_in_dir(
             "claude",
             &[
@@ -334,7 +343,7 @@ pub(crate) fn run_cheap_summary_prompt(
             ],
             dir,
         )
-    } else {
+    } else if harness == "agy" {
         run_quick_command_in_dir(
             "agy",
             &[
@@ -347,6 +356,22 @@ pub(crate) fn run_cheap_summary_prompt(
             ],
             dir,
         )
+    } else {
+        Err("AI commit summaries are unavailable for the selected provider.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_summary_provider_does_not_route_to_another_cli() {
+        let dir = std::env::current_dir().unwrap();
+        for harness in [None, Some("mock"), Some("dsh")] {
+            let err = run_commit_summary(dir.to_str().unwrap(), harness, String::new()).unwrap_err();
+            assert!(err.contains("selected provider"));
+        }
     }
 }
 
@@ -388,7 +413,7 @@ pub async fn git_generate_commit_message(
             prompt.push_str(&format!("\nDiff:\n{}\n", truncate_chars(&diff_body, 2200)));
         }
 
-        let raw = run_cheap_summary_prompt(&project_path, preferred_harness.as_deref(), prompt)?;
+        let raw = run_commit_summary(&project_path, preferred_harness.as_deref(), prompt)?;
 
         let cleaned = clean_generated_commit_msg(&raw);
         if cleaned.is_empty() {

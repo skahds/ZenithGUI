@@ -916,19 +916,19 @@
 .usage-bar-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #14b8a6, #2dd4bf);
+  background: var(--accent);
   transition: width 240ms ease;
 }
 .usage-provider-claude .usage-bar-fill.level-ok {
-  background: linear-gradient(90deg, #d97706, #fbbf24);
+  background: #fbbf24;
 }
 .usage-provider-codex .usage-bar-fill.level-ok {
-  background: linear-gradient(90deg, #059669, #34d399);
+  background: #34d399;
 }
 .usage-bar-fill.level-warn {
-  background: linear-gradient(90deg, #f59e0b, #fbbf24);
+  background: var(--warn);
 }
 .usage-bar-fill.level-danger {
-  background: linear-gradient(90deg, #f43f5e, #fb7185);
+  background: var(--danger);
 }
 

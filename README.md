@@ -19,6 +19,30 @@ Instead of running multiple heavy IDE or desktop apps, ZenithGUI spawns each CLI
   - Header popover for phone **Remote Control** (`agy` and `claude`).
   - Automatic local persistence of projects, tabs, and decorations in Tauri app data.
 
+## Delegated Mode
+
+Choose a project and select your Executor in the desktop composer. Click **Delegate** to the left of the model picker. The first picker now selects the Discussor and the second selects the Executor. Each has its own reasoning effort and session, even with identical models. You can try DeepSeek V4.1 Flash as Discussor and Codex with Astra as Executor when both are installed and authenticated.
+
+Each role sends the effort shown on its slider, even if you leave it untouched. Models with Medium start there. Kenari DeepSeek V4.1 Flash 1214 starts at High and offers Off, Low, High, and Max. ZenithGUI enables these levels for the matching single-model DSH headless profile through a launch-time patch. It leaves your CLI files and custom provider settings untouched.
+
+| Message mode | Behavior |
+| --- | --- |
+| Auto | The Discussor answers, asks for clarification, requests a read-only investigation or hands work to the Executor. |
+| Discuss only | Only the Discussor responds. A proposed handoff is blocked. |
+| Investigate | The Executor is limited to read-only access. The Discussor can ask a clarifying question first. |
+| Execute directly | This message skips the Discussor and goes to the Executor with the tab's permissions. |
+
+The mode resets to Auto after each send. Queued messages keep their selected mode. Steer interrupts the current role and sends a replacement message. Click **View delegation** to inspect the original request, inferred intent, assumptions, constraints and acceptance criteria. Malformed decisions stop the turn. The desktop also handles Auto messages from a paired phone in a delegated tab.
+
+Both providers can receive conversation content, attachment references and results. The Discussor receives recent dialogue including prior executor reports on the next request. Each CLI keeps its own local session and authentication. DSH starts a fresh read-only session after a restart or when changing permission modes because its permissions are tied to the session.
+
+### Codex controls
+
+- **Plan** is read-only. Legacy Ask selections use Plan. **Auto** permits workspace edits and uses automated approval review. Legacy Auto-Edit selections use Auto. **Bypass** disables approvals and sandboxing.
+- New and resumed runs use the selected project and current sandbox. Switching projects from an existing conversation opens a fresh chat. Changing providers clears the affected role's session.
+- Codex receives images through native image arguments. Compact uses the Codex app server on the Executor thread and checks the project before resuming.
+- Chat titles are generated locally. AI commit messages use only the selected provider and report an error for unsupported providers.
+
 ## Prerequisites
 
 - **Node.js** 18+ and npm
@@ -27,6 +51,8 @@ Instead of running multiple heavy IDE or desktop apps, ZenithGUI spawns each CLI
 - At least one supported CLI installed and authenticated via its own login flow:
   - `agy` (Antigravity CLI)
   - `claude` (Claude Code CLI)
+  - `codex` (Codex CLI with exec and app-server support)
+  - `dsh` or `opencode` (ACP clients for configured models)
 
 No API keys are stored or hardcoded by ZenithGUI.
 
@@ -48,6 +74,9 @@ npm run dev
 ```bash
 # Run Rust adapter & backend unit tests
 cargo test --manifest-path src-tauri/Cargo.toml
+
+# Run delegation and project-isolation tests with Node 22.6+
+node --experimental-strip-types --test scripts/delegation.test.mjs
 
 # Type-check and build the frontend
 npm run build

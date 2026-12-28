@@ -347,7 +347,7 @@ const MobileMessageItem = memo(function MobileMessageItem({
           {msg.role === "user"
             ? "You"
             : msg.role === "assistant"
-              ? harness
+              ? msg.agentRole ? `${msg.agentRole} · ${msg.agentModel}` : harness
               : "System"}
         </span>
         <span className="m-msg-meta">

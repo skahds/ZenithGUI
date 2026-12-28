@@ -74,6 +74,7 @@ struct OpencodeSessionShared {
     initialized: bool,
     session_id: Option<String>,
     model_options: Vec<(String, String)>, // (option_value, bare_model_id)
+    effort_id: String,
     effort_options: Vec<String>,
     mode_options: Vec<String>,
     current_model_value: Option<String>,
@@ -92,6 +93,7 @@ impl OpencodeSessionShared {
             initialized: false,
             session_id: None,
             model_options: Vec::new(),
+            effort_id: "effort".into(),
             effort_options: Vec::new(),
             mode_options: Vec::new(),
             current_model_value: None,
@@ -114,6 +116,7 @@ impl OpencodeSessionShared {
 pub struct OpencodeAcpSession {
     pid: u32,
     cwd: String,
+    read_only: bool,
     stdin: Arc<Mutex<ChildStdin>>,
     shared: Arc<Mutex<OpencodeSessionShared>>,
 }
@@ -310,7 +313,10 @@ impl OpencodeAcpManager {
         };
 
         if let Some(sess) = existing {
-            if sess.is_alive() && sess.cwd == cwd_str {
+            if sess.is_alive()
+                && sess.cwd == cwd_str
+                && sess.read_only == (approval_mode_str == "plan")
+            {
                 let (cancel_prev_sid, action) = {
                     let mut st = sess_lock(&sess);
                     st.last_used_at = Instant::now();
@@ -363,7 +369,7 @@ impl OpencodeAcpManager {
                                 &turn.approval_mode,
                             );
                             st.active_turn = Some(turn);
-                            Some(next_action_after_session(&mut st, &sid, &cwd_str))
+                            next_action_after_session(&mut st, &sid, &cwd_str)
                         } else {
                             let rs = resume_sid.clone().unwrap();
                             turn.loading_history = true;
@@ -479,6 +485,14 @@ impl OpencodeAcpManager {
             .ok_or_else(|| "CLI 'opencode' not found on PATH or standard install locations.".to_string())?;
         let args = build_acp_args();
         let mut cmd = build_command(&exe, &args, &cwd);
+        let read_only = turn.approval_mode == "plan";
+        if read_only {
+            // OpenCode can pre-authorize tools without an ACP permission request.
+            cmd.env(
+                "OPENCODE_PERMISSION",
+                r#"{"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow"}"#,
+            );
+        }
         cmd.stdin(Stdio::piped());
 
         let mut child = cmd
@@ -505,6 +519,7 @@ impl OpencodeAcpManager {
         let session = Arc::new(OpencodeAcpSession {
             pid,
             cwd: cwd_str.clone(),
+            read_only,
             stdin: Arc::clone(&stdin_arc),
             shared: Arc::clone(&shared),
         });
@@ -648,6 +663,9 @@ fn parse_config_options(st: &mut OpencodeSessionShared, result: &Value) {
     let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
         return;
     };
+    st.effort_options.clear();
+    st.current_effort_value = None;
+    st.effort_id = "effort".into();
     for opt in options {
         let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
         match id {
@@ -676,6 +694,7 @@ fn parse_config_options(st: &mut OpencodeSessionShared, result: &Value) {
                 st.model_options = pairs;
             }
             "effort" | "reasoning_effort" => {
+                st.effort_id = id.into();
                 st.current_effort_value = opt
                     .get("currentValue")
                     .and_then(Value::as_str)
@@ -700,6 +719,16 @@ fn parse_config_options(st: &mut OpencodeSessionShared, result: &Value) {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn apply_mode_response(st: &mut OpencodeSessionShared, response: &Value) {
+    // Never trust a previous mode after a failed or incomplete switch.
+    st.current_mode_value = None;
+    if response.get("error").is_none() {
+        if let Some(result) = response.get("result") {
+            parse_config_options(st, result);
         }
     }
 }
@@ -761,9 +790,8 @@ fn compute_config_updates(
     }
 
     if let Some(eff) = requested_effort {
-        if st.effort_options.iter().any(|e| e == eff)
-            && st.current_effort_value.as_deref() != Some(eff)
-        {
+        // A model or mode switch can change both the option ID and its values.
+        if !updates.is_empty() || st.current_effort_value.as_deref() != Some(effort_value(st, eff)) {
             updates.push(("effort".to_string(), eff.to_string()));
         }
     }
@@ -771,7 +799,21 @@ fn compute_config_updates(
     updates
 }
 
-fn next_action_after_session(st: &mut OpencodeSessionShared, sid: &str, cwd_str: &str) -> Value {
+fn effort_value<'a>(st: &OpencodeSessionShared, requested: &'a str) -> &'a str {
+    if requested == "off" && !st.effort_options.iter().any(|e| e == "off")
+        && st.effort_options.iter().any(|e| e == "none")
+    {
+        "none"
+    } else {
+        requested
+    }
+}
+
+fn next_action_after_session(
+    st: &mut OpencodeSessionShared,
+    sid: &str,
+    cwd_str: &str,
+) -> Option<Value> {
     let emit_init_info = st.active_turn.as_mut().and_then(|turn| {
         if !turn.emitted_init {
             turn.emitted_init = true;
@@ -808,6 +850,11 @@ fn next_action_after_session(st: &mut OpencodeSessionShared, sid: &str, cwd_str:
     });
 
     if let Some((config_id, value)) = next_cfg {
+        let (config_id, value) = if config_id == "effort" {
+            (st.effort_id.clone(), effort_value(st, &value).to_owned())
+        } else {
+            (config_id, value)
+        };
         let id = st.alloc_rpc_id();
         st.pending_rpc.insert(
             id,
@@ -816,7 +863,7 @@ fn next_action_after_session(st: &mut OpencodeSessionShared, sid: &str, cwd_str:
                 value: value.clone(),
             },
         );
-        return json!({
+        return Some(json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "session/set_config_option",
@@ -825,7 +872,23 @@ fn next_action_after_session(st: &mut OpencodeSessionShared, sid: &str, cwd_str:
                 "configId": config_id,
                 "value": value
             }
-        });
+        }));
+    }
+
+    if st.current_mode_value.as_deref() != Some("plan")
+        && st.active_turn.as_ref().is_some_and(|turn| turn.approval_mode == "plan")
+    {
+        let turn = st.active_turn.take()?;
+        emit_event(
+            &turn.app,
+            &turn.tab_id,
+            &turn.run_id,
+            NormalizedEvent::Error {
+                message: "OpenCode did not confirm read-only plan mode.".into(),
+            },
+        );
+        emit_event(&turn.app, &turn.tab_id, &turn.run_id, NormalizedEvent::Done);
+        return None;
     }
 
     let prompt = st
@@ -835,7 +898,7 @@ fn next_action_after_session(st: &mut OpencodeSessionShared, sid: &str, cwd_str:
         .unwrap_or_default();
     let id = st.alloc_rpc_id();
     st.pending_rpc.insert(id, PendingRpcKind::Prompt);
-    json!({
+    Some(json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "session/prompt",
@@ -848,7 +911,7 @@ fn next_action_after_session(st: &mut OpencodeSessionShared, sid: &str, cwd_str:
                 }
             ]
         }
-    })
+    }))
 }
 
 fn handle_incoming_message(sess: &Arc<OpencodeAcpSession>, cwd_str: &str, val: &Value) {
@@ -908,7 +971,10 @@ fn handle_incoming_message(sess: &Arc<OpencodeAcpSession>, cwd_str: &str, val: &
                         options,
                     };
                     let mode = turn.approval_mode.as_str();
-                    if mode == "bypass" || mode == "auto" || mode == "auto_edit" {
+                    if mode == "plan" {
+                        auto_reply = Some(build_permission_response_value(&pending, "deny"));
+                        emit_info = None;
+                    } else if mode == "bypass" || mode == "auto" || mode == "auto_edit" {
                         auto_reply = Some(build_permission_response_value(&pending, "allow"));
                         emit_info = None;
                     } else {
@@ -1055,6 +1121,8 @@ fn handle_incoming_message(sess: &Arc<OpencodeAcpSession>, cwd_str: &str, val: &
                         .or_else(|| st.active_turn.as_ref().and_then(|t| t.resume_sid.clone()))
                         .unwrap_or_default();
                     st.session_id = Some(sid.clone());
+                    st.current_mode_value = None;
+                    st.mode_options.clear();
                     parse_config_options(&mut st, res);
                     if let Some(turn) = st.active_turn.as_ref() {
                         let req_model = turn.requested_model.clone();
@@ -1069,7 +1137,7 @@ fn handle_incoming_message(sess: &Arc<OpencodeAcpSession>, cwd_str: &str, val: &
                         if let Some(turn_mut) = st.active_turn.as_mut() {
                             turn_mut.config_queue = queue;
                         }
-                        next = Some(next_action_after_session(&mut st, &sid, cwd_str));
+                        next = next_action_after_session(&mut st, &sid, cwd_str);
                     }
                 }
             }
@@ -1108,6 +1176,8 @@ fn handle_incoming_message(sess: &Arc<OpencodeAcpSession>, cwd_str: &str, val: &
                         }
                     } else {
                         st.session_id = Some(sid.clone());
+                        st.current_mode_value = None;
+                        st.mode_options.clear();
                         parse_config_options(&mut st, res);
                         if let Some(turn) = st.active_turn.as_ref() {
                             let req_model = turn.requested_model.clone();
@@ -1122,46 +1192,33 @@ fn handle_incoming_message(sess: &Arc<OpencodeAcpSession>, cwd_str: &str, val: &
                             if let Some(turn_mut) = st.active_turn.as_mut() {
                                 turn_mut.config_queue = queue;
                             }
-                            next = Some(next_action_after_session(&mut st, &sid, cwd_str));
+                            next = next_action_after_session(&mut st, &sid, cwd_str);
                         }
                     }
                 }
             }
             PendingRpcKind::SetConfig { config_id, value } => {
-                let mut abort_turn = false;
-                if val.get("error").is_some() {
-                    if config_id == "model" {
-                        // Never silently talk to the wrong model if switching failed.
-                        abort_turn = true;
-                        if let Some(mut turn) = st.active_turn.take() {
-                            turn.emitted_error = true;
-                            let detail = rpc_error_message(val, "Failed to switch OpenCode model");
-                            let msg = format!("Failed to select model '{}': {}", value, detail);
+                if config_id == "mode" {
+                    apply_mode_response(&mut st, val);
+                } else {
+                    if let Some(res) = val.get("result") {
+                        parse_config_options(&mut st, res);
+                    }
+                    if let Some(message) = super::acp_config_error(val, &config_id, &value) {
+                        if let Some(turn) = st.active_turn.take() {
                             events.push((
                                 turn.app.clone(),
                                 turn.tab_id.clone(),
                                 turn.run_id.clone(),
-                                NormalizedEvent::Error { message: msg },
+                                NormalizedEvent::Error { message },
                             ));
                             events.push((turn.app, turn.tab_id, turn.run_id, NormalizedEvent::Done));
                         }
                     }
-                } else {
-                    match config_id.as_str() {
-                        "model" => st.current_model_value = Some(value),
-                        "effort" | "reasoning_effort" => st.current_effort_value = Some(value),
-                        "mode" => st.current_mode_value = Some(value),
-                        _ => {}
-                    }
-                    if let Some(res) = val.get("result") {
-                        parse_config_options(&mut st, res);
-                    }
                 }
-                if !abort_turn {
-                    if let Some(sid) = st.session_id.clone() {
-                        if st.active_turn.is_some() {
-                            next = Some(next_action_after_session(&mut st, &sid, cwd_str));
-                        }
+                if let Some(sid) = st.session_id.clone() {
+                    if st.active_turn.is_some() {
+                        next = next_action_after_session(&mut st, &sid, cwd_str);
                     }
                 }
             }
@@ -1507,6 +1564,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn requires_explicit_plan_mode_in_config_response() {
+        let mut st = OpencodeSessionShared::new();
+        let response = json!({"result": {"configOptions": [{"id": "mode", "currentValue": "plan"}]}});
+        apply_mode_response(&mut st, &response);
+        assert_eq!(st.current_mode_value.as_deref(), Some("plan"));
+        apply_mode_response(&mut st, &json!({"error": {"message": "Unsupported mode"}}));
+        assert_eq!(st.current_mode_value, None);
+        apply_mode_response(&mut st, &response);
+        apply_mode_response(&mut st, &json!({"result": {}}));
+        assert_eq!(st.current_mode_value, None);
+    }
+
+    #[test]
     fn prioritizes_kenari_route_for_bare_model_ids() {
         let mut st = OpencodeSessionShared::new();
         parse_config_options(
@@ -1563,14 +1633,15 @@ mod tests {
             vec![("model".to_string(), "google/gemini-4-carbon".to_string())]
         );
 
-        // Unsupported effort is skipped safely.
-        let no_eff = compute_config_updates(
-            &st,
-            "deepseek-v4-1-flash-1214",
-            Some("medium"),
-            "bypass",
-        );
-        assert!(no_eff.is_empty());
+        assert_eq!(effort_value(&st, "off"), "none");
+        st.current_effort_value = Some("high".into());
+        let same = compute_config_updates(&st, "gemini-4-carbon", Some("high"), "ask");
+        assert_eq!(same[1], ("effort".into(), "high".into()));
+        parse_config_options(&mut st, &json!({"configOptions": [
+            {"id":"reasoning_effort", "currentValue":"off", "options":[{"value":"off"}]}
+        ]}));
+        assert_eq!(st.effort_id, "reasoning_effort");
+        assert_eq!(effort_value(&st, "off"), "off");
     }
 
     #[test]

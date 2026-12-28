@@ -23,6 +23,9 @@ import {
   saveLastApprovalMode,
 } from "../utils/tabHelpers";
 import {
+  effortIndex,
+  kenariModel,
+  modelEffort,
   formatEffortLabel,
   groupModels,
   pickBestVariant,
@@ -71,6 +74,7 @@ export default function MobileApp() {
   const sendingRef = useRef(false);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const modelsReqSeqRef = useRef(0);
+  const effortCatalogs = useRef<Partial<Record<HarnessKind, ModelOption[]>>>({});
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
   const [sheet, setSheet] = useState<"none" | "new" | "history" | "git" | "agents">("none");
@@ -163,10 +167,9 @@ export default function MobileApp() {
 
   const effectiveNewModels = useMemo<ModelOption[]>(() => {
     if (modelOptions.length > 0) return modelOptions;
-    return HARNESS_META[newHarness].models.map((id) => ({
-      id,
-      label: id,
-    }));
+    return HARNESS_META[newHarness].models.map(id =>
+      newHarness === "dsh" ? kenariModel(id) : { id, label: id }
+    );
   }, [modelOptions, newHarness]);
 
   const groupedNewModels = useMemo(
@@ -206,21 +209,7 @@ export default function MobileApp() {
       ? activeNewGroupInfo.variant.efforts
       : null;
 
-  const newExplicitEffortIndex = useMemo(() => {
-    if (!activeNewExplicitEfforts) return 0;
-    if (newEffort) {
-      const idx = activeNewExplicitEfforts.findIndex(
-        (lvl) => lvl.toLowerCase() === newEffort.toLowerCase()
-      );
-      if (idx !== -1) return idx;
-    }
-    const medIdx = activeNewExplicitEfforts.findIndex(
-      (lvl) => lvl.toLowerCase() === "medium"
-    );
-    return medIdx !== -1
-      ? medIdx
-      : Math.floor(activeNewExplicitEfforts.length / 2);
-  }, [activeNewExplicitEfforts, newEffort]);
+  const newExplicitEffortIndex = effortIndex(activeNewExplicitEfforts, newEffort);
 
   const contextUsed = activeTab?.usage.contextUsed ?? 0;
   const contextLimit =
@@ -258,6 +247,7 @@ export default function MobileApp() {
     }
     saveMobileToken(extracted);
     setAuthError(null);
+    effortCatalogs.current = {};
     setToken(extracted);
     setTokenInput("");
   };
@@ -286,6 +276,21 @@ export default function MobileApp() {
     const prevAttachments = draftAttachments;
 
     try {
+      if (activeTab.delegated) {
+        try {
+          await mobileApi.sendDelegated(token, {
+            tabId: activeTab.id, projectId: activeProject.id, model: activeTab.model,
+            discussorModel: activeTab.discussor?.model ?? "", prompt: text,
+            attachments: prevAttachments.map(({ previewDataUrl: _preview, ...rest }) => rest),
+          });
+          setComposerText("");
+          setDraftAttachments([]);
+        } catch (err) {
+          setBannerError(err instanceof Error ? err.message : String(err));
+          syncFromDesktop();
+        }
+        return;
+      }
       const attachmentSuffix = prevAttachments
         .map((a) => `\n[Attached image: ${a.path}]`)
         .join("");
@@ -327,16 +332,28 @@ export default function MobileApp() {
       prepareForNewRun(activeTab.id);
 
       try {
+        let effort = activeTab.effort;
+        if (activeTab.harness === "dsh") {
+          effort = modelEffort([kenariModel(activeTab.model)], activeTab.model, effort);
+        } else if (!effort && (activeTab.harness === "claude" || activeTab.harness === "codex")) {
+          // Older desktop tabs may have no saved effort. Avoid probing the
+          // CLI again on every message in such a tab.
+          const models = effortCatalogs.current[activeTab.harness]
+            ?? await mobileApi.getModels(token, activeTab.harness).catch(() => []);
+          if (models.length) effortCatalogs.current[activeTab.harness] = models;
+          effort = modelEffort(models, activeTab.model);
+        }
         const res = await mobileApi.startRun(token, {
           tabId: activeTab.id,
           harness: activeTab.harness,
           model: activeTab.model,
           projectPath: activeProject.path,
           prompt: fullPrompt,
+          images: prevAttachments.filter(a => a.mimeType.startsWith("image/")).map(a => a.path),
           sessionId: activeTab.cliSessionId ?? null,
           approvalMode: activeTab.approvalMode,
           allowedTools: activeTab.allowedTools || null,
-          effort: activeTab.effort ?? null,
+          effort: effort ?? null,
         });
         activeRunIdByTab.current.set(activeTab.id, res.runId);
       } catch (err) {
@@ -608,12 +625,7 @@ export default function MobileApp() {
         if (first) {
           const picked = pickBestVariant(first.variants, "medium");
           setNewModel(picked.id);
-          if (picked.efforts && picked.efforts.length > 1) {
-            const med = picked.efforts.find((l) => l.toLowerCase() === "medium");
-            setNewEffort(med ?? picked.efforts[Math.floor(picked.efforts.length / 2)]);
-          } else {
-            setNewEffort("");
-          }
+          setNewEffort("");
         }
       }
     } catch {
@@ -623,6 +635,9 @@ export default function MobileApp() {
 
   const handleNewHarnessChange = async (h: HarnessKind) => {
     setNewHarness(h);
+    setModelOptions([]);
+    setNewModel(HARNESS_META[h].models[0] ?? "");
+    setNewEffort("");
     const reqSeq = ++modelsReqSeqRef.current;
     try {
       const models = await mobileApi.getModels(token, h);
@@ -633,12 +648,7 @@ export default function MobileApp() {
       if (first) {
         const picked = pickBestVariant(first.variants, "medium");
         setNewModel(picked.id);
-        if (picked.efforts && picked.efforts.length > 1) {
-          const med = picked.efforts.find((l) => l.toLowerCase() === "medium");
-          setNewEffort(med ?? picked.efforts[Math.floor(picked.efforts.length / 2)]);
-        } else {
-          setNewEffort("");
-        }
+        setNewEffort("");
       } else {
         setNewModel(HARNESS_META[h].models[0] ?? "");
         setNewEffort("");
@@ -685,7 +695,7 @@ export default function MobileApp() {
       project,
       harness: newHarness,
       model: newModel || HARNESS_META[newHarness].models[0] || "",
-      effort: activeNewExplicitEfforts ? newEffort || undefined : undefined,
+      effort: activeNewExplicitEfforts?.[newExplicitEffortIndex],
       approvalMode: newApprovalMode,
       index: state.tabs.length,
     });
@@ -723,7 +733,8 @@ export default function MobileApp() {
         item.harness === "claude"
           ? await mobileApi.loadTranscript(token, item.id, item.projectPath)
           : [];
-      const projPath = item.projectPath ?? activeProject?.path ?? "";
+      const projPath = item.projectPath?.trim();
+      if (!projPath) throw new Error("Cannot resume a session without its project folder.");
       let project = state.projects.find(
         (p) => p.path.toLowerCase() === projPath.toLowerCase()
       );
@@ -975,6 +986,11 @@ export default function MobileApp() {
         onOpenLightbox={setLightboxUrl}
       />
 
+      {activeTab?.delegated && (
+        <div className="m-msg-meta" style={{ padding: "4px 12px" }}>
+          Auto · {activeTab.discussor?.model} → {activeTab.model} · Both may receive chat history and attachments
+        </div>
+      )}
       <MobileComposer
         activeTab={activeTab}
         activeProject={activeProject}
@@ -1204,23 +1220,7 @@ export default function MobileApp() {
                       preferredEffort
                     );
                     setNewModel(picked.id);
-                    if (picked.efforts && picked.efforts.length > 1) {
-                      const matched = newEffort
-                        ? picked.efforts.find(
-                            (l) => l.toLowerCase() === newEffort.toLowerCase()
-                          )
-                        : undefined;
-                      const med = picked.efforts.find(
-                        (l) => l.toLowerCase() === "medium"
-                      );
-                      setNewEffort(
-                        matched ??
-                          med ??
-                          picked.efforts[Math.floor(picked.efforts.length / 2)]
-                      );
-                    } else {
-                      setNewEffort("");
-                    }
+                    setNewEffort(modelEffort(effectiveNewModels, picked.id, newEffort) ?? "");
                   }}
                 >
                   {groupedNewModels.map((grp) => (
@@ -1297,8 +1297,15 @@ export default function MobileApp() {
                 <span>Permissions</span>
                 <div className="m-project-list">
                   {(Object.keys(APPROVAL_MODE_META) as ApprovalMode[]).map((mode) => {
-                    const meta = APPROVAL_MODE_META[mode];
-                    const selected = newApprovalMode === mode;
+                    const codex = newHarness === "codex";
+                    if (codex && (mode === "ask" || mode === "auto_edit")) return null;
+                    const meta = codex && mode === "auto"
+                      ? { label: "Auto", description: "Workspace writes with automatic review" }
+                      : codex && mode === "bypass"
+                        ? { label: "Bypass", description: "No sandbox or approvals" }
+                        : APPROVAL_MODE_META[mode];
+                    const selected = (codex && newApprovalMode === "ask" ? "plan"
+                      : codex && newApprovalMode === "auto_edit" ? "auto" : newApprovalMode) === mode;
                     return (
                       <button
                         key={mode}

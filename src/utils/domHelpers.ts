@@ -3,6 +3,7 @@ import {
   type HarnessKind,
   type ModelOption,
 } from "../types";
+import { kenariModel } from "../modelUtils";
 
 const IMAGE_EXTS = new Set([
   "png",
@@ -53,10 +54,10 @@ const CLAUDE_ALIAS_LABELS: Record<string, string> = {
 export function defaultModelsMap(): Record<HarnessKind, ModelOption[]> {
   const map = {} as Record<HarnessKind, ModelOption[]>;
   for (const h of Object.keys(HARNESS_META) as HarnessKind[]) {
-    map[h] = HARNESS_META[h].models.map((id) => ({
-      id,
-      label: h === "claude" ? (CLAUDE_ALIAS_LABELS[id] ?? id) : id,
-    }));
+    map[h] = HARNESS_META[h].models.map((id) => {
+      if (h === "dsh") return kenariModel(id);
+      return { id, label: h === "claude" ? (CLAUDE_ALIAS_LABELS[id] ?? id) : id };
+    });
   }
   return map;
 }

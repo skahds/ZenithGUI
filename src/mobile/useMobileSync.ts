@@ -536,6 +536,8 @@ export function useMobileSync({
         }
       },
       onCliEvent: ({ tabId, runId, event }) => {
+        // Delegated messages are assembled by the desktop, including the decision card.
+        if (tabId.endsWith(":discussor") || stateRef.current?.tabs.some(t => t.id === tabId && t.delegated)) return;
         const knownRun = activeRunIdByTab.current.get(tabId);
         if (knownRun && knownRun !== runId) {
           if (

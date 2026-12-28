@@ -647,6 +647,19 @@ const MessageBubble = memo(function MessageBubble({
         />
       </div>
       <div className="msg-assistant-body">
+        {message.agentRole && (
+          <div className="delegation-role">
+            <strong>{message.agentRole === "discussor" ? "Discussor" : "Executor"}</strong>
+            <span>{message.agentModel}</span>
+            {message.agentRole === "discussor" && message.isStreaming && <span>Interpreting…</span>}
+          </div>
+        )}
+        {message.delegation && (
+          <details className="delegation-details">
+            <summary>View delegation · {message.delegation.action}</summary>
+            <pre>{JSON.stringify(message.delegation, null, 2)}</pre>
+          </details>
+        )}
         {hasOrderedBlocks ? (
           renderOrderedBlocks()
         ) : (

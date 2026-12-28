@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "./styles.css";
+import { modelEffort } from "./modelUtils";
 import {
   DEFAULT_USAGE,
   HARNESS_CONTEXT_LIMITS,
@@ -9,6 +11,9 @@ import {
   type ApprovalMode,
   type ClosedTabRecord,
   type DraftAttachment,
+  type DelegationMode,
+  type DelegationDecision,
+  type QueuedPrompt,
   type FilePreviewTarget,
   type HarnessAvailability,
   type HarnessKind,
@@ -49,7 +54,6 @@ import {
   fetchGitDiffSummary,
   fetchHarnessModels,
   fetchRemoteControlStatus,
-  generateSessionTitle,
   loadClaudeTranscript,
   respondPermission,
   revealInExplorer,
@@ -98,7 +102,7 @@ import {
 import {
   buildPeerBadgesForProject,
   buildPeerContextHeader,
-  extractFileTouchFromToolUse,
+  extractFileTouches,
   findPeerCollision,
   type CollisionNotice,
 } from "./sessionAwareness";
@@ -112,6 +116,11 @@ import {
   notifyAgentEvent,
   requestNotificationPermissionIfNeeded,
 } from "./notifications";
+
+import {
+  discussionPrompt, discussorTabId, executionPrompt, mockDiscussion, parseDecision,
+  preferredDiscussor, recentDialogue, saveDiscussor,
+} from "./delegation";
 
 export function App() {
   const [projects, setProjects] = useState<Project[]>(() => loadProjects());
@@ -184,7 +193,7 @@ export function App() {
       tabId: string,
       prompt: string,
       attachments?: DraftAttachment[],
-      opts?: { steer?: boolean }
+      opts?: { steer?: boolean; mode?: DelegationMode }
     ) => Promise<void>
   >(async () => {});
   const lastCollisionAlertRef = useRef<Map<string, number>>(new Map());
@@ -570,6 +579,7 @@ export function App() {
       abortControllers.current.delete(id);
       void cancelCliRun(id);
       void closeCliTab(id);
+      void closeCliTab(discussorTabId(id));
     }
     setTabs((prev) => {
       const firstClosedIdx = prev.findIndex((t) => closeSet.has(t.id));
@@ -631,7 +641,11 @@ export function App() {
     let targetProject: Project | null =
       (normalizedItemPath
         ? projects.find((p) => p.path.trim().toLowerCase() === normalizedItemPath)
-        : null) ?? activeProject;
+        : null) ?? null;
+    if (!normalizedItemPath) {
+      window.alert("Cannot resume a session without its project folder.");
+      return;
+    }
 
     if (!targetProject && item.projectPath) {
       const folderName =
@@ -930,10 +944,9 @@ export function App() {
   }, [hydrated]);
 
   function handleRemoveProject(projectId: string) {
+    const bound = tabsRef.current.filter(t => t.projectId === projectId);
+    if (bound.length) closeTabsByIds(bound.map(t => t.id));
     setProjects((prev) => prev.filter((p) => p.id !== projectId));
-    setTabs((prev) =>
-      prev.map((t) => (t.projectId === projectId ? { ...t, projectId: null } : t))
-    );
   }
 
   function handleSelectProject(tabId: string, project: Project) {
@@ -942,7 +955,8 @@ export function App() {
       prev.map((p) => (p.id === project.id ? updatedProj : p))
     );
     updateTab(tabId, (t) => {
-      const switched = t.projectId !== null && t.projectId !== project.id;
+      const switched = t.projectId !== project.id;
+      const reset = switched && Boolean(t.messages.length || t.cliSessionId || t.discussor?.cliSessionId);
       const projHarness =
         project.defaultHarness &&
         !(isTauriRuntime() && project.defaultHarness === "mock")
@@ -950,14 +964,20 @@ export function App() {
           : undefined;
       const nextHarness = projHarness ?? t.harness;
       const nextModel =
-        projHarness && project.defaultModel ? project.defaultModel : t.model;
+        projHarness && project.defaultModel ? project.defaultModel :
+          nextHarness !== t.harness ? modelsByHarness[nextHarness][0]?.id ?? "" : t.model;
       return {
         ...t,
+        ...(reset ? { messages: [], titleLocked: false, queuedPrompts: [], draft: "", draftAttachments: [] } : {}),
         projectId: project.id,
-        title: t.messages.length === 0 ? project.name : t.title,
+        title: reset || t.messages.length === 0 ? project.name : t.title,
+        discussor: switched && t.discussor
+          ? { ...t.discussor, cliSessionId: undefined, usage: undefined } : t.discussor,
         harness: nextHarness,
         model: nextModel,
-        cliSessionId: switched ? undefined : t.cliSessionId,
+        cliSessionId: switched || nextHarness !== t.harness ? undefined : t.cliSessionId,
+        effort: nextHarness === t.harness && nextModel === t.model ? t.effort : undefined,
+        allowedTools: nextHarness === t.harness ? t.allowedTools : "",
         usage: switched
           ? { ...DEFAULT_USAGE, contextLimit: HARNESS_CONTEXT_LIMITS[nextHarness] }
           : t.usage,
@@ -972,6 +992,14 @@ export function App() {
   }
 
   function handleRebindProject(tabId: string) {
+    const tab = tabsRef.current.find(t => t.id === tabId);
+    if (!tab) return;
+    // A new tab ID also isolates warm ACP processes and delayed events.
+    if (tab.messages.length || tab.cliSessionId || tab.discussor?.cliSessionId ||
+        tab.draft || tab.draftAttachments?.length || tab.queuedPrompts?.length || tab.status !== "idle") {
+      handleNewTab();
+      return;
+    }
     updateTab(tabId, (t) => ({ ...t, projectId: null }));
   }
 
@@ -985,11 +1013,40 @@ export function App() {
       setLastSelection(nextSel);
       saveLastSelection(nextSel);
     }
+    const current = tabsRef.current.find(t => t.id === tabId);
+    if (current && current.harness !== harness) void closeCliTab(tabId);
     updateTab(tabId, (t) => ({
       ...t,
       harness,
       model,
-      usage: { ...t.usage, contextLimit: HARNESS_CONTEXT_LIMITS[harness] },
+      effort: t.model === model && t.harness === harness ? t.effort : undefined,
+      cliSessionId: t.harness === harness ? t.cliSessionId : undefined,
+      allowedTools: t.harness === harness ? t.allowedTools : "",
+      usage: { ...(t.harness === harness ? t.usage : DEFAULT_USAGE), contextLimit: HARNESS_CONTEXT_LIMITS[harness] },
+      updatedAt: Date.now(),
+    }));
+  }
+
+  function handleToggleDelegated(tabId: string) {
+    const deepSeek = availability.dsh?.available
+      ? modelsByHarness.dsh.find(m => m.id.includes("deepseek-v4-1-flash-1214"))?.id
+      : undefined;
+    updateTab(tabId, (t) => ({
+      ...t,
+      delegated: !t.delegated,
+      discussor: preferredDiscussor(t, deepSeek),
+      updatedAt: Date.now(),
+    }));
+  }
+
+  function handleChangeDiscussor(tab: TabSession, harness: HarnessKind, model: string, effort?: string) {
+    const same = tab.discussor?.harness === harness;
+    if (!same) void closeCliTab(discussorTabId(tab.id));
+    const config = { harness, model, effort };
+    saveDiscussor(config);
+    updateTab(tab.id, t => ({
+      ...t,
+      discussor: { ...(same ? t.discussor : {}), ...config },
       updatedAt: Date.now(),
     }));
   }
@@ -1127,6 +1184,7 @@ export function App() {
     void cancelCliRun(tabId);
     updateTab(tabId, (t) => ({
       ...t,
+      delegationStage: undefined,
       status: "idle",
       messages: t.messages.map((m) =>
         m.isStreaming
@@ -1218,7 +1276,7 @@ export function App() {
     };
 
     try {
-      if (tab.harness === "agy" || tab.harness === "claude" || tab.harness === "codex") {
+      if (tab.harness !== "mock") {
         await runCliCompact({
           tabId,
           project,
@@ -1269,7 +1327,8 @@ export function App() {
   function handleQueuePrompt(
     tabId: string,
     prompt: string,
-    attachments?: DraftAttachment[]
+    attachments?: DraftAttachment[],
+    mode?: DelegationMode
   ) {
     const trimmed = prompt.trim();
     const cleanAttachments = attachments ?? [];
@@ -1283,6 +1342,7 @@ export function App() {
         {
           id: makeId(),
           text: trimmed,
+          mode,
           attachments: cleanAttachments.length > 0 ? cleanAttachments : undefined,
           createdAt: Date.now(),
         },
@@ -1302,7 +1362,11 @@ export function App() {
   function handleSendQueuedNow(tabId: string, queueId: string) {
     const tab = tabsRef.current.find((t) => t.id === tabId);
     const item = tab?.queuedPrompts?.find((q) => q.id === queueId);
-    if (!tab || !item) return;
+    if (!tab || !item || tab.status === "compacting") return;
+    if (!tab.delegated && item.mode && item.mode !== "direct") {
+      window.alert("Enable Delegated Mode to send this queued message.");
+      return;
+    }
     updateTab(tabId, (t) => ({
       ...t,
       queuedPrompts: (t.queuedPrompts ?? []).filter((q) => q.id !== queueId),
@@ -1310,6 +1374,7 @@ export function App() {
     }));
     void handleSendRef.current(tabId, item.text, item.attachments, {
       steer: tab.status === "running",
+      mode: item.mode,
     });
   }
 
@@ -1375,10 +1440,11 @@ export function App() {
     tabId: string,
     prompt: string,
     attachments?: DraftAttachment[],
-    opts?: { steer?: boolean }
+    opts?: { steer?: boolean; mode?: DelegationMode }
   ) {
     const tab = tabsRef.current.find((t) => t.id === tabId);
     if (!tab || !tab.projectId) return;
+    if (abortControllers.current.has(tabId) && !opts?.steer) return;
     if (tab.status === "compacting") return;
     if (tab.status === "running" && !opts?.steer) return;
     const project = projectsById[tab.projectId];
@@ -1397,7 +1463,8 @@ export function App() {
       .join("\n\n");
     if (!fullPrompt) return;
 
-    if (prompt.trim().toLowerCase() === "/compact" && cleanAttachments.length === 0 && !opts?.steer) {
+    if (prompt.trim().toLowerCase() === "/compact" && cleanAttachments.length === 0 &&
+        !opts?.steer && opts?.mode !== "discuss" && opts?.mode !== "investigate") {
       updateTab(tabId, (t) => ({ ...t, draft: "", draftAttachments: [] }));
       await handleCompact(tabId);
       return;
@@ -1418,7 +1485,14 @@ export function App() {
     );
 
     const userMsgId = makeId();
-    const assistantMsgId = makeId();
+    const mode = opts?.mode ?? "auto";
+    const useDiscussor = tab.delegated && mode !== "direct";
+    const readOnly = tab.approvalMode === "plan" || (tab.harness === "codex" && tab.approvalMode === "ask");
+    const discussionId = makeId();
+    const executorId = makeId();
+    let assistantMsgId = useDiscussor ? discussionId : executorId;
+    const images = cleanAttachments.filter(a => a.mimeType.startsWith("image/")).map(a => a.path);
+    let investigate = mode === "investigate";
     const controller = new AbortController();
     abortControllers.current.set(tabId, controller);
     let turnHadError = false;
@@ -1434,7 +1508,8 @@ export function App() {
 
     updateTab(tabId, (t) => ({
       ...t,
-      title: shortTitle,
+      title: tab.titleLocked ? tab.title : shortTitle,
+      delegationStage: tab.delegated ? (useDiscussor ? "discussor" : "executor") : undefined,
       draft: "",
       draftAttachments: [],
       status: "running",
@@ -1460,8 +1535,10 @@ export function App() {
           createdAt: Date.now(),
         },
         {
-          id: assistantMsgId,
+          id: useDiscussor ? discussionId : executorId,
           role: "assistant",
+          agentRole: tab.delegated ? (useDiscussor ? "discussor" : "executor") : undefined,
+          agentModel: useDiscussor ? tab.discussor?.model : tab.model,
           content: "",
           toolCalls: [],
           isStreaming: true,
@@ -1470,30 +1547,16 @@ export function App() {
       ],
     }));
 
-    if (isFirstMessage && tab.harness !== "mock" && prompt.trim().length >= 16 && !tab.titleLocked) {
-      const placeholderTitle = shortTitle;
-      void generateSessionTitle(project.path, tab.harness, titleSeed).then((generated) => {
-        if (!generated) return;
-        updateTab(tabId, (t) => {
-          if (t.titleLocked || t.title !== placeholderTitle) return t;
-          return { ...t, title: generated };
-        });
-      });
-    }
-
     const onEvent = (event: NormalizedEvent) => {
+      if (controller.signal.aborted) return;
+      const messageId = assistantMsgId;
       switch (event.type) {
         case "init":
           updateTab(tabId, (t) => ({ ...t, cliSessionId: event.sessionId }));
           break;
         case "tool_use": {
           flushPendingDeltas();
-          const touch = extractFileTouchFromToolUse(
-            event.name,
-            event.input,
-            project.path
-          );
-          if (touch) {
+          for (const touch of extractFileTouches(event.name, event.input, project.path)) {
             const collision = findPeerCollision(
               tabId,
               touch.relPath,
@@ -1550,7 +1613,7 @@ export function App() {
           updateTab(tabId, (t) => ({
             ...t,
             messages: t.messages.map((m) =>
-              m.id === assistantMsgId
+              m.id === messageId
                 ? appendMessageBlockRef(
                     {
                       ...m,
@@ -1576,7 +1639,7 @@ export function App() {
           updateTab(tabId, (t) => ({
             ...t,
             messages: t.messages.map((m) =>
-              m.id === assistantMsgId
+              m.id === messageId
                 ? {
                     ...m,
                     toolCalls: (m.toolCalls ?? []).map((tc) =>
@@ -1595,14 +1658,19 @@ export function App() {
           }));
           break;
         case "thinking_delta":
-          queueStreamingDelta(tabId, assistantMsgId, "thinking", event.text);
+          queueStreamingDelta(tabId, messageId, "thinking", event.text);
           break;
         case "permission_request": {
+          if (investigate || readOnly) {
+            void respondPermission({ tabId, harness: tab.harness, requestId: event.requestId,
+              decision: "deny", input: event.input }).catch(() => cancelCliRun(tabId));
+            break;
+          }
           flushPendingDeltas();
           updateTab(tabId, (t) => ({
             ...t,
             messages: t.messages.map((m) => {
-              if (m.id !== assistantMsgId) return m;
+              if (m.id !== messageId) return m;
               const existing = m.permissionRequests ?? [];
               if (existing.some((p) => p.requestId === event.requestId)) {
                 return m;
@@ -1641,14 +1709,14 @@ export function App() {
           break;
         }
         case "message_delta":
-          queueStreamingDelta(tabId, assistantMsgId, "text", event.text);
+          queueStreamingDelta(tabId, messageId, "text", event.text);
           break;
         case "message_done":
           flushPendingDeltas();
           updateTab(tabId, (t) => ({
             ...t,
             messages: t.messages.map((m) => {
-              if (m.id !== assistantMsgId) return m;
+              if (m.id !== messageId) return m;
               const hasTextBlock = Boolean(
                 m.blocks?.some((b) => b.type === "text" && b.text.length > 0)
               );
@@ -1681,7 +1749,7 @@ export function App() {
             ...t,
             status: "error",
             messages: t.messages.map((m) => {
-              if (m.id !== assistantMsgId) return m;
+              if (m.id !== messageId) return m;
               const next = m.blocks
                 ? appendMessageDelta(m, "text", event.message)
                 : {
@@ -1713,8 +1781,7 @@ export function App() {
         }
         case "done": {
           flushPendingDeltas();
-          let nextQueued: { id: string; text: string; attachments?: DraftAttachment[] } | null =
-            null;
+          let nextQueued: QueuedPrompt | null = null;
           let hadError = turnHadError;
           let finishedTitle = tab.title;
           const prevTab = tabsRef.current.find((t) => t.id === tabId);
@@ -1722,18 +1789,16 @@ export function App() {
             finishedTitle = prevTab.title;
             hadError = hadError || prevTab.status === "error";
             if (!hadError && prevTab.queuedPrompts && prevTab.queuedPrompts.length > 0) {
-              nextQueued = prevTab.queuedPrompts[0];
+              const queued = prevTab.queuedPrompts[0];
+              if (prevTab.delegated || !queued.mode || queued.mode === "direct") nextQueued = queued;
             }
           }
           updateTab(tabId, (t) => ({
             ...t,
             status: t.status === "error" ? "error" : "idle",
-            queuedPrompts:
-              nextQueued && t.queuedPrompts
-                ? t.queuedPrompts.filter((q) => q.id !== nextQueued!.id)
-                : t.queuedPrompts,
+            delegationStage: undefined,
             messages: t.messages.map((m) =>
-              m.id === assistantMsgId
+              m.id === messageId
                 ? { ...m, isStreaming: false, completedAt: m.completedAt ?? Date.now() }
                 : m
             ),
@@ -1746,12 +1811,17 @@ export function App() {
             refreshCodexQuota();
           }
           if (nextQueued) {
+            const queued = nextQueued;
             window.setTimeout(() => {
-              void handleSendRef.current(
-                tabId,
-                nextQueued!.text,
-                nextQueued!.attachments
-              );
+              const latest = tabsRef.current.find(t => t.id === tabId);
+              if (!latest || latest.status !== "idle" || latest.queuedPrompts?.[0]?.id !== queued.id ||
+                  latest.projectId !== tab.projectId || latest.harness !== tab.harness ||
+                  latest.model !== tab.model || latest.delegated !== tab.delegated ||
+                  latest.discussor?.model !== tab.discussor?.model || abortControllers.current.has(tabId)) return;
+              updateTab(tabId, t => ({
+                ...t, queuedPrompts: t.queuedPrompts?.filter(q => q.id !== queued.id),
+              }));
+              void handleSendRef.current(tabId, queued.text, queued.attachments, { mode: queued.mode });
             }, 60);
           } else if (!hadError && isWindowAttentionNeeded(activeTabIdRef.current === tabId)) {
             notifyAgentEvent({
@@ -1767,9 +1837,91 @@ export function App() {
     };
 
     const peerHeader = buildPeerContextHeader(tab, tabsRef.current, project);
-    const cliPrompt = peerHeader ? `${peerHeader}\n\n${fullPrompt}` : fullPrompt;
-
+    let cliPrompt = fullPrompt;
     try {
+      if (useDiscussor) {
+        const discussor = tab.discussor;
+        if (!discussor) throw new Error("Select a Discussor before sending.");
+        let response = "";
+        let failure = "";
+        const roleId = discussorTabId(tabId);
+        if (discussor.harness === "mock") {
+          response = mockDiscussion(fullPrompt, mode);
+        } else {
+          await runCliStream({
+            tabId: roleId,
+            project,
+            harness: discussor.harness,
+            model: discussor.model,
+            effort: modelEffort(modelsByHarnessRef.current[discussor.harness], discussor.model, discussor.effort),
+            images,
+            prompt: discussionPrompt(tab, fullPrompt, mode),
+            sessionId: discussor.cliSessionId,
+            approvalMode: "plan",
+            signal: controller.signal,
+            onEvent(event) {
+              if (controller.signal.aborted) return;
+              switch (event.type) {
+                case "init":
+                  updateTab(tabId, t => ({ ...t, discussor: { ...t.discussor!, cliSessionId: event.sessionId } }));
+                  break;
+                case "usage":
+                  updateTab(tabId, t => ({
+                    ...t,
+                    discussor: {
+                      ...t.discussor!,
+                      usage: { ...DEFAULT_USAGE, contextLimit: HARNESS_CONTEXT_LIMITS[discussor.harness],
+                        ...t.discussor?.usage, ...event.stats },
+                    },
+                  }));
+                  break;
+                case "message_delta": response += event.text; break;
+                case "message_done": response = event.text || response; break;
+                case "permission_request":
+                  void respondPermission({ tabId: roleId, harness: discussor.harness,
+                    requestId: event.requestId, decision: "deny", input: event.input })
+                    .catch(() => cancelCliRun(roleId));
+                  failure = "The Discussor requested additional permissions. No executor started.";
+                  break;
+                case "error": failure = event.message || "Discussor failed."; break;
+              }
+            },
+          });
+        }
+        if (controller.signal.aborted) return;
+        if (failure) throw new Error(failure);
+        const decision: DelegationDecision = parseDecision(response, fullPrompt, mode);
+        const handoff = decision.action === "execute" || decision.action === "investigate";
+        updateTab(tabId, t => ({
+          ...t,
+          messages: t.messages.map(m => m.id === discussionId
+            ? { ...m, content: decision.reply, delegation: decision, isStreaming: false, completedAt: Date.now() }
+            : m),
+        }));
+        if (!handoff) {
+          onEvent({ type: "done" });
+          return;
+        }
+        investigate = decision.action === "investigate";
+        cliPrompt = executionPrompt(decision, readOnly);
+        assistantMsgId = executorId;
+        updateTab(tabId, t => ({
+          ...t,
+          delegationStage: "executor",
+          messages: [...t.messages, {
+            id: executorId, role: "assistant", agentRole: "executor", agentModel: tab.model,
+            content: "", toolCalls: [], isStreaming: true, createdAt: Date.now(),
+          }],
+        }));
+      }
+      if (controller.signal.aborted) return;
+      // DSH pins permissions at session creation and starts a fresh session
+      // on a mode change. Carry a bounded transcript across those transitions.
+      if (tab.harness === "dsh" && tab.messages.length && (tab.delegated || readOnly)) {
+        cliPrompt = "Recent chat (background only): " + JSON.stringify(recentDialogue(tab))
+          + "\n\nCurrent request:\n" + cliPrompt;
+      }
+      if (peerHeader) cliPrompt = peerHeader + "\n\n" + cliPrompt;
       if (
         tab.harness === "agy" ||
         tab.harness === "claude" ||
@@ -1781,11 +1933,12 @@ export function App() {
           project,
           harness: tab.harness,
           model: tab.model,
-          effort: tab.effort,
+          effort: modelEffort(modelsByHarnessRef.current[tab.harness], tab.model, tab.effort),
           prompt: cliPrompt,
+          images,
           sessionId: tab.cliSessionId,
-          approvalMode: tab.approvalMode,
-          allowedTools: tab.allowedTools,
+          approvalMode: investigate || readOnly ? "plan" : tab.approvalMode,
+          allowedTools: investigate || readOnly ? "" : tab.allowedTools,
           signal: controller.signal,
           onEvent,
         });
@@ -1807,6 +1960,7 @@ export function App() {
           type: "error",
           message: err instanceof Error ? err.message : String(err),
         });
+        onEvent({ type: "done" });
       }
     } finally {
       if (abortControllers.current.get(tabId) === controller) {
@@ -1815,6 +1969,21 @@ export function App() {
     }
   }
   handleSendRef.current = handleSend;
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const subscription = listen<{
+      tabId: string; projectId: string; model: string; discussorModel: string;
+      prompt: string; attachments: DraftAttachment[];
+    }>("mobile-delegated-message", ({ payload }) => {
+      const tab = tabsRef.current.find(t => t.id === payload.tabId);
+      if (!tab?.delegated || tab.projectId !== payload.projectId ||
+          tab.model !== payload.model || tab.discussor?.model !== payload.discussorModel ||
+          typeof payload.prompt !== "string" || !Array.isArray(payload.attachments)) return;
+      void handleSendRef.current(tab.id, payload.prompt, payload.attachments, { mode: "auto" });
+    });
+    return () => { void subscription.then(unlisten => unlisten()); };
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -2054,7 +2223,7 @@ export function App() {
                   type="button"
                   className="cwd-chip"
                   onClick={() => handleRebindProject(activeTab.id)}
-                  title={`${activeProject.path} (click to change project directory)`}
+                  title={`${activeProject.path} (choose a project in a fresh chat)`}
                 >
                   <UiIcons.Folder size={12} />
                   <span className="cwd-name">{activeProject.name}</span>
@@ -2307,14 +2476,16 @@ export function App() {
                     modelsByHarness={modelsByHarness}
                     modelsLoading={modelsLoading}
                     onRefreshModels={refreshHarnessesAndModels}
-                    onSend={(prompt, attachments) =>
-                      handleSend(activeTab.id, prompt, attachments)
+                    onToggleDelegated={() => handleToggleDelegated(activeTab.id)}
+                    onChangeDiscussor={(h, m, effort) => handleChangeDiscussor(activeTab, h, m, effort)}
+                    onSend={(prompt, attachments, mode) =>
+                      handleSend(activeTab.id, prompt, attachments, { mode })
                     }
-                    onSteer={(prompt, attachments) =>
-                      handleSend(activeTab.id, prompt, attachments, { steer: true })
+                    onSteer={(prompt, attachments, mode) =>
+                      handleSend(activeTab.id, prompt, attachments, { steer: true, mode })
                     }
-                    onQueue={(prompt, attachments) =>
-                      handleQueuePrompt(activeTab.id, prompt, attachments)
+                    onQueue={(prompt, attachments, mode) =>
+                      handleQueuePrompt(activeTab.id, prompt, attachments, mode)
                     }
                     onRemoveQueued={(queueId) =>
                       handleRemoveQueuedPrompt(activeTab.id, queueId)

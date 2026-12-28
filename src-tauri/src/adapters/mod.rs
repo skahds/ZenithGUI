@@ -801,6 +801,14 @@ pub fn resolve_cli(binary: &str) -> Option<PathBuf> {
     }
 
     let found = resolve_cli_uncached(binary);
+    #[cfg(windows)]
+    let found = found.map(|path| {
+        if binary == "codex" && is_batch_file(&path) {
+            codex::npm_executable(&path).unwrap_or(path)
+        } else {
+            path
+        }
+    });
     if let Some(ref path) = found {
         if let Ok(mut guard) = cli_path_cache().lock() {
             guard.insert(binary.to_string(), path.clone());
@@ -899,14 +907,14 @@ fn resolve_cli_uncached(binary: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn build_command(exe: &Path, args: &[String], cwd: &Path) -> Command {
-    let ext = exe
-        .extension()
+fn is_batch_file(exe: &Path) -> bool {
+    cfg!(windows) && exe.extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
 
-    let mut cmd = if cfg!(windows) && (ext == "cmd" || ext == "bat") {
+pub fn build_command(exe: &Path, args: &[String], cwd: &Path) -> Command {
+    let mut cmd = if is_batch_file(exe) {
         let mut c = Command::new("cmd.exe");
         c.arg("/D").arg("/C").arg(exe).args(args);
         c
@@ -949,6 +957,22 @@ pub fn kill_process_tree(pid: u32) {
 pub fn is_deepseek_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     m.is_empty() || m.starts_with("deepseek") || m.starts_with("kenari/deepseek")
+}
+
+// ACP replies with the complete configuration after a change. An accepted
+// request can still leave the previous model or effort selected.
+fn acp_config_error(reply: &Value, id: &str, requested: &str) -> Option<String> {
+    let actual = reply["result"]["configOptions"]
+        .as_array()
+        .and_then(|options| options.iter().find(|option| option["id"] == id))
+        .and_then(|option| option["currentValue"].as_str());
+    if reply.get("error").is_none() && actual == Some(requested) {
+        return None;
+    }
+    let detail = reply["error"]["message"]
+        .as_str()
+        .unwrap_or("The CLI did not confirm this setting for the selected model.");
+    Some(format!("Could not set {id} to '{requested}'. {detail}"))
 }
 
 /// Decide whether a `dsh` / `opencode` run should execute via `opencode acp`.
@@ -1082,11 +1106,17 @@ pub fn spawn_stream_run(
     let cwd = validate_cwd(&project_path)?;
     let exe = resolve_cli(&harness)
         .ok_or_else(|| format!("CLI '{}' not found on PATH or standard install locations.", harness))?;
+    #[cfg(windows)]
+    if harness == "codex" && is_batch_file(&exe) {
+        codex::validate_batch_args(&args)?;
+    }
 
     // Cancel any existing process on this tab before starting a new one.
     let manager: tauri::State<'_, SubprocessManager> = tauri::Manager::state(&app);
     manager.cancel(&tab_id);
 
+    let deny_permissions = harness == "claude"
+        && args.windows(2).any(|w| w == ["--permission-mode", "plan"]);
     let mut cmd = build_command(&exe, &args, &cwd);
     if initial_stdin_line.is_some() {
         cmd.stdin(Stdio::piped());
@@ -1162,6 +1192,14 @@ pub fn spawn_stream_run(
                     }],
                 };
                 for ev in events {
+                    if deny_permissions {
+                        if let NormalizedEvent::PermissionRequest { request_id, input, .. } = &ev {
+                            let manager = tauri::Manager::state::<SubprocessManager>(&app_clone);
+                            let reply = claude::build_control_response(request_id, "deny", input);
+                            let _ = manager.send_stdin_line(&tab_clone, &reply);
+                            continue;
+                        }
+                    }
                     if matches!(ev, NormalizedEvent::Init { .. }) {
                         emitted_init = true;
                     }
@@ -1217,10 +1255,6 @@ pub fn spawn_stream_run(
     });
 
     Ok(())
-}
-
-pub fn has_cli(binary: &str) -> bool {
-    resolve_cli(binary).is_some()
 }
 
 pub fn run_quick_command_in_dir(

@@ -70,7 +70,22 @@ export function toProjectRelativePath(rawPath: string, projectPath: string): str
   return cleanRaw;
 }
 
-export function extractFileTouchFromToolUse(
+export function extractFileTouches(
+  toolName: string,
+  input: Record<string, unknown>,
+  projectPath: string
+): Array<{ relPath: string; mode: FileTouchMode }> {
+  if (toolName === "FileChange" && Array.isArray(input.changes)) {
+    return input.changes.flatMap((change) => {
+      if (typeof change?.path !== "string" || !change.path.trim()) return [];
+      return [{ relPath: toProjectRelativePath(change.path, projectPath), mode: "write" as const }];
+    });
+  }
+  const single = extractFileTouchFromToolUse(toolName, input, projectPath);
+  return single ? [single] : [];
+}
+
+function extractFileTouchFromToolUse(
   toolName: string,
   input: Record<string, unknown>,
   projectPath: string
@@ -133,17 +148,17 @@ export function collectTabFileTouches(
       continue;
     }
     for (const tc of msg.toolCalls ?? []) {
-      const touch = extractFileTouchFromToolUse(tc.name, tc.input, projectPath);
-      if (!touch) continue;
-      const key = normalizePathKey(touch.relPath);
-      const prev = map.get(key);
-      const nextMode: FileTouchMode =
-        prev?.mode === "write" || touch.mode === "write" ? "write" : "read";
-      map.set(key, {
-        relPath: touch.relPath,
-        mode: nextMode,
-        lastAt: Math.max(prev?.lastAt ?? 0, msg.createdAt),
-      });
+      for (const touch of extractFileTouches(tc.name, tc.input, projectPath)) {
+        const key = normalizePathKey(touch.relPath);
+        const prev = map.get(key);
+        const nextMode: FileTouchMode =
+          prev?.mode === "write" || touch.mode === "write" ? "write" : "read";
+        map.set(key, {
+          relPath: touch.relPath,
+          mode: nextMode,
+          lastAt: Math.max(prev?.lastAt ?? 0, msg.createdAt),
+        });
+      }
     }
   }
 

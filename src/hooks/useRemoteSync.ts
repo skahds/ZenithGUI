@@ -7,7 +7,8 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { cancelCliRun, fetchRemoteControlStatus } from "../cliAdapter";
+import { closeCliTab, fetchRemoteControlStatus } from "../cliAdapter";
+import { discussorTabId } from "../delegation";
 import { isTauriRuntime } from "../platform";
 import { makeId, savePersistedState } from "../store";
 import { mergeDesktopTabsFromMobile } from "../utils/stateMerge";
@@ -100,7 +101,7 @@ export function useRemoteSync({
     projects.map((p) => p.id).join(","),
     ...tabs.map(
       (t) =>
-        `${t.id}|${t.status}|${t.title}|${t.messages.length}|${t.model}|${t.effort ?? ""}|${t.approvalMode}|${t.allowedTools}|${t.cliSessionId ?? ""}|${t.projectId ?? ""}`
+        `${t.id}|${t.harness}|${t.delegated}|${JSON.stringify(t.discussor)}|${t.delegationStage}|${t.status}|${t.title}|${t.messages.length}|${t.model}|${t.effort ?? ""}|${t.approvalMode}|${t.allowedTools}|${t.cliSessionId ?? ""}|${t.projectId ?? ""}`
     ),
   ].join(";;");
   const nonDraftSig = [
@@ -347,7 +348,8 @@ export function useRemoteSync({
           abortControllers.current.delete(explicitCloseId);
         }
         remoteRunIdByTabRef.current.delete(explicitCloseId);
-        void cancelCliRun(explicitCloseId);
+        void closeCliTab(explicitCloseId);
+        void closeCliTab(discussorTabId(explicitCloseId));
       }
 
       // Compute synchronously BEFORE calling setProjects/setTabs so React 19
@@ -536,7 +538,7 @@ export function useRemoteSync({
       const payload = ev.payload;
       if (!payload?.tabId || !payload?.event) return;
       // Skip runs started directly by this desktop window (already handled by runCliStream).
-      if (abortControllers.current.has(payload.tabId)) return;
+      if (payload.tabId.endsWith(":discussor") || abortControllers.current.has(payload.tabId)) return;
       const { tabId, runId, event } = payload;
 
       if (runId) {

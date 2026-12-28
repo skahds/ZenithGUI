@@ -176,6 +176,9 @@ export type MessageBlock =
   | { type: "permission_request"; requestId: string };
 
 export interface ChatMessage {
+  agentRole?: "discussor" | "executor";
+  agentModel?: string;
+  delegation?: DelegationDecision;
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
@@ -201,13 +204,37 @@ export interface DraftAttachment {
 }
 
 export interface QueuedPrompt {
+  mode?: DelegationMode;
   id: string;
   text: string;
   attachments?: DraftAttachment[];
   createdAt: number;
 }
 
+export type DelegationMode = "auto" | "discuss" | "investigate" | "direct";
+
+export interface DiscussorConfig extends LastModelSelection {
+  effort?: string;
+  cliSessionId?: string;
+  usage?: UsageStats;
+}
+
+export interface DelegationDecision {
+  action: "discuss" | "clarify" | "investigate" | "execute";
+  originalMessage: string;
+  reply: string;
+  intent: string;
+  context: string;
+  requirements: string[];
+  constraints: string[];
+  assumptions: string[];
+  acceptanceCriteria: string[];
+}
+
 export interface TabSession {
+  delegated?: boolean;
+  discussor?: DiscussorConfig;
+  delegationStage?: "discussor" | "executor";
   id: string;
   title: string;
   titleLocked?: boolean;

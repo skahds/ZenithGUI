@@ -41,6 +41,7 @@
   color: var(--accent);
 }
 .composer {
+  container-type: inline-size;
   max-width: 820px;
   margin: 0 auto;
   border-radius: var(--radius-lg);
@@ -314,17 +315,90 @@
   padding: 4px 10px 0;
 }
 .composer-toolbar {
+  position: relative;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 6px 10px 9px;
+}
+.composer-models {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+.composer-role {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.composer-role > span {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.composer-role > span.active {
+  color: var(--accent);
+}
+.is-delegated .composer-models {
+  width: 100%;
+  align-items: flex-end;
+}
+.is-delegated .composer-role {
+  flex: 1;
+}
+.delegation-arrow {
+  line-height: 27px;
+  color: var(--text-muted);
+  font-size: 17px;
+}
+.delegation-disclosure {
+  width: 100%;
+  font-size: 11.5px;
+  color: var(--text-secondary);
 }
 .composer-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  margin-left: auto;
   gap: 6px;
-  flex-shrink: 0;
+}
+@container (min-width: 421px) and (max-width: 710px) {
+  .is-delegated .model-picker-group {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .is-delegated .model-picker-trigger {
+    width: 100%;
+  }
+  .is-delegated .model-picker-caret {
+    margin-left: auto;
+  }
+  .is-delegated .effort-inline-slider {
+    flex: 1;
+  }
+  .is-delegated .delegation-arrow,
+  .is-delegated .composer-models > .tools-toggle-btn {
+    align-self: center;
+  }
+}
+@container (max-width: 420px) {
+  .composer-models {
+    flex-wrap: wrap;
+  }
+  .is-delegated .composer-role {
+    flex: 1 0 100%;
+  }
+  .delegation-arrow {
+    display: none;
+  }
+  .composer-actions .btn-sm {
+    padding: 0 7px;
+  }
 }
 .mic-btn {
   display: inline-flex;
@@ -393,7 +467,8 @@
   flex-wrap: wrap;
   gap: 6px;
 }
-.composer-selectors select {
+.composer-selectors select,
+.composer-actions select {
   height: 27px;
   padding: 0 8px;
   border-radius: 6px;
@@ -403,6 +478,12 @@
   font-size: 12px;
   outline: none;
   cursor: pointer;
+}
+.composer-toolbar :disabled {
+  cursor: not-allowed;
+}
+.composer-toolbar :is(.tools-toggle-btn, .model-picker-trigger, .approval-select):disabled {
+  opacity: 0.65;
 }
 .adapter-note {
   font-size: 11px;
@@ -415,10 +496,14 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
-.model-picker,
-.effort-picker {
-  position: relative;
+.model-picker {
+  min-width: 0;
+}
+.is-delegated .model-picker {
+  flex: 1;
 }
 .model-picker-trigger {
   display: inline-flex;
@@ -432,9 +517,9 @@
   color: var(--text-primary);
   font-size: 12px;
   cursor: pointer;
-  max-width: 320px;
+  max-width: min(320px, 100%);
 }
-.model-picker-trigger:hover,
+.model-picker-trigger:hover:not(:disabled),
 .model-picker-trigger.open {
   border-color: var(--accent);
   background: var(--bg-hover);
@@ -480,12 +565,12 @@
 .model-picker-popover {
   position: absolute;
   bottom: calc(100% + 8px);
-  left: 0;
+  left: 10px;
   z-index: 60;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-width: min(760px, 90vw);
+  max-width: calc(100% - 20px);
   background: transparent;
   overflow: visible;
   transform-origin: bottom left;
@@ -506,6 +591,7 @@
   align-items: flex-end;
   gap: 8px;
   background: transparent;
+  overflow-x: auto;
 }
 .model-picker-col {
   flex: 0 1 230px;
@@ -649,6 +735,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
   padding: 7px 8px;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
@@ -718,7 +805,7 @@
   background: var(--bg-elevated);
 }
 .effort-inline-slider {
-  width: 68px;
+  width: clamp(40px, 9cqw, 68px);
   margin: 0;
   accent-color: var(--accent);
   cursor: pointer;
@@ -761,7 +848,7 @@
   font-size: 12px;
   cursor: pointer;
 }
-.tools-toggle-btn:hover {
+.tools-toggle-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
 }

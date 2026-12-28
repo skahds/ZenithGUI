@@ -4,6 +4,7 @@ import {
   APPROVAL_MODE_META,
   HARNESS_META,
   type ApprovalMode,
+  type DelegationMode,
   type DraftAttachment,
   type FilePreviewTarget,
   type HarnessAvailability,
@@ -24,6 +25,19 @@ import {
   type WhisperStatus,
 } from "../whisper";
 import { ModelPicker } from "./ModelPicker";
+
+const DELEGATION_LABELS: Record<DelegationMode, string> = {
+  auto: "Auto",
+  discuss: "Discuss only",
+  investigate: "Investigate",
+  direct: "Execute directly",
+};
+
+const CODEX_APPROVALS = {
+  plan: { label: "Plan", description: "Read-only access to the project" },
+  auto: { label: "Auto", description: "Workspace writes with automatic review" },
+  bypass: { label: "Bypass", description: "No sandbox or approval prompts. Codex can modify files outside the project." },
+};
 
 function readFileAsBase64(file: File): Promise<{ base64: string; dataUrl: string }> {
   return new Promise((resolve, reject) => {
@@ -49,9 +63,9 @@ interface ChatComposerProps {
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   onScrollToBottom: () => void;
   onRefreshModels: () => void;
-  onSend: (prompt: string, attachments?: DraftAttachment[]) => void;
-  onSteer: (prompt: string, attachments?: DraftAttachment[]) => void;
-  onQueue: (prompt: string, attachments?: DraftAttachment[]) => void;
+  onSend: (prompt: string, attachments?: DraftAttachment[], mode?: DelegationMode) => void;
+  onSteer: (prompt: string, attachments?: DraftAttachment[], mode?: DelegationMode) => void;
+  onQueue: (prompt: string, attachments?: DraftAttachment[], mode?: DelegationMode) => void;
   onRemoveQueued: (queueId: string) => void;
   onSendQueuedNow: (queueId: string) => void;
   onStop: () => void;
@@ -59,6 +73,8 @@ interface ChatComposerProps {
   onChangeDraftAttachments: (attachments: DraftAttachment[]) => void;
   onChangeHarness: (harness: HarnessKind, model: string) => void;
   onChangeEffort: (effort: string) => void;
+  onToggleDelegated: () => void;
+  onChangeDiscussor: (harness: HarnessKind, model: string, effort?: string) => void;
   onChangeApprovalMode: (mode: ApprovalMode) => void;
   onChangeAllowedTools: (tools: string) => void;
   onOpenFile?: (target: FilePreviewTarget) => void;
@@ -84,6 +100,8 @@ export function ChatComposer({
   onChangeDraftAttachments,
   onChangeHarness,
   onChangeEffort,
+  onToggleDelegated,
+  onChangeDiscussor,
   onChangeApprovalMode,
   onChangeAllowedTools,
   onOpenFile,
@@ -91,6 +109,7 @@ export function ChatComposer({
   const draft = tab.draft ?? "";
   const attachments = tab.draftAttachments ?? [];
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [mode, setMode] = useState<DelegationMode>("auto");
   const [dragOver, setDragOver] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [whisperStatus, setWhisperStatus] = useState<WhisperStatus | null>(null);
@@ -102,6 +121,26 @@ export function ChatComposer({
   const previewInFlightRef = useRef(false);
   const draftRef = useRef(draft);
   const isBusy = tab.status === "running" || tab.status === "compacting";
+  const isCodex = tab.harness === "codex";
+  const discussor = tab.delegated ? tab.discussor ?? tab : null;
+  const approvals = isCodex ? CODEX_APPROVALS : APPROVAL_MODE_META;
+  const approvalMode = isCodex && tab.approvalMode === "ask"
+    ? "plan"
+    : isCodex && tab.approvalMode === "auto_edit"
+      ? "auto"
+      : tab.approvalMode;
+  const pickerProps = {
+    availability,
+    modelsByHarness,
+    modelsLoading,
+    disabled: isBusy,
+    onRefresh: onRefreshModels,
+  };
+
+  useEffect(() => {
+    if (!tab.delegated) setMode("auto");
+    if (isCodex) setToolsOpen(false);
+  }, [tab.delegated, isCodex]);
 
   useEffect(() => {
     draftRef.current = draft;
@@ -296,23 +335,14 @@ export function ChatComposer({
     }
   }
 
-  function submit() {
+  function submit(action: "send" | "queue") {
     const trimmed = draft.trim();
     if (!trimmed && attachments.length === 0) return;
     if (tab.status === "compacting") return;
-    if (tab.status === "running") {
-      onSteer(trimmed, attachments);
-    } else {
-      onSend(trimmed, attachments);
-    }
-    textareaRef.current?.focus();
-  }
-
-  function queueDraft() {
-    const trimmed = draft.trim();
-    if (!trimmed && attachments.length === 0) return;
-    if (tab.status !== "running") return;
-    onQueue(trimmed, attachments);
+    if (action === "queue" && tab.status !== "running") return;
+    const send = action === "queue" ? onQueue : tab.status === "running" ? onSteer : onSend;
+    send(trimmed, attachments, tab.delegated ? mode : undefined);
+    setMode("auto");
     textareaRef.current?.focus();
   }
 
@@ -345,6 +375,7 @@ export function ChatComposer({
             {queuedPrompts.map((q, idx) => (
               <div key={q.id} className="queued-prompt-item">
                 <span className="queued-prompt-idx">#{idx + 1}</span>
+                {q.mode && <span className="queued-prompt-att">{DELEGATION_LABELS[q.mode]}</span>}
                 <span className="queued-prompt-text" title={q.text}>
                   {q.text || `${q.attachments?.length ?? 0} attachment(s)`}
                 </span>
@@ -462,7 +493,7 @@ export function ChatComposer({
                 ? "Compacting conversation... press Esc or click Stop"
                 : tab.status === "running"
                   ? "Running... Enter to steer, Ctrl+Enter or Queue to wait, Esc to stop"
-                  : `Message ${meta.label} in ${project.name}... (paste or drop files/images)`
+                  : `Message ${tab.delegated ? "both models" : meta.label} in ${project.name}... (paste or drop files/images)`
             }
             value={draft}
             onChange={(e) => onChangeDraft(e.target.value)}
@@ -475,12 +506,12 @@ export function ChatComposer({
               }
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && tab.status === "running") {
                 e.preventDefault();
-                queueDraft();
+                submit("queue");
                 return;
               }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
-                submit();
+                submit("send");
               }
             }}
           />
@@ -521,13 +552,14 @@ export function ChatComposer({
             </span>
           </div>
         )}
-        {toolsOpen && (
+        {toolsOpen && !isCodex && (
           <div className="allowed-tools-bar">
             <label htmlFor={`tools-${tab.id}`}>Allowed tools</label>
             <input
               id={`tools-${tab.id}`}
               type="text"
               value={tab.allowedTools}
+              disabled={isBusy}
               placeholder="e.g. Read, Edit, Bash(git status)"
               onChange={(e) => onChangeAllowedTools(e.target.value)}
             />
@@ -535,6 +567,7 @@ export function ChatComposer({
               <button
                 type="button"
                 className="btn-clear-tools"
+                disabled={isBusy}
                 onClick={() => onChangeAllowedTools("")}
               >
                 Clear
@@ -542,47 +575,95 @@ export function ChatComposer({
             )}
           </div>
         )}
-        <div className="composer-toolbar">
+        <div className={`composer-toolbar ${discussor ? "is-delegated" : ""}`}>
+          <div className="composer-models">
+            <button
+              type="button"
+              className={`tools-toggle-btn ${discussor ? "active" : ""}`}
+              aria-label="Delegated Mode"
+              aria-pressed={Boolean(discussor)}
+              disabled={isBusy}
+              title="Delegated Mode uses a Discussor and an Executor"
+              onClick={onToggleDelegated}
+            >
+              Delegate
+            </button>
+            {discussor && (
+              <>
+                <div className="composer-role">
+                  <span className={tab.delegationStage === "discussor" ? "active" : ""}>
+                    Discussor
+                  </span>
+                  <ModelPicker
+                    {...pickerProps}
+                    roleLabel="Discussor"
+                    harness={discussor.harness}
+                    model={discussor.model}
+                    effort={discussor.effort}
+                    onSelect={onChangeDiscussor}
+                    onChangeEffort={(effort) => onChangeDiscussor(discussor.harness, discussor.model, effort)}
+                  />
+                </div>
+                <span className="delegation-arrow" aria-hidden="true">→</span>
+              </>
+            )}
+            <div className="composer-role">
+              {discussor && (
+                <span className={tab.delegationStage === "executor" ? "active" : ""}>
+                  Executor
+                </span>
+              )}
+              <ModelPicker
+                {...pickerProps}
+                roleLabel={discussor ? "Executor" : undefined}
+                harness={tab.harness}
+                model={tab.model}
+                effort={tab.effort}
+                onSelect={onChangeHarness}
+                onChangeEffort={onChangeEffort}
+              />
+            </div>
+          </div>
+          {discussor && (
+            <div className="delegation-disclosure">
+              Both models may receive your prompts, attachments, chat history and results.
+              {approvalMode === "plan" && " Executor is read-only."}
+            </div>
+          )}
           <div className="composer-selectors">
-            <ModelPicker
-              harness={tab.harness}
-              model={tab.model}
-              effort={tab.effort}
-              availability={availability}
-              modelsByHarness={modelsByHarness}
-              modelsLoading={modelsLoading}
-              onSelect={onChangeHarness}
-              onChangeEffort={onChangeEffort}
-              onRefresh={onRefreshModels}
-            />
             <select
-              className={`approval-select mode-${tab.approvalMode}`}
-              value={tab.approvalMode}
-              aria-label="Select approval mode"
-              title={APPROVAL_MODE_META[tab.approvalMode].description}
+              className={`approval-select mode-${approvalMode}`}
+              value={approvalMode}
+              disabled={isBusy}
+              aria-label={discussor ? "Executor approval mode" : "Select approval mode"}
+              title={approvalMode === "ask" || approvalMode === "auto_edit"
+                ? APPROVAL_MODE_META[approvalMode].description
+                : approvals[approvalMode].description}
               onChange={(e) =>
                 onChangeApprovalMode(e.target.value as ApprovalMode)
               }
             >
-              {(Object.keys(APPROVAL_MODE_META) as ApprovalMode[]).map(
-                (mode) => (
-                  <option key={mode} value={mode}>
-                    {APPROVAL_MODE_META[mode].label}
-                  </option>
-                )
-              )}
+              {Object.entries(approvals).map(([name, info]) => (
+                <option key={name} value={name} title={info.description}>
+                  {info.label}
+                </option>
+              ))}
             </select>
-            <button
-              type="button"
-              className={`tools-toggle-btn ${toolsOpen || tab.allowedTools.trim() ? "active" : ""}`}
-              title="Configure allowed tools for this tab"
-              onClick={() => setToolsOpen((v) => !v)}
-            >
-              <UiIcons.Shield />
-              <span>
-                {tab.allowedTools.trim() ? "Tools*" : "Tools"}
-              </span>
-            </button>
+            {!isCodex && (
+              <button
+                type="button"
+                className={`tools-toggle-btn ${toolsOpen || tab.allowedTools.trim() ? "active" : ""}`}
+                disabled={isBusy}
+                title="Configure allowed tools for this tab"
+                onClick={() => setToolsOpen((v) => !v)}
+              >
+                <UiIcons.Shield />
+                <span>{tab.allowedTools.trim() ? "Tools*" : "Tools"}</span>
+              </button>
+            )}
+            {isCodex && approvalMode === "bypass" && (
+              <span className="adapter-note" role="alert">{CODEX_APPROVALS.bypass.description}</span>
+            )}
             {!isAvailable && (
               <span className="adapter-note" title={harnessAvail?.note}>
                 CLI not detected
@@ -590,6 +671,18 @@ export function ChatComposer({
             )}
           </div>
           <div className="composer-actions">
+            {discussor && tab.status !== "compacting" && (
+              <select
+                aria-label="Message mode"
+                title="How to handle this message"
+                value={mode}
+                onChange={(e) => setMode(e.target.value as DelegationMode)}
+              >
+                {Object.entries(DELEGATION_LABELS).map(([name, label]) => (
+                  <option key={name} value={name}>{label}</option>
+                ))}
+              </select>
+            )}
             {isBusy ? (
               <>
                 {tab.status === "running" && (
@@ -599,7 +692,7 @@ export function ChatComposer({
                       className="btn btn-secondary btn-sm"
                       disabled={!draft.trim() && attachments.length === 0}
                       title="Queue this message to auto-send when the current run finishes (Ctrl+Enter)"
-                      onClick={queueDraft}
+                      onClick={() => submit("queue")}
                     >
                       <span>Queue</span>
                     </button>
@@ -608,7 +701,7 @@ export function ChatComposer({
                       className="btn btn-primary btn-sm"
                       disabled={!draft.trim() && attachments.length === 0}
                       title="Interrupt current run and immediately send this prompt (Enter)"
-                      onClick={submit}
+                      onClick={() => submit("send")}
                     >
                       <UiIcons.Send />
                       <span>Steer</span>
@@ -629,7 +722,7 @@ export function ChatComposer({
                 type="button"
                 className="btn btn-primary btn-sm"
                 disabled={!draft.trim() && attachments.length === 0}
-                onClick={submit}
+                onClick={() => submit("send")}
               >
                 <UiIcons.Send />
                 <span>Send</span>

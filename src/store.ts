@@ -53,6 +53,8 @@ function normalizeTab(t: TabSession): TabSession {
     harness,
     model,
     approvalMode: t.approvalMode ?? "ask",
+    delegationStage: undefined,
+    cliSessionId: t.projectId && harness === t.harness ? t.cliSessionId : undefined,
     allowedTools: t.allowedTools ?? "",
     usage: { ...DEFAULT_USAGE, ...(t.usage ?? {}), contextLimit },
     decoration: {

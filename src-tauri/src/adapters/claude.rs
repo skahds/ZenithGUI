@@ -113,8 +113,18 @@ pub fn build_run_args(
     }
     match approval_mode.unwrap_or("ask").trim() {
         "plan" => {
-            args.push("--permission-mode".to_string());
-            args.push("plan".to_string());
+            // Keep write, shell, delegation and permission-changing tools out
+            // of the catalog, even if a tab carries a broader allowlist.
+            args.extend([
+                "--permission-mode".to_string(),
+                "plan".to_string(),
+                "--tools".to_string(),
+                "Read,Glob,Grep".to_string(),
+                "--strict-mcp-config".to_string(),
+                "--setting-sources".to_string(),
+                "user".to_string(),
+            ]);
+            return args;
         }
         "auto_edit" => {
             args.push("--permission-mode".to_string());
@@ -620,6 +630,14 @@ mod tests {
                 "Read,Edit,Bash(git status)"
             ]
         );
+    }
+
+    #[test]
+    fn plan_limits_tools_even_with_saved_allowlist() {
+        let args = build_run_args("hi", "sonnet", None, Some("plan"), Some("Edit,Bash"), None);
+        assert!(args.windows(2).any(|w| w == ["--tools", "Read,Glob,Grep"]));
+        assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
+        assert!(!args.iter().any(|arg| arg == "--allowedTools"));
     }
 
     #[test]

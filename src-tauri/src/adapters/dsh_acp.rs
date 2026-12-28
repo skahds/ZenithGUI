@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 const MAX_WARM_SESSIONS: usize = 4;
 
@@ -72,7 +72,6 @@ struct DshSessionShared {
     initialized: bool,
     session_id: Option<String>,
     model_options: Vec<(String, String)>, // (option_value, model_id)
-    effort_options: Vec<String>,
     current_model_value: Option<String>,
     current_effort_value: Option<String>,
     next_rpc_id: u64,
@@ -88,7 +87,6 @@ impl DshSessionShared {
             initialized: false,
             session_id: None,
             model_options: Vec::new(),
-            effort_options: Vec::new(),
             current_model_value: None,
             current_effort_value: None,
             next_rpc_id: 1,
@@ -108,6 +106,7 @@ impl DshSessionShared {
 pub struct DshAcpSession {
     pid: u32,
     cwd: String,
+    read_only: bool,
     stdin: Arc<Mutex<ChildStdin>>,
     shared: Arc<Mutex<DshSessionShared>>,
 }
@@ -287,7 +286,7 @@ impl DshAcpManager {
     ) -> Result<(), String> {
         let cwd = validate_cwd(&project_path)?;
         let cwd_str = cwd.to_string_lossy().to_string();
-        let resume_sid = session_id
+        let mut resume_sid = session_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let approval_mode_str = approval_mode
@@ -304,8 +303,13 @@ impl DshAcpManager {
             guard.get(&tab_id).cloned()
         };
 
+        let read_only = approval_mode_str == "plan";
         if let Some(sess) = existing {
-            if sess.is_alive() && sess.cwd == cwd_str {
+            let reusable = sess.is_alive()
+                && sess.cwd == cwd_str
+                && sess.read_only == read_only
+                && (!read_only || resume_sid.is_none() || resume_sid == sess_lock(&sess).session_id);
+            if reusable {
                 // Reuse the warm dsh ACP process!
                 let (cancel_prev_sid, action) = {
                     let mut st = sess_lock(&sess);
@@ -439,7 +443,11 @@ impl DshAcpManager {
                 }
                 return Ok(());
             } else {
-                // Dead or cwd changed — terminate and respawn cleanly.
+                // DSH pins its sandbox in the session log. Switching modes
+                // requires a fresh session as well as a fresh process.
+                if sess.read_only != read_only {
+                    resume_sid = None;
+                }
                 sess.kill();
                 let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 guard.remove(&tab_id);
@@ -474,14 +482,33 @@ impl DshAcpManager {
         tab_id: String,
         cwd: PathBuf,
         cwd_str: String,
-        turn: ActiveTurn,
+        mut turn: ActiveTurn,
     ) -> Result<(), String> {
         self.prune_and_evict_sessions(&tab_id);
 
         let exe = resolve_cli("dsh")
             .ok_or_else(|| "CLI 'dsh' not found on PATH or standard install locations.".to_string())?;
-        let args = build_acp_args();
+        let args = build_acp_args(&turn.app);
         let mut cmd = build_command(&exe, &args, &cwd);
+        let read_only = turn.approval_mode == "plan";
+        if read_only {
+            // A persisted session may carry a writable preset. Only reuse a
+            // session created by the live read-only process for this tab.
+            turn.resume_sid = None;
+            let mut check = build_command(&exe, &args, &cwd);
+            check
+                .arg("--dump-config")
+                .env("DSH_PERMISSION_MODE", "read-only");
+            let config = check
+                .output()
+                .map_err(|e| format!("Cannot verify DSH sandbox: {e}"))?;
+            if !config.status.success()
+                || !supports_read_only(&String::from_utf8_lossy(&config.stdout))
+            {
+                return Err("DSH could not verify the read-only sandbox for this ACP profile.".into());
+            }
+            cmd.env("DSH_PERMISSION_MODE", "read-only");
+        }
         cmd.stdin(Stdio::piped());
 
         let mut child = cmd
@@ -508,6 +535,7 @@ impl DshAcpManager {
         let session = Arc::new(DshAcpSession {
             pid,
             cwd: cwd_str.clone(),
+            read_only,
             stdin: Arc::clone(&stdin_arc),
             shared: Arc::clone(&shared),
         });
@@ -633,15 +661,92 @@ fn send_json_rpc(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) -> Result<(), 
 /// If the user's `acp` profile has no custom patch entries (empty `cordis.patch.yml`),
 /// automatically apply `headless/cordis.patch.yml` via `--patch` so custom providers
 /// (such as Kenari) configured for `headless` work out of the box in ACP mode.
-pub fn build_acp_args() -> Vec<String> {
+fn build_acp_args(app: &AppHandle) -> Vec<String> {
     let mut args = vec!["--profile".to_string(), "acp".to_string()];
 
     if let Some(patch_path) = detect_fallback_patch_path() {
         args.push("--patch".to_string());
         args.push(patch_path.to_string_lossy().to_string());
+        if std::fs::read_to_string(&patch_path).is_ok_and(|s| needs_kenari_efforts(&s)) {
+            let resource = "resources/kenari-flash-effort.yml";
+            let overlay = app
+                .path()
+                .resource_dir()
+                .ok()
+                .map(|dir| dir.join(resource))
+                .filter(|path| path.is_file())
+                .or_else(|| {
+                    cfg!(debug_assertions)
+                        .then(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(resource))
+                });
+            if let Some(path) = overlay {
+                args.extend(["--patch".into(), path.to_string_lossy().into_owned()]);
+            }
+        }
     }
 
     args
+}
+
+// DSH merges at the provider level, replacing its entire config. Only
+// augment the known single-model provider, never a customized profile.
+const KENARI_OVERLAY: &str = include_str!("../../resources/kenari-flash-effort.yml");
+
+fn needs_kenari_efforts(patch: &str) -> bool {
+    let mut lines = patch
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .skip_while(|line| line.trim() != "- id: llm-pi-ai-kenari")
+        .peekable();
+    let Some(first) = lines.peek().copied() else {
+        return false;
+    };
+    let indent = &first[..first.len() - first.trim_start().len()];
+    let expected = KENARI_OVERLAY.lines().filter(|line| {
+        let key = line.trim();
+        !key.is_empty()
+            && !key.starts_with('#')
+            && !key.starts_with("supportsReasoningEffort:")
+            && !key.starts_with("reasoningEfforts:")
+    });
+    lines
+        .map(|line| line.strip_prefix(indent).unwrap_or("").trim_end())
+        .eq(expected)
+}
+
+// DSH's ACP protocol exposes model settings only. Check the effective
+// composition because profile patches can replace the native sandbox policy.
+fn supports_read_only(config: &str) -> bool {
+    let mut section = "";
+    let mut policy = false;
+    let mut preset = false;
+    let mut read_only_preset = false;
+    let mut sandbox = false;
+    let mut fs_sandbox = false;
+    for line in config.lines().map(str::trim) {
+        if let Some(id) = line.strip_prefix("- id: ") {
+            section = id;
+        }
+        match (section, line) {
+            ("sandbox", "name: '@deepseek-ai/dsh-sandbox-local'") => sandbox = true,
+            ("fs-sandbox", "name: '@deepseek-ai/dsh-fs-sandbox'") => fs_sandbox = true,
+            (
+                "sandbox-policy",
+                "mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'" | "mode: read-only",
+            ) => policy = true,
+            ("permission", "read-only:") => read_only_preset = true,
+            ("permission", "sandbox: read-only") if read_only_preset => preset = true,
+            ("permission", _) if line.starts_with("sandbox:") => read_only_preset = false,
+            ("permission", "defaultPreset: read-only") => {}
+            ("permission", _) if line.starts_with("defaultPreset:") => return false,
+            (
+                "sandbox" | "sandbox-policy" | "fs-sandbox" | "approval" | "permission",
+                "disabled: true",
+            ) => return false,
+            _ => {}
+        }
+    }
+    sandbox && fs_sandbox && policy && preset
 }
 
 fn detect_fallback_patch_path() -> Option<PathBuf> {
@@ -690,6 +795,7 @@ fn parse_config_options(st: &mut DshSessionShared, result: &Value) {
     let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
         return;
     };
+    st.current_effort_value = None;
     for opt in options {
         let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
         match id {
@@ -721,12 +827,6 @@ fn parse_config_options(st: &mut DshSessionShared, result: &Value) {
                     .get("currentValue")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                if let Some(items) = opt.get("options").and_then(Value::as_array) {
-                    st.effort_options = items
-                        .iter()
-                        .filter_map(|i| i.get("value").and_then(Value::as_str).map(str::to_string))
-                        .collect();
-                }
             }
             _ => {}
         }
@@ -750,21 +850,23 @@ fn compute_config_updates(
     let mut updates = Vec::new();
     let trimmed_model = requested_model.trim();
     if !trimmed_model.is_empty() {
-        if let Some((opt_val, _)) = st
+        let bare = trimmed_model.strip_prefix("kenari/").unwrap_or(trimmed_model);
+        let kenari = json!(["kenari", bare]).to_string();
+        let target = st
             .model_options
             .iter()
-            .find(|(val, mid)| mid == trimmed_model || val == trimmed_model)
-        {
-            if st.current_model_value.as_deref() != Some(opt_val.as_str()) {
-                updates.push(("model".to_string(), opt_val.clone()));
-            }
+            .find(|(val, _)| val == &kenari || val == trimmed_model)
+            .or_else(|| st.model_options.iter().find(|(_, mid)| mid == trimmed_model))
+            .map(|(val, _)| val.clone())
+            .unwrap_or(kenari);
+        if st.current_model_value.as_deref() != Some(target.as_str()) {
+            updates.push(("model".into(), target));
         }
     }
 
+    // Model selection can reset effort and change the available levels.
     if let Some(eff) = requested_effort {
-        if st.effort_options.iter().any(|e| e == eff)
-            && st.current_effort_value.as_deref() != Some(eff)
-        {
+        if !updates.is_empty() || st.current_effort_value.as_deref() != Some(eff) {
             updates.push(("reasoning_effort".to_string(), eff.to_string()));
         }
     }
@@ -898,7 +1000,10 @@ fn handle_incoming_message(sess: &DshAcpSession, cwd_str: &str, val: &Value) {
                         options,
                     };
                     let mode = turn.approval_mode.as_str();
-                    if mode == "bypass" || mode == "auto" || mode == "auto_edit" {
+                    if mode == "plan" {
+                        auto_reply = Some(build_permission_response_value(&pending, "deny"));
+                        emit_info = None;
+                    } else if mode == "bypass" || mode == "auto" || mode == "auto_edit" {
                         auto_reply = Some(build_permission_response_value(&pending, "allow"));
                         emit_info = None;
                     } else {
@@ -1116,17 +1221,20 @@ fn handle_incoming_message(sess: &DshAcpSession, cwd_str: &str, val: &Value) {
                 }
             }
             PendingRpcKind::SetConfig { config_id, value } => {
-                if val.get("error").is_none() {
-                    if config_id == "model" {
-                        st.current_model_value = Some(value);
-                    } else if config_id == "reasoning_effort" {
-                        st.current_effort_value = Some(value);
-                    }
-                    if let Some(res) = val.get("result") {
-                        parse_config_options(&mut st, res);
-                    }
+                if let Some(res) = val.get("result") {
+                    parse_config_options(&mut st, res);
                 }
-                if let Some(sid) = st.session_id.clone() {
+                if let Some(message) = super::acp_config_error(val, &config_id, &value) {
+                    if let Some(turn) = st.active_turn.take() {
+                        events.push((
+                            turn.app.clone(),
+                            turn.tab_id.clone(),
+                            turn.run_id.clone(),
+                            NormalizedEvent::Error { message },
+                        ));
+                        events.push((turn.app, turn.tab_id, turn.run_id, NormalizedEvent::Done));
+                    }
+                } else if let Some(sid) = st.session_id.clone() {
                     if st.active_turn.is_some() {
                         next = Some(next_action_after_session(&mut st, &sid, cwd_str));
                     }
@@ -1440,6 +1548,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plan_requires_a_read_only_sandbox_and_preset() {
+        let config = "
+        - id: sandbox
+          name: '@deepseek-ai/dsh-sandbox-local'
+        - id: fs-sandbox
+          name: '@deepseek-ai/dsh-fs-sandbox'
+        - id: sandbox-policy
+          mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+        - id: permission
+          read-only:
+            sandbox: read-only";
+        assert!(supports_read_only(config));
+        assert!(!supports_read_only(&config.replace("mode: !!js", "mode: workspace-write #")));
+        assert!(!supports_read_only(&format!("{config}\n  defaultPreset: danger-full-access")));
+        assert!(!supports_read_only(&format!("{config}\n- id: fs-sandbox\n  disabled: true")));
+    }
+
+    #[test]
     fn parses_top_level_dsh_usage_update() {
         let update = json!({
             "sessionUpdate": "usage_update",
@@ -1498,6 +1624,35 @@ mod tests {
         assert_eq!(updates[0].1, "[\"kenari\",\"deepseek-v4-1-flash-1214\"]");
         assert_eq!(updates[1].0, "reasoning_effort");
         assert_eq!(updates[1].1, "low");
+
+        let same = compute_config_updates(&st, "kenari/deepseek-v4-1-flash-1214", Some("high"));
+        assert_eq!(same[0], updates[0]);
+        assert_eq!(same[1], ("reasoning_effort".into(), "high".into()));
+        parse_config_options(&mut st, &json!({"configOptions": []}));
+        assert!(st.current_effort_value.is_none());
+    }
+
+    #[test]
+    fn overlay_only_applies_to_unmodified_kenari_provider() {
+        let original = KENARI_OVERLAY.lines()
+            .filter(|line| !line.contains("reasoningEfforts:") && !line.contains("supportsReasoningEffort:"))
+            .map(|line| format!("    {line}"))
+            .collect::<Vec<_>>().join("\n");
+        assert!(needs_kenari_efforts(&format!("- insert:\n{original}")));
+        assert!(!needs_kenari_efforts(KENARI_OVERLAY));
+        assert!(!needs_kenari_efforts(&original.replace("KENARI_API_KEY", "OTHER_KEY")));
+        assert!(!needs_kenari_efforts(&format!("{original}\n            - id: extra")));
+    }
+
+    #[test]
+    fn effort_change_requires_confirmation() {
+        let reply = json!({"result": {"configOptions": [
+            {"id": "reasoning_effort", "currentValue": "high"}
+        ]}});
+        assert!(super::super::acp_config_error(&reply, "reasoning_effort", "high").is_none());
+        assert!(super::super::acp_config_error(&reply, "reasoning_effort", "low").is_some());
+        assert!(super::super::acp_config_error(&json!({"error":{"message":"invalid"}}), "effort", "low")
+            .unwrap().contains("invalid"));
     }
 
     #[test]

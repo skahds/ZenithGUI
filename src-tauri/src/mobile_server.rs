@@ -1,9 +1,9 @@
 use crate::adapters::{
-    self, agy, claude, codex, RemoteControlManager, SubprocessManager,
+    self, claude, RemoteControlManager, SubprocessManager,
 };
 use crate::{
     compile_time_repo_root, discover_local_projects_impl, ensure_project_dir, git, history,
-    load_app_state_unlocked, next_run_id, save_app_state_with_value_unlocked,
+    load_app_state_unlocked, save_app_state_with_value_unlocked,
     save_clipboard_attachment, state_file_lock, write_state_file_only_unlocked,
 };
 use serde::Serialize;
@@ -1095,6 +1095,12 @@ fn context_used_of(tab: &Value) -> u64 {
 }
 
 fn merge_tab_desktop_priority(current: &Value, incoming: &Value) -> Value {
+    if current.get("harness") != incoming.get("harness")
+        || current.get("projectId") != incoming.get("projectId")
+        || current.get("delegated") == Some(&Value::Bool(true))
+    {
+        return current.clone();
+    }
     let cur_msgs = msg_count_of(current);
     let inc_msgs = msg_count_of(incoming);
     let cur_ts = updated_at_of(current);
@@ -1487,6 +1493,29 @@ fn handle_api(
                 Err(e) => write_error(out, "400 Bad Request", &e),
             }
         }
+        ("POST", "/api/runs/delegated") => {
+            let Ok(v) = parse_json_body(body) else {
+                write_error(out, "400 Bad Request", "Invalid delegated message");
+                return;
+            };
+            let state = manager.get_live_state();
+            let tab = state.as_ref()
+                .and_then(|s| s.get("tabs")?.as_array())
+                .and_then(|tabs| tabs.iter().find(|t| t["id"] == v["tabId"]));
+            // Only the desktop owns role sessions. Never start a direct executor
+            // on behalf of a phone that is looking at a delegated conversation.
+            if !tab.is_some_and(|t| t["delegated"] == true && !is_tab_active_run(t)
+                && t["projectId"] == v["projectId"] && t["model"] == v["model"]
+                && t["discussor"]["model"] == v["discussorModel"])
+            {
+                write_error(out, "409 Conflict", "Chat changed or busy. Refresh and try again.");
+                return;
+            }
+            match app.emit("mobile-delegated-message", v) {
+                Ok(()) => write_json(out, "200 OK", &json!({"accepted": true})),
+                Err(e) => write_error(out, "500 Internal Server Error", &e.to_string()),
+            }
+        }
         ("POST", "/api/runs/start") => {
             let Ok(v) = parse_json_body(body) else {
                 write_error(out, "400 Bad Request", "Invalid JSON");
@@ -1502,109 +1531,22 @@ fn handle_api(
             let allowed_tools = v.get("allowedTools").and_then(|s| s.as_str()).map(str::to_string);
             let effort = v.get("effort").and_then(|s| s.as_str()).map(str::to_string);
 
-            let run_id = next_run_id(&tab_id);
-            if harness == "agy" {
-                match adapters::agy_acp::spawn_acp_run(
-                    app.clone(),
-                    tab_id.clone(),
-                    run_id.clone(),
-                    model,
-                    project_path,
-                    prompt,
-                    session_id,
-                    approval_mode,
-                ) {
-                    Ok(()) => {
-                        write_json(out, "200 OK", &json!({ "runId": run_id }));
-                    }
-                    Err(e) => write_error(out, "500 Internal Server Error", &e),
-                }
+            if manager.get_live_state().is_some_and(|state| {
+                state["tabs"].as_array().is_some_and(|tabs| tabs.iter().any(|tab|
+                    tab["id"] == tab_id && (tab["delegated"] == true || tab["harness"] != harness)))
+            }) {
+                write_error(out, "409 Conflict", "Chat configuration changed. Refresh and try again.");
                 return;
             }
-
-            if harness == "dsh" || harness == "opencode" {
-                let dsh_manager = app.state::<adapters::dsh_acp::DshAcpManager>();
-                let oc_manager = app.state::<adapters::opencode_acp::OpencodeAcpManager>();
-                let use_oc = adapters::should_use_opencode(&harness, &model);
-                let routed_sid = adapters::strip_foreign_session_id(session_id, use_oc);
-
-                let res = if use_oc {
-                    let _ = dsh_manager.cancel_tab(&tab_id);
-                    oc_manager.start_run(
-                        app.clone(),
-                        tab_id.clone(),
-                        run_id.clone(),
-                        model,
-                        project_path,
-                        prompt,
-                        routed_sid,
-                        approval_mode,
-                        effort,
-                    )
-                } else {
-                    let _ = oc_manager.cancel_tab(&tab_id);
-                    dsh_manager.start_run(
-                        app.clone(),
-                        tab_id.clone(),
-                        run_id.clone(),
-                        model,
-                        project_path,
-                        prompt,
-                        routed_sid,
-                        approval_mode,
-                        effort,
-                    )
-                };
-                match res {
-                    Ok(()) => {
-                        write_json(out, "200 OK", &json!({ "runId": run_id }));
-                    }
-                    Err(e) => write_error(out, "500 Internal Server Error", &e),
-                }
-                return;
-            }
-
-            let (args, stdin_line) = match harness.as_str() {
-                "claude" => (
-                    claude::build_run_args(
-                        &prompt,
-                        &model,
-                        session_id.as_deref(),
-                        approval_mode.as_deref(),
-                        allowed_tools.as_deref(),
-                        effort.as_deref(),
-                    ),
-                    Some(claude::build_interactive_user_message(&prompt)),
-                ),
-                "codex" => (
-                    codex::build_run_args(
-                        &model,
-                        session_id.as_deref(),
-                        approval_mode.as_deref(),
-                        effort.as_deref(),
-                    ),
-                    Some(prompt),
-                ),
-                other => {
-                    write_error(out, "400 Bad Request", &format!("Unsupported harness '{}'", other));
-                    return;
-                }
-            };
-
-            match adapters::spawn_stream_run(
-                app.clone(),
-                tab_id.clone(),
-                run_id.clone(),
-                harness,
-                model,
-                project_path,
-                args,
-                stdin_line,
+            let images = v.get("images").and_then(Value::as_array).map(|items| {
+                items.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+            });
+            match crate::start_cli_run_impl(
+                app.clone(), tab_id, harness, model, project_path, prompt, session_id,
+                approval_mode, allowed_tools, effort, images,
             ) {
-                Ok(()) => {
-                    write_json(out, "200 OK", &json!({ "runId": run_id }));
-                }
-                Err(e) => write_error(out, "500 Internal Server Error", &e),
+                Ok(res) => write_json(out, "200 OK", &json!(res)),
+                Err(e) => write_error(out, "400 Bad Request", &e),
             }
         }
         ("POST", "/api/runs/compact") => {
@@ -1618,57 +1560,11 @@ fn handle_api(
             let project_path = v.get("projectPath").and_then(|s| s.as_str()).unwrap_or("").to_string();
             let session_id = v.get("sessionId").and_then(|s| s.as_str()).map(str::to_string);
 
-            if (harness == "dsh" || harness == "opencode")
-                && adapters::should_use_opencode(&harness, &model)
-            {
-                let run_id = next_run_id(&tab_id);
-                let routed_sid = adapters::strip_foreign_session_id(session_id, true);
-                match app.state::<adapters::opencode_acp::OpencodeAcpManager>().start_run(
-                    app.clone(),
-                    tab_id,
-                    run_id.clone(),
-                    model,
-                    project_path,
-                    "/compact".to_string(),
-                    routed_sid,
-                    Some("ask".to_string()),
-                    None,
-                ) {
-                    Ok(()) => write_json(out, "200 OK", &json!({ "runId": run_id })),
-                    Err(e) => write_error(out, "500 Internal Server Error", &e),
-                }
-                return;
-            }
-
-            let (args, stdin_line) = match harness.as_str() {
-                "agy" => (agy::build_compact_args(&model, session_id.as_deref()), None),
-                "claude" => (claude::build_compact_args(&model, session_id.as_deref()), None),
-                "codex" => match codex::build_compact_args(&model, session_id.as_deref()) {
-                    Ok(a) => (a, Some(codex::COMPACT_PROMPT.to_string())),
-                    Err(e) => {
-                        write_error(out, "400 Bad Request", &e);
-                        return;
-                    }
-                },
-                other => {
-                    write_error(out, "400 Bad Request", &format!("Compaction not supported for '{}'", other));
-                    return;
-                }
-            };
-
-            let run_id = next_run_id(&tab_id);
-            match adapters::spawn_stream_run(
-                app.clone(),
-                tab_id,
-                run_id.clone(),
-                harness,
-                model,
-                project_path,
-                args,
-                stdin_line,
+            match crate::start_cli_compact(
+                app.clone(), tab_id, harness, model, project_path, session_id,
             ) {
-                Ok(()) => write_json(out, "200 OK", &json!({ "runId": run_id })),
-                Err(e) => write_error(out, "500 Internal Server Error", &e),
+                Ok(res) => write_json(out, "200 OK", &json!(res)),
+                Err(e) => write_error(out, "400 Bad Request", &e),
             }
         }
         ("POST", "/api/runs/cancel") => {
@@ -1946,6 +1842,24 @@ mod tests {
         assert_eq!(mobile.get("activeTabId"), Some(&json!("t1")));
         assert_eq!(mobile.get("projects").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
         assert_eq!(mobile.get("tabs").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
+    }
+
+    #[test]
+    fn mobile_merge_cannot_rebind_a_session_or_bypass_the_discussor() {
+        let mut desktop = json!({
+            "id": "t", "harness": "codex", "projectId": "A", "cliSessionId": "session-a",
+            "updatedAt": 1, "messages": []
+        });
+        let mut phone = desktop.clone();
+        phone["updatedAt"] = json!(2);
+        phone["projectId"] = json!("B");
+        assert_eq!(merge_tab_desktop_priority(&desktop, &phone), desktop);
+        phone["projectId"] = json!("A");
+        phone["harness"] = json!("claude");
+        assert_eq!(merge_tab_desktop_priority(&desktop, &phone), desktop);
+        phone["harness"] = json!("codex");
+        desktop["delegated"] = json!(true);
+        assert_eq!(merge_tab_desktop_priority(&desktop, &phone), desktop);
     }
 
     #[test]

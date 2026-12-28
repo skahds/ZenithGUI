@@ -226,7 +226,8 @@ export const RightSidebar = memo(function RightSidebar({
   const totalTokens = useMemo(
     () =>
       tabs.reduce(
-        (sum, t) => sum + t.usage.inputTokens + t.usage.outputTokens,
+        (sum, t) => sum + t.usage.inputTokens + t.usage.outputTokens
+          + (t.discussor?.usage?.inputTokens ?? 0) + (t.discussor?.usage?.outputTokens ?? 0),
         0
       ),
     [tabs]
@@ -511,7 +512,7 @@ export const RightSidebar = memo(function RightSidebar({
       {activeTab && (
         <div className="sidebar-section">
           <div className="sidebar-section-title">
-            <span>Usage</span>
+            <span>{activeTab.delegated ? "Executor usage" : "Usage"}</span>
           </div>
           <div className="stats-grid">
             <div className="stat-card">
@@ -532,6 +533,14 @@ export const RightSidebar = memo(function RightSidebar({
                 {formatTokens(activeTab.usage.inputTokens + activeTab.usage.outputTokens)}
               </div>
             </div>
+            {activeTab.discussor?.usage && (
+              <div className="stat-card stat-card-wide">
+                <div className="stat-label">Discussor</div>
+                <div className="stat-value">
+                  {formatTokens(activeTab.discussor.usage.inputTokens + activeTab.discussor.usage.outputTokens)}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

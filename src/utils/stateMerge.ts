@@ -201,7 +201,7 @@ export function mergeDesktopTabsFromMobile(
     }
     seenIds.add(cur.id);
     const inc = incomingById.get(cur.id);
-    if (!inc) {
+    if (!inc || inc.harness !== cur.harness || inc.projectId !== cur.projectId || cur.delegated) {
       nextTabs.push(cur);
       continue;
     }
@@ -352,7 +352,8 @@ export function mergeAuthoritativeState(
   const prevById = new Map(prev.tabs.map((t) => [t.id, t]));
   const mergedTabs = incoming.tabs.map((incTab) => {
     const localTab = prevById.get(incTab.id);
-    if (!localTab) return incTab;
+    if (!localTab || localTab.harness !== incTab.harness || localTab.projectId !== incTab.projectId ||
+        incTab.delegated || localTab.delegated) return incTab;
 
     const isStreamingLocally = opts?.isStreamingLocally?.(incTab.id) ?? false;
     const isTabActive =

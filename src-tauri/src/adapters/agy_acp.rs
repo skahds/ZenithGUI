@@ -44,6 +44,10 @@ pub fn build_permission_response(
     pending: &AcpPendingPermission,
     decision: &str,
 ) -> String {
+    permission_response_value(pending, decision).to_string()
+}
+
+fn permission_response_value(pending: &AcpPendingPermission, decision: &str) -> Value {
     let preferred_kinds: &[&str] = match decision {
         "deny" => &["reject_once", "reject_always"],
         "always_allow" => &["allow_always", "allow_once"],
@@ -81,14 +85,19 @@ pub fn build_permission_response(
         }),
     };
 
-    serde_json::to_string(&json!({
+    json!({
         "jsonrpc": "2.0",
         "id": pending.rpc_id,
         "result": {
             "outcome": outcome
         }
-    }))
-    .unwrap_or_default()
+    })
+}
+
+fn confirms_plan(response: &Value) -> bool {
+    response.get("error").is_none()
+        && response.get("result").is_some_and(Value::is_object)
+        && response.pointer("/result/modeId").map_or(true, |id| id == "plan")
 }
 
 fn find_matching_mode_id(session_result: &Value, approval_mode: Option<&str>) -> Option<String> {
@@ -505,6 +514,7 @@ pub fn spawn_acp_run(
     let cwd_str = cwd.to_string_lossy().to_string();
     let cancelled_clone = Arc::clone(&cancelled);
     let resume_sid = session_id.filter(|s| !s.trim().is_empty());
+    let read_only = approval_mode.as_deref().map(str::trim) == Some("plan");
 
     thread::spawn(move || {
         // Drain stderr so agy acp never deadlocks on a full pipe.
@@ -547,15 +557,18 @@ pub fn spawn_acp_run(
             let mut loading_history = false;
             let mut prompt_sent = false;
             let mut pending_mode_id: Option<String> = None;
-            let mut model_set_sent = false;
-            let mut mode_set_sent = false;
+            let mut plan_requested = false;
 
             let send_prompt = |sid: &str,
                                prompt_sent: &mut bool,
-                               stdin_arc: &Arc<Mutex<std::process::ChildStdin>>|
+                               stdin_arc: &Arc<Mutex<std::process::ChildStdin>>,
+                               plan_confirmed: bool|
              -> Result<(), String> {
                 if *prompt_sent {
                     return Ok(());
+                }
+                if read_only && !plan_confirmed {
+                    return Err("Antigravity did not confirm read-only plan mode.".into());
                 }
                 *prompt_sent = true;
                 send_json_rpc(
@@ -616,6 +629,11 @@ pub fn spawn_acp_run(
                             {
                                 let (request_id, pending, ev) =
                                     parse_state.parse_permission_request(rpc_id, params);
+                                if read_only {
+                                    let reply = permission_response_value(&pending, "deny");
+                                    let _ = send_json_rpc(&stdin_arc, &reply);
+                                    continue;
+                                }
                                 {
                                     let mut guard = acp_permissions
                                         .lock()
@@ -744,7 +762,6 @@ pub fn spawn_acp_run(
                             },
                         );
                         if !model.trim().is_empty() {
-                            model_set_sent = true;
                             let _ = send_json_rpc(
                                 &stdin_arc,
                                 &json!({
@@ -758,7 +775,7 @@ pub fn spawn_acp_run(
                                 }),
                             );
                         } else if let Some(mode_id) = pending_mode_id.take() {
-                            mode_set_sent = true;
+                            plan_requested = read_only;
                             let _ = send_json_rpc(
                                 &stdin_arc,
                                 &json!({
@@ -771,7 +788,7 @@ pub fn spawn_acp_run(
                                     }
                                 }),
                             );
-                        } else if let Err(e) = send_prompt(&sid, &mut prompt_sent, &stdin_arc) {
+                        } else if let Err(e) = send_prompt(&sid, &mut prompt_sent, &stdin_arc, false) {
                             emitted_error = true;
                             emit_event(
                                 &app_clone,
@@ -830,7 +847,6 @@ pub fn spawn_acp_run(
                             },
                         );
                         if !model.trim().is_empty() {
-                            model_set_sent = true;
                             let _ = send_json_rpc(
                                 &stdin_arc,
                                 &json!({
@@ -844,7 +860,7 @@ pub fn spawn_acp_run(
                                 }),
                             );
                         } else if let Some(mode_id) = pending_mode_id.take() {
-                            mode_set_sent = true;
+                            plan_requested = read_only;
                             let _ = send_json_rpc(
                                 &stdin_arc,
                                 &json!({
@@ -857,7 +873,7 @@ pub fn spawn_acp_run(
                                     }
                                 }),
                             );
-                        } else if let Err(e) = send_prompt(&sid, &mut prompt_sent, &stdin_arc) {
+                        } else if let Err(e) = send_prompt(&sid, &mut prompt_sent, &stdin_arc, false) {
                             emitted_error = true;
                             emit_event(
                                 &app_clone,
@@ -869,10 +885,9 @@ pub fn spawn_acp_run(
                         }
                     }
                     RPC_ID_SET_MODEL => {
-                        let _ = model_set_sent;
                         if let Some(ref sid) = active_session_id {
                             if let Some(mode_id) = pending_mode_id.take() {
-                                mode_set_sent = true;
+                                plan_requested = read_only;
                                 let _ = send_json_rpc(
                                     &stdin_arc,
                                     &json!({
@@ -885,7 +900,7 @@ pub fn spawn_acp_run(
                                         }
                                     }),
                                 );
-                            } else if let Err(e) = send_prompt(sid, &mut prompt_sent, &stdin_arc) {
+                            } else if let Err(e) = send_prompt(sid, &mut prompt_sent, &stdin_arc, false) {
                                 emitted_error = true;
                                 emit_event(
                                     &app_clone,
@@ -898,9 +913,9 @@ pub fn spawn_acp_run(
                         }
                     }
                     RPC_ID_SET_MODE => {
-                        let _ = mode_set_sent;
+                        let plan_confirmed = plan_requested && confirms_plan(&val);
                         if let Some(ref sid) = active_session_id {
-                            if let Err(e) = send_prompt(sid, &mut prompt_sent, &stdin_arc) {
+                            if let Err(e) = send_prompt(sid, &mut prompt_sent, &stdin_arc, plan_confirmed) {
                                 emitted_error = true;
                                 emit_event(
                                     &app_clone,
@@ -1092,6 +1107,14 @@ mod tests {
             "content": [{ "type": "content", "content": { "type": "text", "text": "clean" } }]
         }));
         assert!(matches!(tr_ev.first(), Some(NormalizedEvent::ToolResult { id, output, is_error, .. }) if id == "tc-1" && output == "clean" && is_error.is_none()));
+    }
+
+    #[test]
+    fn rejects_failed_or_conflicting_plan_responses() {
+        assert!(confirms_plan(&json!({"result": {}})));
+        assert!(!confirms_plan(&json!({"error": {"message": "Unsupported mode"}})));
+        assert!(!confirms_plan(&json!({"result": {"modeId": "default"}})));
+        assert!(!confirms_plan(&json!({"id": RPC_ID_SET_MODE})));
     }
 
     #[test]
