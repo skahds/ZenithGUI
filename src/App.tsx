@@ -69,7 +69,8 @@ import { ImagePopupModal } from "./components/ImagePopupModal";
 import { ThemePopover } from "./components/ThemePopover";
 import { MobileRemotePanel } from "./components/MobileRemotePanel";
 import { ChatBackdrop } from "./components/ChatBackdrop";
-import { HeaderQuotaBadges } from "./components/HeaderQuotaBadges";
+import { SidebarUsagePanel } from "./components/SidebarUsagePanel";
+import { GitActions } from "./components/GitActions";
 import { FileContextMenu, TabContextMenu } from "./components/AppContextMenus";
 import {
   clampNumber,
@@ -156,6 +157,8 @@ export function App() {
     x: number;
     y: number;
   } | null>(null);
+  const [copiedSessionId, setCopiedSessionId] = useState(false);
+  const copySessionTimerRef = useRef<number | null>(null);
   const [rcOpen, setRcOpen] = useState(false);
   const [themeOpen, setThemeOpen] = useState(false);
   const [themeSettings, setThemeSettings] = useState<ThemeSettings>(() => loadThemeSettings());
@@ -1926,6 +1929,38 @@ export function App() {
   const activeProject =
     activeTab && activeTab.projectId ? projectsById[activeTab.projectId] ?? null : null;
 
+  useEffect(() => {
+    setCopiedSessionId(false);
+    if (copySessionTimerRef.current !== null) {
+      window.clearTimeout(copySessionTimerRef.current);
+      copySessionTimerRef.current = null;
+    }
+  }, [activeTab?.cliSessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (copySessionTimerRef.current !== null) {
+        window.clearTimeout(copySessionTimerRef.current);
+      }
+    };
+  }, []);
+
+  function handleCopySessionId(id: string) {
+    void navigator.clipboard
+      ?.writeText(id)
+      .then(() => {
+        setCopiedSessionId(true);
+        if (copySessionTimerRef.current !== null) {
+          window.clearTimeout(copySessionTimerRef.current);
+        }
+        copySessionTimerRef.current = window.setTimeout(() => {
+          setCopiedSessionId(false);
+          copySessionTimerRef.current = null;
+        }, 1500);
+      })
+      .catch(() => {});
+  }
+
   const peerBadgesKey = activeProject
     ? [
         activeProject.id,
@@ -2015,13 +2050,69 @@ export function App() {
               />
               <span className="header-active-title">{activeTab.title}</span>
               {activeProject && (
-                <span className="header-active-project">{activeProject.name}</span>
+                <button
+                  type="button"
+                  className="cwd-chip"
+                  onClick={() => handleRebindProject(activeTab.id)}
+                  title={`${activeProject.path} (click to change project directory)`}
+                >
+                  <UiIcons.Folder size={12} />
+                  <span className="cwd-name">{activeProject.name}</span>
+                  <span className="cwd-sep">/</span>
+                  <span className="cwd-path">{activeProject.path}</span>
+                </button>
               )}
             </>
           )}
         </div>
 
         <div className="header-summary">
+          {activeTab && activeProject && (
+            <>
+              <GitActions
+                projectPath={activeProject.path}
+                sessionStatus={activeTab.status}
+                harness={activeTab.harness}
+                taskHint={activeTab.title}
+              />
+              <span
+                className={`status-pill status-${activeTab.status}`}
+                title={
+                  activeTab.status === "running"
+                    ? "Streaming"
+                    : activeTab.status === "compacting"
+                      ? "Compacting"
+                      : activeTab.status === "error"
+                        ? "Error"
+                        : "Ready"
+                }
+              >
+                <span className="status-dot" />
+                <span className="status-text">
+                  {activeTab.status === "running"
+                    ? "Streaming"
+                    : activeTab.status === "compacting"
+                      ? "Compacting"
+                      : activeTab.status === "error"
+                        ? "Error"
+                        : "Ready"}
+                </span>
+              </span>
+              {activeTab.cliSessionId && (
+                <button
+                  type="button"
+                  className={`session-id-chip ${copiedSessionId ? "is-copied" : ""}`}
+                  title={`CLI Session ID: ${activeTab.cliSessionId} (click to copy)`}
+                  onClick={() => handleCopySessionId(activeTab.cliSessionId!)}
+                >
+                  {copiedSessionId
+                    ? "Copied"
+                    : `${activeTab.cliSessionId.slice(0, 8)}…`}
+                </button>
+              )}
+              <span className="header-divider" aria-hidden="true" />
+            </>
+          )}
           {updateAvailable && updateInfo && (
             <button
               type="button"
@@ -2033,23 +2124,6 @@ export function App() {
               {updating ? "Updating..." : "Update"}
             </button>
           )}
-          <HeaderQuotaBadges
-            geminiQuotaRows={geminiQuotaRows}
-            headerQuotaLevel={headerQuotaLevel}
-            quotaTooltip={quotaTooltip}
-            agyUsageLoading={agyUsageLoading}
-            onRefreshAgy={refreshAgyQuota}
-            claudeQuota={claudeQuota}
-            claudeQuotaLevel={claudeQuotaLevel}
-            claudeQuotaTooltip={claudeQuotaTooltip}
-            claudeUsageLoading={claudeUsageLoading}
-            onRefreshClaude={refreshClaudeQuota}
-            codexQuota={codexQuota}
-            codexQuotaLevel={codexQuotaLevel}
-            codexQuotaTooltip={codexQuotaTooltip}
-            codexUsageLoading={codexUsageLoading}
-            onRefreshCodex={refreshCodexQuota}
-          />
           <div className="rc-header-wrap" ref={themeRef}>
             <button
               type="button"
@@ -2163,6 +2237,23 @@ export function App() {
             onSelectFile={setPreviewTarget}
             onPathChanged={handlePathChanged}
           />
+          <SidebarUsagePanel
+            geminiQuotaRows={geminiQuotaRows}
+            headerQuotaLevel={headerQuotaLevel}
+            quotaTooltip={quotaTooltip}
+            agyUsageLoading={agyUsageLoading}
+            onRefreshAgy={refreshAgyQuota}
+            claudeQuota={claudeQuota}
+            claudeQuotaLevel={claudeQuotaLevel}
+            claudeQuotaTooltip={claudeQuotaTooltip}
+            claudeUsageLoading={claudeUsageLoading}
+            onRefreshClaude={refreshClaudeQuota}
+            codexQuota={codexQuota}
+            codexQuotaLevel={codexQuotaLevel}
+            codexQuotaTooltip={codexQuotaTooltip}
+            codexUsageLoading={codexUsageLoading}
+            onRefreshCodex={refreshCodexQuota}
+          />
         </div>
         {leftSidebarOpen && (
           <div
@@ -2252,7 +2343,6 @@ export function App() {
                       handleChangeAllowedTools(activeTab.id, tools)
                     }
                     onRespondPermission={handleRespondPermissionForActive}
-                    onRebindProject={() => handleRebindProject(activeTab.id)}
                     onOpenFile={handleOpenFileFromChat}
                     customIconSrc={harnessIconSrcs[activeTab.harness] ?? null}
                   />

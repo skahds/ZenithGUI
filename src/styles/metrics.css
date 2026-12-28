@@ -263,6 +263,16 @@
 }
 
 @media (max-width: 960px) {
+  .brand-title-wrap {
+    display: none;
+  }
+  .header-brand {
+    padding: 0 2px;
+  }
+  .cwd-sep,
+  .cwd-path {
+    display: none;
+  }
   .sidebar-shell,
   .sidebar-shell .right-sidebar {
     width: 240px;

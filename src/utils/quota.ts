@@ -65,11 +65,11 @@ export function formatCountdownFromDate(date: Date, nowMs: number): string {
   if (totalMins < 24 * 60) {
     const hours = Math.floor(totalMins / 60);
     const mins = totalMins % 60;
-    return mins > 0 ? `${hours}h${mins}m` : `${hours}h`;
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
   }
   const days = Math.floor(totalMins / (24 * 60));
   const hours = Math.floor((totalMins % (24 * 60)) / 60);
-  return hours > 0 ? `${days}d${hours}h` : `${days}d`;
+  return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
 }
 
 export function formatResetCountdown(

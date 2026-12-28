@@ -11,7 +11,6 @@ import type {
 } from "../types";
 import { UiIcons } from "../icons";
 import { useChatFind } from "../hooks/useChatFind";
-import { GitActions } from "./GitActions";
 import { ChatMessageList, type ChatMessageListHandle } from "./ChatMessageList";
 import { ChatComposer } from "./ChatComposer";
 
@@ -39,7 +38,6 @@ interface ChatViewProps {
     requestId: string,
     decision: "allow" | "always_allow" | "deny"
   ) => void;
-  onRebindProject: () => void;
   onOpenFile?: (target: FilePreviewTarget) => void;
   customIconSrc?: string | null;
 }
@@ -64,11 +62,9 @@ export function ChatView({
   onChangeApprovalMode,
   onChangeAllowedTools,
   onRespondPermission,
-  onRebindProject,
   onOpenFile,
   customIconSrc = null,
 }: ChatViewProps) {
-  const [sessionIdExpanded, setSessionIdExpanded] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const streamRef = useRef<HTMLDivElement | null>(null);
   const messageListRef = useRef<ChatMessageListHandle | null>(null);
@@ -88,54 +84,6 @@ export function ChatView({
 
   return (
     <div className="chat-view">
-      <div className="chat-subbar">
-        <button
-          type="button"
-          className="cwd-chip"
-          onClick={onRebindProject}
-          title="Change bound project directory"
-        >
-          <UiIcons.Folder size={13} />
-          <span className="cwd-name">{project.name}</span>
-          <span className="cwd-sep">/</span>
-          <span className="cwd-path">{project.path}</span>
-        </button>
-        <div className="subbar-meta">
-          <GitActions
-            projectPath={project.path}
-            sessionStatus={tab.status}
-            harness={tab.harness}
-            taskHint={tab.title}
-          />
-          <span className={`status-pill status-${tab.status}`}>
-            <span className="status-dot" />
-            {tab.status === "running"
-              ? "Streaming"
-              : tab.status === "compacting"
-                ? "Compacting"
-                : tab.status === "error"
-                  ? "Error"
-                  : "Ready"}
-          </span>
-          {tab.cliSessionId && (
-            <button
-              type="button"
-              className={`session-id-chip ${sessionIdExpanded ? "is-expanded" : "is-collapsed"}`}
-              title={
-                sessionIdExpanded
-                  ? `CLI Session ID: ${tab.cliSessionId} (click to collapse)`
-                  : `CLI Session ID: ${tab.cliSessionId} (click to expand)`
-              }
-              onClick={() => setSessionIdExpanded((v) => !v)}
-            >
-              {sessionIdExpanded
-                ? tab.cliSessionId
-                : `${tab.cliSessionId.slice(0, 8)}…`}
-            </button>
-          )}
-        </div>
-      </div>
-
       {findOpen && (
         <div className="chat-find-bar">
           <input
