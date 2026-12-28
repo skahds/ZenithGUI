@@ -60,7 +60,7 @@ export async function detectHarnesses(): Promise<HarnessAvailability[]> {
         harness: "codex",
         available: false,
         path: null,
-        note: "Future pluggable adapter",
+        note: "Run inside Tauri desktop app to invoke codex",
       },
     ];
   }
@@ -109,7 +109,11 @@ export async function fetchHarnessModels(
   if (harness === "dsh") {
     return fetchKenariModels();
   }
-  if (!isTauriRuntime() || (harness !== "agy" && harness !== "claude")) return null;
+  if (
+    !isTauriRuntime() ||
+    (harness !== "agy" && harness !== "claude" && harness !== "codex")
+  )
+    return null;
   try {
     const models = await invoke<ModelOption[]>("list_harness_models", { harness });
     return Array.isArray(models) && models.length > 0 ? models : null;

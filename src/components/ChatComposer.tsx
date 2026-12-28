@@ -585,9 +585,7 @@ export function ChatComposer({
             </button>
             {!isAvailable && (
               <span className="adapter-note" title={harnessAvail?.note}>
-                {tab.harness === "codex"
-                  ? "Planned adapter"
-                  : "CLI not detected"}
+                CLI not detected
               </span>
             )}
           </div>

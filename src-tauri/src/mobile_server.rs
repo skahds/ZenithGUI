@@ -1,5 +1,5 @@
 use crate::adapters::{
-    self, agy, claude, RemoteControlManager, SubprocessManager,
+    self, agy, claude, codex, RemoteControlManager, SubprocessManager,
 };
 use crate::{
     compile_time_repo_root, discover_local_projects_impl, ensure_project_dir, git, history,
@@ -1209,6 +1209,15 @@ fn handle_api(
                     ),
                     Some(claude::build_interactive_user_message(&prompt)),
                 ),
+                "codex" => (
+                    codex::build_run_args(
+                        &model,
+                        session_id.as_deref(),
+                        approval_mode.as_deref(),
+                        effort.as_deref(),
+                    ),
+                    Some(prompt),
+                ),
                 other => {
                     write_error(out, "400 Bad Request", &format!("Unsupported harness '{}'", other));
                     return;
@@ -1264,9 +1273,16 @@ fn handle_api(
                 return;
             }
 
-            let args = match harness.as_str() {
-                "agy" => agy::build_compact_args(&model, session_id.as_deref()),
-                "claude" => claude::build_compact_args(&model, session_id.as_deref()),
+            let (args, stdin_line) = match harness.as_str() {
+                "agy" => (agy::build_compact_args(&model, session_id.as_deref()), None),
+                "claude" => (claude::build_compact_args(&model, session_id.as_deref()), None),
+                "codex" => match codex::build_compact_args(&model, session_id.as_deref()) {
+                    Ok(a) => (a, Some(codex::COMPACT_PROMPT.to_string())),
+                    Err(e) => {
+                        write_error(out, "400 Bad Request", &e);
+                        return;
+                    }
+                },
                 other => {
                     write_error(out, "400 Bad Request", &format!("Compaction not supported for '{}'", other));
                     return;
@@ -1282,7 +1298,7 @@ fn handle_api(
                 model,
                 project_path,
                 args,
-                None,
+                stdin_line,
             ) {
                 Ok(()) => write_json(out, "200 OK", &json!({ "runId": run_id })),
                 Err(e) => write_error(out, "500 Internal Server Error", &e),

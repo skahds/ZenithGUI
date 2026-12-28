@@ -8,7 +8,7 @@ mod whisper;
 mod window_state;
 
 use adapters::{
-    agy, agy_acp, claude, dsh_acp, opencode_acp,
+    agy, agy_acp, claude, codex, dsh_acp, opencode_acp,
     detect_harnesses as detect_harnesses_impl,
     list_harness_models as list_harness_models_impl, run_quick_command, should_use_opencode,
     spawn_stream_run, strip_foreign_session_id, HarnessStatus, ModelOption, RemoteControlManager,
@@ -171,6 +171,15 @@ fn start_cli_run(
             ),
             Some(claude::build_interactive_user_message(&prompt)),
         ),
+        "codex" => (
+            codex::build_run_args(
+                &model,
+                session_id.as_deref(),
+                approval_mode.as_deref(),
+                effort.as_deref(),
+            ),
+            Some(prompt),
+        ),
         other => {
             return Err(format!(
                 "Real CLI adapter for '{}' is not implemented yet.",
@@ -220,9 +229,13 @@ fn start_cli_compact(
         return Ok(StartRunResult { run_id });
     }
 
-    let args = match harness.as_str() {
-        "agy" => agy::build_compact_args(&model, session_id.as_deref()),
-        "claude" => claude::build_compact_args(&model, session_id.as_deref()),
+    let (args, initial_stdin_line) = match harness.as_str() {
+        "agy" => (agy::build_compact_args(&model, session_id.as_deref()), None),
+        "claude" => (claude::build_compact_args(&model, session_id.as_deref()), None),
+        "codex" => (
+            codex::build_compact_args(&model, session_id.as_deref())?,
+            Some(codex::COMPACT_PROMPT.to_string()),
+        ),
         other => {
             return Err(format!(
                 "Compaction for '{}' is not implemented yet.",
@@ -240,7 +253,7 @@ fn start_cli_compact(
         model,
         project_path,
         args,
-        None,
+        initial_stdin_line,
     )?;
     Ok(StartRunResult { run_id })
 }

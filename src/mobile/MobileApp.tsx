@@ -990,7 +990,7 @@ export default function MobileApp() {
               <div className="m-field">
                 <span>CLI Harness</span>
                 <div className="m-segmented">
-                  {(["agy", "claude", "dsh"] as HarnessKind[]).map((h) => (
+                  {(["agy", "claude", "dsh", "codex"] as HarnessKind[]).map((h) => (
                     <button
                       key={h}
                       type="button"
@@ -1001,7 +1001,9 @@ export default function MobileApp() {
                         ? "Antigravity"
                         : h === "claude"
                           ? "Claude Code"
-                          : "Kenari"}
+                          : h === "codex"
+                            ? "Codex"
+                            : "Kenari"}
                     </button>
                   ))}
                 </div>

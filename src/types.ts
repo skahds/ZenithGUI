@@ -277,9 +277,9 @@ export const HARNESS_META: Record<
   codex: {
     label: "Codex",
     shortLabel: "Codex",
-    models: ["codex-default"],
-    available: false,
-    note: "Future pluggable adapter",
+    models: [],
+    available: true,
+    note: "Local codex CLI (models fetched dynamically)",
   },
 };
 
@@ -288,7 +288,7 @@ export const HARNESS_CONTEXT_LIMITS: Record<HarnessKind, number> = {
   agy: 500000,
   claude: 300000,
   dsh: 1000000,
-  codex: 200000,
+  codex: 272000,
 };
 
 export const DEFAULT_USAGE: UsageStats = {

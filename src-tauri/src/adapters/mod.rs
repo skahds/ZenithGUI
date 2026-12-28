@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod agy_acp;
 pub mod claude;
+pub mod codex;
 pub mod dsh;
 pub mod dsh_acp;
 pub mod opencode_acp;
@@ -554,6 +555,7 @@ fn resolve_cli_uncached(binary: &str) -> Option<PathBuf> {
                 }
             }
             "codex" => {
+                extra_dirs.push(PathBuf::from(r"D:\dev\npm-global"));
                 if let Ok(appdata) = env::var("APPDATA") {
                     extra_dirs.push(PathBuf::from(appdata).join("npm"));
                 }
@@ -736,8 +738,12 @@ pub fn detect_harnesses() -> Vec<HarnessStatus> {
         HarnessStatus {
             harness: "codex".to_string(),
             available: codex_path.is_some(),
-            path: codex_path.map(|p| p.to_string_lossy().to_string()),
-            note: "Future pluggable adapter".to_string(),
+            path: codex_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            note: if codex_path.is_some() {
+                "OpenAI Codex CLI (exec --json)".to_string()
+            } else {
+                "Install @openai/codex for Codex models".to_string()
+            },
         },
     ]
 }
@@ -790,8 +796,8 @@ pub fn spawn_stream_run(
             let _ = s.write_all(b"\n");
             let _ = s.flush();
         }
-        // dsh reads its one-shot task from stdin (`-`) until EOF.
-        if harness == "dsh" {
+        // dsh and codex read their one-shot prompt from stdin (`-`) until EOF.
+        if harness == "dsh" || harness == "codex" {
             drop(s);
             None
         } else {
@@ -836,6 +842,7 @@ pub fn spawn_stream_run(
         let mut emitted_error = false;
         let mut agy_state = agy::AgyParseState::new(&model_clone, &cwd_str);
         let mut claude_state = claude::ClaudeParseState::new(&model_clone, &cwd_str);
+        let mut codex_state = codex::CodexParseState::new(&model_clone, &cwd_str);
         let mut dsh_state = dsh::DshParseState::new(&model_clone, &cwd_str);
 
         if let Some(out_pipe) = stdout {
@@ -854,6 +861,7 @@ pub fn spawn_stream_run(
                 let events = match harness_clone.as_str() {
                     "claude" => claude::parse_line(&line, &mut claude_state),
                     "agy" => agy::parse_line(&line, &mut agy_state),
+                    "codex" => codex::parse_line(&line, &mut codex_state),
                     "dsh" => dsh::parse_line(&line, &mut dsh_state),
                     _ => vec![NormalizedEvent::Error {
                         message: format!("Unsupported CLI harness: {}", harness_clone),
@@ -1009,6 +1017,7 @@ pub fn list_harness_models(harness: &str) -> Result<Vec<ModelOption>, String> {
                 Ok(models)
             }
         }
+        "codex" => codex::list_models(),
         other => Err(format!(
             "Dynamic model listing is not supported by '{}'.",
             other

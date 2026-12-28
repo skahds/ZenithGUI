@@ -225,7 +225,7 @@ export function App() {
     },
     codex: {
       harness: "codex",
-      available: false,
+      available: HARNESS_META.codex.available,
       path: null,
       note: HARNESS_META.codex.note,
     },
@@ -366,6 +366,15 @@ export function App() {
             fetchHarnessModels("claude").then((claudeModels) => {
               if (claudeModels && claudeModels.length > 0) {
                 setModelsByHarness((prev) => ({ ...prev, claude: claudeModels }));
+              }
+            })
+          );
+        }
+        if (map.codex?.available) {
+          jobs.push(
+            fetchHarnessModels("codex").then((codexModels) => {
+              if (codexModels && codexModels.length > 0) {
+                setModelsByHarness((prev) => ({ ...prev, codex: codexModels }));
               }
             })
           );
@@ -1105,7 +1114,7 @@ export function App() {
     };
 
     try {
-      if (tab.harness === "agy" || tab.harness === "claude") {
+      if (tab.harness === "agy" || tab.harness === "claude" || tab.harness === "codex") {
         await runCliCompact({
           tabId,
           project,
@@ -1644,7 +1653,12 @@ export function App() {
     const cliPrompt = peerHeader ? `${peerHeader}\n\n${fullPrompt}` : fullPrompt;
 
     try {
-      if (tab.harness === "agy" || tab.harness === "claude" || tab.harness === "dsh") {
+      if (
+        tab.harness === "agy" ||
+        tab.harness === "claude" ||
+        tab.harness === "dsh" ||
+        tab.harness === "codex"
+      ) {
         await runCliStream({
           tabId,
           project,
