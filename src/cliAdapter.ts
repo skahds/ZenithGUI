@@ -67,9 +67,48 @@ export async function detectHarnesses(): Promise<HarnessAvailability[]> {
   return invoke<HarnessAvailability[]>("detect_harnesses");
 }
 
+const KENARI_FALLBACK_MODELS: ModelOption[] = [
+  { id: "deepseek-v4-1-flash-1214", label: "deepseek-v4-1-flash-1214" },
+  { id: "qwen4-35b-a3b-uncensored", label: "qwen4-35b-a3b-uncensored" },
+];
+
+async function fetchKenariModels(): Promise<ModelOption[]> {
+  try {
+    const res = await fetch("https://kenari.id/v1/models");
+    if (!res.ok) return KENARI_FALLBACK_MODELS;
+    const payload = (await res.json()) as {
+      data?: Array<{ id?: string; name?: string }>;
+    };
+    const seen = new Set<string>();
+    const list: ModelOption[] = [];
+    for (const entry of payload.data ?? []) {
+      const id = typeof entry?.id === "string" ? entry.id.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const label =
+        typeof entry?.name === "string" && entry.name.trim()
+          ? entry.name.trim()
+          : id;
+      list.push({ id, label });
+    }
+    for (const fb of KENARI_FALLBACK_MODELS) {
+      if (!seen.has(fb.id)) {
+        list.push(fb);
+        seen.add(fb.id);
+      }
+    }
+    return list.length > 0 ? list : KENARI_FALLBACK_MODELS;
+  } catch {
+    return KENARI_FALLBACK_MODELS;
+  }
+}
+
 export async function fetchHarnessModels(
   harness: HarnessKind
 ): Promise<ModelOption[] | null> {
+  if (harness === "dsh") {
+    return fetchKenariModels();
+  }
   if (!isTauriRuntime() || (harness !== "agy" && harness !== "claude")) return null;
   try {
     const models = await invoke<ModelOption[]>("list_harness_models", { harness });

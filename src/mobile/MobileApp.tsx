@@ -1001,7 +1001,7 @@ export default function MobileApp() {
                         ? "Antigravity"
                         : h === "claude"
                           ? "Claude Code"
-                          : "DeepSeek"}
+                          : "Kenari"}
                     </button>
                   ))}
                 </div>

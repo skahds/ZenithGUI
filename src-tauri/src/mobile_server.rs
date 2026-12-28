@@ -1129,18 +1129,40 @@ fn handle_api(
                 return;
             }
 
-            if harness == "dsh" {
-                match app.state::<adapters::dsh_acp::DshAcpManager>().start_run(
-                    app.clone(),
-                    tab_id.clone(),
-                    run_id.clone(),
-                    model,
-                    project_path,
-                    prompt,
-                    session_id,
-                    approval_mode,
-                    effort,
-                ) {
+            if harness == "dsh" || harness == "opencode" {
+                let dsh_manager = app.state::<adapters::dsh_acp::DshAcpManager>();
+                let oc_manager = app.state::<adapters::opencode_acp::OpencodeAcpManager>();
+                let use_oc = adapters::should_use_opencode(&harness, &model);
+                let routed_sid = adapters::strip_foreign_session_id(session_id, use_oc);
+
+                let res = if use_oc {
+                    let _ = dsh_manager.cancel_tab(&tab_id);
+                    oc_manager.start_run(
+                        app.clone(),
+                        tab_id.clone(),
+                        run_id.clone(),
+                        model,
+                        project_path,
+                        prompt,
+                        routed_sid,
+                        approval_mode,
+                        effort,
+                    )
+                } else {
+                    let _ = oc_manager.cancel_tab(&tab_id);
+                    dsh_manager.start_run(
+                        app.clone(),
+                        tab_id.clone(),
+                        run_id.clone(),
+                        model,
+                        project_path,
+                        prompt,
+                        routed_sid,
+                        approval_mode,
+                        effort,
+                    )
+                };
+                match res {
                     Ok(()) => {
                         write_json(out, "200 OK", &json!({ "runId": run_id }));
                     }
@@ -1194,6 +1216,28 @@ fn handle_api(
             let project_path = v.get("projectPath").and_then(|s| s.as_str()).unwrap_or("").to_string();
             let session_id = v.get("sessionId").and_then(|s| s.as_str()).map(str::to_string);
 
+            if (harness == "dsh" || harness == "opencode")
+                && adapters::should_use_opencode(&harness, &model)
+            {
+                let run_id = next_run_id(&tab_id);
+                let routed_sid = adapters::strip_foreign_session_id(session_id, true);
+                match app.state::<adapters::opencode_acp::OpencodeAcpManager>().start_run(
+                    app.clone(),
+                    tab_id,
+                    run_id.clone(),
+                    model,
+                    project_path,
+                    "/compact".to_string(),
+                    routed_sid,
+                    Some("ask".to_string()),
+                    None,
+                ) {
+                    Ok(()) => write_json(out, "200 OK", &json!({ "runId": run_id })),
+                    Err(e) => write_error(out, "500 Internal Server Error", &e),
+                }
+                return;
+            }
+
             let args = match harness.as_str() {
                 "agy" => agy::build_compact_args(&model, session_id.as_deref()),
                 "claude" => claude::build_compact_args(&model, session_id.as_deref()),
@@ -1224,11 +1268,18 @@ fn handle_api(
                 return;
             };
             let tab_id = v.get("tabId").and_then(|s| s.as_str()).unwrap_or("");
+            let cancelled_oc = app
+                .state::<adapters::opencode_acp::OpencodeAcpManager>()
+                .cancel_tab(tab_id);
             let cancelled_dsh = app
                 .state::<adapters::dsh_acp::DshAcpManager>()
                 .cancel_tab(tab_id);
             let cancelled_sub = app.state::<SubprocessManager>().cancel(tab_id);
-            write_json(out, "200 OK", &json!({ "cancelled": cancelled_dsh || cancelled_sub }));
+            write_json(
+                out,
+                "200 OK",
+                &json!({ "cancelled": cancelled_oc || cancelled_dsh || cancelled_sub }),
+            );
         }
         ("POST", "/api/runs/permission") => {
             let Ok(v) = parse_json_body(body) else {
@@ -1249,9 +1300,18 @@ fn handle_api(
                 "agy" => app
                     .state::<SubprocessManager>()
                     .respond_acp_permission(tab_id, request_id, decision),
-                "dsh" => app
-                    .state::<adapters::dsh_acp::DshAcpManager>()
+                "opencode" => app
+                    .state::<adapters::opencode_acp::OpencodeAcpManager>()
                     .respond_permission(tab_id, request_id, decision),
+                "dsh" => {
+                    if request_id.starts_with("opencode-acp-perm-") {
+                        app.state::<adapters::opencode_acp::OpencodeAcpManager>()
+                            .respond_permission(tab_id, request_id, decision)
+                    } else {
+                        app.state::<adapters::dsh_acp::DshAcpManager>()
+                            .respond_permission(tab_id, request_id, decision)
+                    }
+                }
                 other => {
                     write_error(out, "400 Bad Request", &format!("Unsupported harness '{}'", other));
                     return;

@@ -26,6 +26,24 @@ interface ModelPickerProps {
 }
 
 const HARNESS_ORDER: HarnessKind[] = ["agy", "claude", "dsh", "codex", "mock"];
+const FAVORITES_STORAGE_KEY = "zenith.favoriteModels";
+
+function loadFavoriteModels(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(FAVORITES_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((v): v is string => typeof v === "string"))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function favoriteKey(harness: HarnessKind, groupKey: string): string {
+  return `${harness}:${groupKey}`;
+}
 
 export function ModelPicker({
   harness,
@@ -41,8 +59,27 @@ export function ModelPicker({
   const [modelOpen, setModelOpen] = useState(false);
   const [customModel, setCustomModel] = useState("");
   const [customHarness, setCustomHarness] = useState<HarnessKind>(harness);
+  const [favorites, setFavorites] = useState<Set<string>>(() => loadFavoriteModels());
   const rootRef = useRef<HTMLDivElement | null>(null);
   const inTauri = isTauriRuntime();
+
+  function toggleFavorite(h: HarnessKind, groupKey: string) {
+    const key = favoriteKey(h, groupKey);
+    setFavorites((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      try {
+        window.localStorage.setItem(
+          FAVORITES_STORAGE_KEY,
+          JSON.stringify(Array.from(next))
+        );
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }
 
   useEffect(() => {
     setCustomHarness(harness);
@@ -75,13 +112,24 @@ export function ModelPicker({
       if (!avail) return false;
       const items = modelsByHarness[h];
       return Array.isArray(items) && items.length > 0;
-    }).map((h) => ({
-      harness: h,
-      label: HARNESS_META[h].shortLabel,
-      fullLabel: HARNESS_META[h].label,
-      groups: groupModels(modelsByHarness[h]),
-    }));
-  }, [availability, harness, inTauri, modelsByHarness]);
+    }).map((h) => {
+      const grouped = groupModels(modelsByHarness[h]);
+      // Because .model-picker-list uses flex-direction: column-reverse,
+      // putting favorites FIRST in DOM order places them at the VERY BOTTOM visually.
+      const favs: typeof grouped = [];
+      const rest: typeof grouped = [];
+      for (const g of grouped) {
+        if (favorites.has(favoriteKey(h, g.key))) favs.push(g);
+        else rest.push(g);
+      }
+      return {
+        harness: h,
+        label: HARNESS_META[h].shortLabel,
+        fullLabel: HARNESS_META[h].label,
+        groups: [...favs, ...rest],
+      };
+    });
+  }, [availability, favorites, harness, inTauri, modelsByHarness]);
 
   const activeGroupInfo = useMemo(() => {
     const groups = groupModels(modelsByHarness[harness] ?? []);
@@ -195,31 +243,49 @@ export function ModelPicker({
                             : chosen.efforts && chosen.efforts.length > 1
                             ? `${grp.baseLabel} (${chosen.efforts.map(formatEffortLabel).join(" / ")})`
                             : chosen.id;
+                        const isFav = favorites.has(favoriteKey(col.harness, grp.key));
                         return (
-                          <button
+                          <div
                             key={grp.key}
-                            type="button"
-                            role="option"
-                            aria-selected={selected}
-                            className={`model-picker-option ${selected ? "selected" : ""}`}
-                            title={optionTitle}
-                            onClick={() => {
-                              onSelect(col.harness, chosen.id);
-                              setModelOpen(false);
-                            }}
+                            className={`model-picker-option-wrap ${isFav ? "favorited" : ""}`}
                           >
-                            <span className="model-option-row">
-                              <span className="model-option-label">{grp.baseLabel}</span>
-                              {optionEffortCount > 1 && (
-                                <span className="model-effort-count">
-                                  {optionEffortCount} levels
-                                </span>
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={selected}
+                              className={`model-picker-option ${selected ? "selected" : ""}`}
+                              title={optionTitle}
+                              onClick={() => {
+                                onSelect(col.harness, chosen.id);
+                                setModelOpen(false);
+                              }}
+                            >
+                              <span className="model-option-row">
+                                <span className="model-option-label">{grp.baseLabel}</span>
+                                {optionEffortCount > 1 && (
+                                  <span className="model-effort-count">
+                                    {optionEffortCount} levels
+                                  </span>
+                                )}
+                              </span>
+                              {grp.variants.length === 1 && grp.baseLabel !== chosen.id && (
+                                <span className="model-option-id">{chosen.id}</span>
                               )}
-                            </span>
-                            {grp.variants.length === 1 && grp.baseLabel !== chosen.id && (
-                              <span className="model-option-id">{chosen.id}</span>
-                            )}
-                          </button>
+                            </button>
+                            <button
+                              type="button"
+                              className={`model-fav-btn ${isFav ? "active" : ""}`}
+                              title={isFav ? "Remove from favorites" : "Favorite (pins to bottom)"}
+                              aria-label={isFav ? `Unfavorite ${grp.baseLabel}` : `Favorite ${grp.baseLabel}`}
+                              aria-pressed={isFav}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleFavorite(col.harness, grp.key);
+                              }}
+                            >
+                              {isFav ? "★" : "☆"}
+                            </button>
+                          </div>
                         );
                       })}
                     </div>

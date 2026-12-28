@@ -268,11 +268,11 @@ export const HARNESS_META: Record<
     note: "Local claude CLI (aliases always target latest model)",
   },
   dsh: {
-    label: "DeepSeek Harness (dsh)",
-    shortLabel: "DeepSeek",
-    models: ["deepseek-v4-1-flash-1214"],
+    label: "Kenari (dsh / OpenCode)",
+    shortLabel: "Kenari",
+    models: ["deepseek-v4-1-flash-1214", "qwen4-35b-a3b-uncensored"],
     available: true,
-    note: "Local dsh CLI (headless JSON via Kenari AI / configured provider)",
+    note: "Kenari AI models via dsh / OpenCode (fallback: DeepSeek V4.1 Flash & Qwen4 Uncensored)",
   },
   codex: {
     label: "Codex",

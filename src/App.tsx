@@ -370,6 +370,13 @@ export function App() {
             })
           );
         }
+        jobs.push(
+          fetchHarnessModels("dsh").then((kenariModels) => {
+            if (kenariModels && kenariModels.length > 0) {
+              setModelsByHarness((prev) => ({ ...prev, dsh: kenariModels }));
+            }
+          })
+        );
         return Promise.allSettled(jobs);
       })
       .catch(() => {

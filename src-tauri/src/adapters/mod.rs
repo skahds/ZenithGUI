@@ -3,6 +3,7 @@ pub mod agy_acp;
 pub mod claude;
 pub mod dsh;
 pub mod dsh_acp;
+pub mod opencode_acp;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -563,6 +564,12 @@ fn resolve_cli_uncached(binary: &str) -> Option<PathBuf> {
                     extra_dirs.push(PathBuf::from(appdata).join("npm"));
                 }
             }
+            "opencode" => {
+                extra_dirs.push(PathBuf::from(r"D:\dev\npm-global"));
+                if let Ok(appdata) = env::var("APPDATA") {
+                    extra_dirs.push(PathBuf::from(appdata).join("npm"));
+                }
+            }
             _ => {}
         }
     } else if let Ok(home) = env::var("HOME") {
@@ -631,11 +638,69 @@ pub fn kill_process_tree(pid: u32) {
     }
 }
 
+pub fn is_deepseek_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.is_empty() || m.starts_with("deepseek") || m.starts_with("kenari/deepseek")
+}
+
+/// Decide whether a `dsh` / `opencode` run should execute via `opencode acp`.
+/// DeepSeek models use `dsh` when available (falling back to OpenCode), while
+/// non-DeepSeek Kenari models route through OpenCode (falling back to `dsh`).
+pub fn should_use_opencode(harness: &str, model: &str) -> bool {
+    if harness == "opencode" {
+        return true;
+    }
+    if harness != "dsh" {
+        return false;
+    }
+    let has_dsh = resolve_cli("dsh").is_some();
+    let has_opencode = resolve_cli("opencode").is_some();
+    if is_deepseek_model(model) {
+        !has_dsh && has_opencode
+    } else {
+        has_opencode || !has_dsh
+    }
+}
+
+/// Drop session IDs that belong to the sibling engine so switching between
+/// DeepSeek (`dsh`) and non-DeepSeek (`opencode`, `ses_...`) models in one tab
+/// cleanly starts a new session without a failed resume round-trip.
+pub fn strip_foreign_session_id(
+    session_id: Option<String>,
+    use_opencode: bool,
+) -> Option<String> {
+    session_id.and_then(|sid| {
+        let trimmed = sid.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let is_oc = opencode_acp::is_opencode_session_id(trimmed);
+        if use_opencode == is_oc {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    })
+}
+
 pub fn detect_harnesses() -> Vec<HarnessStatus> {
     let agy_path = resolve_cli("agy");
     let claude_path = resolve_cli("claude");
     let dsh_path = resolve_cli("dsh");
+    let opencode_path = resolve_cli("opencode");
     let codex_path = resolve_cli("codex");
+
+    let kenari_available = dsh_path.is_some() || opencode_path.is_some();
+    let kenari_path = dsh_path
+        .as_ref()
+        .or(opencode_path.as_ref())
+        .map(|p| p.to_string_lossy().to_string());
+    let kenari_note = match (dsh_path.is_some(), opencode_path.is_some()) {
+        (true, true) => "Kenari: dsh (DeepSeek) + OpenCode (other models) via ACP".to_string(),
+        (true, false) => "DeepSeek Harness (persistent ACP stdio)".to_string(),
+        (false, true) => "Kenari via OpenCode (persistent ACP stdio)".to_string(),
+        (false, false) => "Install dsh or opencode for Kenari models".to_string(),
+    };
 
     vec![
         HarnessStatus {
@@ -658,9 +723,15 @@ pub fn detect_harnesses() -> Vec<HarnessStatus> {
         },
         HarnessStatus {
             harness: "dsh".to_string(),
-            available: dsh_path.is_some(),
-            path: dsh_path.map(|p| p.to_string_lossy().to_string()),
-            note: "DeepSeek Harness (persistent ACP stdio)".to_string(),
+            available: kenari_available,
+            path: kenari_path,
+            note: kenari_note,
+        },
+        HarnessStatus {
+            harness: "opencode".to_string(),
+            available: opencode_path.is_some(),
+            path: opencode_path.map(|p| p.to_string_lossy().to_string()),
+            note: "OpenCode CLI (persistent ACP stdio)".to_string(),
         },
         HarnessStatus {
             harness: "codex".to_string(),
@@ -942,5 +1013,40 @@ pub fn list_harness_models(harness: &str) -> Result<Vec<ModelOption>, String> {
             "Dynamic model listing is not supported by '{}'.",
             other
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_deepseek_models_correctly() {
+        assert!(is_deepseek_model(""));
+        assert!(is_deepseek_model("deepseek-v4-1-flash-1214"));
+        assert!(is_deepseek_model("kenari/deepseek-v4-pro"));
+        assert!(!is_deepseek_model("qwen4-35b-a3b-uncensored"));
+        assert!(!is_deepseek_model("kimi-k3-1-pro-abliterated"));
+        assert!(!is_deepseek_model("kenari/glm-5-3"));
+    }
+
+    #[test]
+    fn strips_foreign_session_ids_when_switching_engines() {
+        assert_eq!(
+            strip_foreign_session_id(Some("ses_abc123".into()), true).as_deref(),
+            Some("ses_abc123")
+        );
+        assert_eq!(
+            strip_foreign_session_id(Some("dsh-uuid-1".into()), true),
+            None
+        );
+        assert_eq!(
+            strip_foreign_session_id(Some("ses_abc123".into()), false),
+            None
+        );
+        assert_eq!(
+            strip_foreign_session_id(Some("dsh-uuid-1".into()), false).as_deref(),
+            Some("dsh-uuid-1")
+        );
     }
 }

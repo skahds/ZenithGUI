@@ -8,10 +8,11 @@ mod whisper;
 mod window_state;
 
 use adapters::{
-    agy, agy_acp, claude, dsh_acp, detect_harnesses as detect_harnesses_impl,
-    list_harness_models as list_harness_models_impl, run_quick_command, spawn_stream_run,
-    HarnessStatus, ModelOption, RemoteControlManager, RemoteControlStatus, StartRunResult,
-    SubprocessManager,
+    agy, agy_acp, claude, dsh_acp, opencode_acp,
+    detect_harnesses as detect_harnesses_impl,
+    list_harness_models as list_harness_models_impl, run_quick_command, should_use_opencode,
+    spawn_stream_run, strip_foreign_session_id, HarnessStatus, ModelOption, RemoteControlManager,
+    RemoteControlStatus, StartRunResult, SubprocessManager,
 };
 use std::collections::HashMap;
 use std::env;
@@ -121,20 +122,40 @@ fn start_cli_run(
         return Ok(StartRunResult { run_id });
     }
 
-    if harness == "dsh" {
+    if harness == "dsh" || harness == "opencode" {
         let run_id = next_run_id(&tab_id);
         let dsh_manager = app.state::<dsh_acp::DshAcpManager>();
-        dsh_manager.start_run(
-            app.clone(),
-            tab_id,
-            run_id.clone(),
-            model,
-            project_path,
-            prompt,
-            session_id,
-            approval_mode,
-            effort,
-        )?;
+        let oc_manager = app.state::<opencode_acp::OpencodeAcpManager>();
+        let use_oc = should_use_opencode(&harness, &model);
+        let routed_sid = strip_foreign_session_id(session_id, use_oc);
+
+        if use_oc {
+            let _ = dsh_manager.cancel_tab(&tab_id);
+            oc_manager.start_run(
+                app.clone(),
+                tab_id,
+                run_id.clone(),
+                model,
+                project_path,
+                prompt,
+                routed_sid,
+                approval_mode,
+                effort,
+            )?;
+        } else {
+            let _ = oc_manager.cancel_tab(&tab_id);
+            dsh_manager.start_run(
+                app.clone(),
+                tab_id,
+                run_id.clone(),
+                model,
+                project_path,
+                prompt,
+                routed_sid,
+                approval_mode,
+                effort,
+            )?;
+        }
         return Ok(StartRunResult { run_id });
     }
 
@@ -181,6 +202,24 @@ fn start_cli_compact(
     project_path: String,
     session_id: Option<String>,
 ) -> Result<StartRunResult, String> {
+    if (harness == "dsh" || harness == "opencode") && should_use_opencode(&harness, &model) {
+        let run_id = next_run_id(&tab_id);
+        let oc_manager = app.state::<opencode_acp::OpencodeAcpManager>();
+        let routed_sid = strip_foreign_session_id(session_id, true);
+        oc_manager.start_run(
+            app.clone(),
+            tab_id,
+            run_id.clone(),
+            model,
+            project_path,
+            "/compact".to_string(),
+            routed_sid,
+            Some("ask".to_string()),
+            None,
+        )?;
+        return Ok(StartRunResult { run_id });
+    }
+
     let args = match harness.as_str() {
         "agy" => agy::build_compact_args(&model, session_id.as_deref()),
         "claude" => claude::build_compact_args(&model, session_id.as_deref()),
@@ -210,6 +249,7 @@ fn start_cli_compact(
 fn respond_permission(
     manager: State<'_, SubprocessManager>,
     dsh_manager: State<'_, dsh_acp::DshAcpManager>,
+    oc_manager: State<'_, opencode_acp::OpencodeAcpManager>,
     tab_id: String,
     harness: String,
     request_id: String,
@@ -222,7 +262,14 @@ fn respond_permission(
             manager.send_stdin_line(&tab_id, &payload)
         }
         "agy" => manager.respond_acp_permission(&tab_id, &request_id, &decision),
-        "dsh" => dsh_manager.respond_permission(&tab_id, &request_id, &decision),
+        "opencode" => oc_manager.respond_permission(&tab_id, &request_id, &decision),
+        "dsh" => {
+            if request_id.starts_with("opencode-acp-perm-") {
+                oc_manager.respond_permission(&tab_id, &request_id, &decision)
+            } else {
+                dsh_manager.respond_permission(&tab_id, &request_id, &decision)
+            }
+        }
         other => Err(format!(
             "Permission responses are not supported for '{}'.",
             other
@@ -234,11 +281,13 @@ fn respond_permission(
 fn cancel_cli_run(
     manager: State<'_, SubprocessManager>,
     dsh_manager: State<'_, dsh_acp::DshAcpManager>,
+    oc_manager: State<'_, opencode_acp::OpencodeAcpManager>,
     tab_id: String,
 ) -> bool {
+    let cancelled_oc = oc_manager.cancel_tab(&tab_id);
     let cancelled_dsh = dsh_manager.cancel_tab(&tab_id);
     let cancelled_sub = manager.cancel(&tab_id);
-    cancelled_dsh || cancelled_sub
+    cancelled_oc || cancelled_dsh || cancelled_sub
 }
 
 #[tauri::command]
@@ -1037,6 +1086,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(SubprocessManager::default())
         .manage(dsh_acp::DshAcpManager::default())
+        .manage(opencode_acp::OpencodeAcpManager::default())
         .manage(RemoteControlManager::default())
         .manage(mobile_server::MobileServerManager::default())
         .manage(window_state::WindowStateManager::default())
@@ -1107,6 +1157,8 @@ pub fn run() {
             manager.cancel_all();
             let dsh_manager = app_handle.state::<dsh_acp::DshAcpManager>();
             dsh_manager.shutdown_all();
+            let oc_manager = app_handle.state::<opencode_acp::OpencodeAcpManager>();
+            oc_manager.shutdown_all();
             let rc = app_handle.state::<RemoteControlManager>();
             rc.stop_all();
             let ms = app_handle.state::<mobile_server::MobileServerManager>();

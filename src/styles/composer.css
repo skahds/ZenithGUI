@@ -526,13 +526,20 @@
   padding: 6px;
   gap: 2px;
 }
+.model-picker-option-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  flex-shrink: 0;
+}
 .model-picker-option {
   width: 100%;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 1px;
-  padding: 6px 8px;
+  padding: 6px 26px 6px 8px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
@@ -540,6 +547,7 @@
   text-align: left;
   cursor: pointer;
 }
+.model-picker-option-wrap:hover .model-picker-option,
 .model-picker-option:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
@@ -548,6 +556,38 @@
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
   color: var(--text-primary);
+}
+.model-fav-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.model-picker-option-wrap:hover .model-fav-btn,
+.model-fav-btn:focus-visible,
+.model-fav-btn.active {
+  opacity: 1;
+}
+.model-fav-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fbbf24;
+}
+.model-fav-btn.active {
+  color: #fbbf24;
 }
 .model-option-row {
   width: 100%;
