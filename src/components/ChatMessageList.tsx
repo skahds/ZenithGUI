@@ -638,7 +638,7 @@ const MessageBubble = memo(function MessageBubble({
   };
 
   return (
-    <div className={`msg-row msg-assistant${message.isStreaming ? " is-streaming" : ""}`}>
+    <div className="msg-row msg-assistant">
       <div className="msg-avatar">
         <DecoratedAgentBadge
           decoration={decoration}
@@ -816,7 +816,6 @@ export const ChatMessageList = forwardRef<ChatMessageListHandle, ChatMessageList
     const anchorRef = useRef<ScrollAnchor | null>(null);
     const isAdjustingScrollRef = useRef(false);
     const adjustRafRef = useRef<number | null>(null);
-    const scrollAnchorRafRef = useRef<number | null>(null);
 
     // Only auto-scroll when the user is already near the bottom of the stream.
     useEffect(() => {
@@ -826,15 +825,6 @@ export const ChatMessageList = forwardRef<ChatMessageListHandle, ChatMessageList
         el.scrollTop = el.scrollHeight;
       }
     }, [messages, streamRef]);
-
-    useEffect(() => {
-      return () => {
-        if (scrollAnchorRafRef.current !== null) {
-          window.cancelAnimationFrame(scrollAnchorRafRef.current);
-          scrollAnchorRafRef.current = null;
-        }
-      };
-    }, []);
 
     // Preserve the user's reading position when the chat stream resizes
     // (e.g. opening, closing, or resizing the file preview pane or sidebars).
@@ -880,22 +870,8 @@ export const ChatMessageList = forwardRef<ChatMessageListHandle, ChatMessageList
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       const pinned = distanceFromBottom < 64;
       isPinnedToBottomRef.current = pinned;
+      anchorRef.current = pinned ? null : findScrollAnchor(el);
       onShowScrollBottomChange(!pinned && el.scrollHeight > el.clientHeight + 120);
-      if (pinned) {
-        if (scrollAnchorRafRef.current !== null) {
-          window.cancelAnimationFrame(scrollAnchorRafRef.current);
-          scrollAnchorRafRef.current = null;
-        }
-        anchorRef.current = null;
-        return;
-      }
-      if (scrollAnchorRafRef.current !== null) return;
-      scrollAnchorRafRef.current = window.requestAnimationFrame(() => {
-        scrollAnchorRafRef.current = null;
-        const curr = streamRef.current;
-        if (!curr || isPinnedToBottomRef.current) return;
-        anchorRef.current = findScrollAnchor(curr);
-      });
     }
 
     function scrollToBottom() {

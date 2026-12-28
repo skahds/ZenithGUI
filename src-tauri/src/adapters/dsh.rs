@@ -36,55 +36,6 @@ impl DshParseState {
     }
 }
 
-/// Build safe subprocess arguments for `dsh --profile headless --json`.
-/// Uses `-` to read the prompt from stdin so newlines and special characters
-/// never go through shell escaping on Windows (`cmd.exe /C dsh.cmd`).
-pub fn build_run_args(
-    session_id: Option<&str>,
-    approval_mode: Option<&str>,
-) -> Vec<String> {
-    let mut args = vec![
-        "--profile".to_string(),
-        "headless".to_string(),
-        "--json".to_string(),
-    ];
-
-    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--session-id".to_string());
-        args.push(sid.to_string());
-    }
-
-    match approval_mode.unwrap_or("ask").trim() {
-        "bypass" => {
-            args.push("--permission-mode".to_string());
-            args.push("danger-full-access".to_string());
-            args.push("--approval-policy".to_string());
-            args.push("never".to_string());
-        }
-        "auto" | "auto_edit" => {
-            args.push("--permission-mode".to_string());
-            args.push("workspace-write".to_string());
-            args.push("--approval-policy".to_string());
-            args.push("never".to_string());
-        }
-        "plan" => {
-            args.push("--permission-mode".to_string());
-            args.push("read-only".to_string());
-            args.push("--approval-policy".to_string());
-            args.push("ask".to_string());
-        }
-        _ => {
-            args.push("--permission-mode".to_string());
-            args.push("workspace-write".to_string());
-            args.push("--approval-policy".to_string());
-            args.push("ask".to_string());
-        }
-    }
-
-    args.push("-".to_string());
-    args
-}
-
 pub fn parse_line(line: &str, state: &mut DshParseState) -> Vec<NormalizedEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -284,55 +235,6 @@ fn extract_error_reason(reason: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn builds_bypass_args_with_danger_full_access() {
-        let args = build_run_args(Some("sid-123"), Some("bypass"));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--permission-mode", "danger-full-access"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--approval-policy", "never"]));
-        assert!(args.windows(2).any(|w| w == ["--session-id", "sid-123"]));
-        let pm_idx = args
-            .iter()
-            .position(|a| a == "--permission-mode")
-            .unwrap();
-        let ap_idx = args
-            .iter()
-            .position(|a| a == "--approval-policy")
-            .unwrap();
-        assert!(pm_idx < ap_idx);
-        assert_eq!(args.last().map(String::as_str), Some("-"));
-    }
-
-    #[test]
-    fn builds_other_approval_modes() {
-        let auto_args = build_run_args(None, Some("auto"));
-        assert!(auto_args
-            .windows(2)
-            .any(|w| w == ["--permission-mode", "workspace-write"]));
-        assert!(auto_args
-            .windows(2)
-            .any(|w| w == ["--approval-policy", "never"]));
-
-        let plan_args = build_run_args(None, Some("plan"));
-        assert!(plan_args
-            .windows(2)
-            .any(|w| w == ["--permission-mode", "read-only"]));
-        assert!(plan_args
-            .windows(2)
-            .any(|w| w == ["--approval-policy", "ask"]));
-
-        let ask_args = build_run_args(None, None);
-        assert!(ask_args
-            .windows(2)
-            .any(|w| w == ["--permission-mode", "workspace-write"]));
-        assert!(ask_args
-            .windows(2)
-            .any(|w| w == ["--approval-policy", "ask"]));
-    }
 
     #[test]
     fn parses_nested_turn_end_error_object() {
