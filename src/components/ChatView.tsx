@@ -35,7 +35,6 @@ interface ChatViewProps {
   onToggleDelegated: () => void;
   onChangeDiscussor: (harness: HarnessKind, model: string, effort?: string) => void;
   onChangeApprovalMode: (mode: ApprovalMode) => void;
-  onChangeAllowedTools: (tools: string) => void;
   onRespondPermission: (
     messageId: string,
     requestId: string,
@@ -65,7 +64,6 @@ export function ChatView({
   onToggleDelegated,
   onChangeDiscussor,
   onChangeApprovalMode,
-  onChangeAllowedTools,
   onRespondPermission,
   onOpenFile,
   customIconSrc = null,
@@ -187,7 +185,6 @@ export function ChatView({
         onToggleDelegated={onToggleDelegated}
         onChangeDiscussor={onChangeDiscussor}
         onChangeApprovalMode={onChangeApprovalMode}
-        onChangeAllowedTools={onChangeAllowedTools}
         onOpenFile={onOpenFile}
       />
     </div>

@@ -76,7 +76,6 @@ interface ChatComposerProps {
   onToggleDelegated: () => void;
   onChangeDiscussor: (harness: HarnessKind, model: string, effort?: string) => void;
   onChangeApprovalMode: (mode: ApprovalMode) => void;
-  onChangeAllowedTools: (tools: string) => void;
   onOpenFile?: (target: FilePreviewTarget) => void;
 }
 
@@ -103,12 +102,11 @@ export function ChatComposer({
   onToggleDelegated,
   onChangeDiscussor,
   onChangeApprovalMode,
-  onChangeAllowedTools,
   onOpenFile,
 }: ChatComposerProps) {
   const draft = tab.draft ?? "";
   const attachments = tab.draftAttachments ?? [];
-  const [toolsOpen, setToolsOpen] = useState(false);
+  const hasDraft = Boolean(draft.trim() || attachments.length > 0);
   const [mode, setMode] = useState<DelegationMode>("auto");
   const [dragOver, setDragOver] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
@@ -139,8 +137,7 @@ export function ChatComposer({
 
   useEffect(() => {
     if (!tab.delegated) setMode("auto");
-    if (isCodex) setToolsOpen(false);
-  }, [tab.delegated, isCodex]);
+  }, [tab.delegated]);
 
   useEffect(() => {
     draftRef.current = draft;
@@ -552,29 +549,6 @@ export function ChatComposer({
             </span>
           </div>
         )}
-        {toolsOpen && !isCodex && (
-          <div className="allowed-tools-bar">
-            <label htmlFor={`tools-${tab.id}`}>Allowed tools</label>
-            <input
-              id={`tools-${tab.id}`}
-              type="text"
-              value={tab.allowedTools}
-              disabled={isBusy}
-              placeholder="e.g. Read, Edit, Bash(git status)"
-              onChange={(e) => onChangeAllowedTools(e.target.value)}
-            />
-            {tab.allowedTools.trim() && (
-              <button
-                type="button"
-                className="btn-clear-tools"
-                disabled={isBusy}
-                onClick={() => onChangeAllowedTools("")}
-              >
-                Clear
-              </button>
-            )}
-          </div>
-        )}
         <div className={`composer-toolbar ${discussor ? "is-delegated" : ""}`}>
           <div className="composer-models">
             <button
@@ -649,18 +623,6 @@ export function ChatComposer({
                 </option>
               ))}
             </select>
-            {!isCodex && (
-              <button
-                type="button"
-                className={`tools-toggle-btn ${toolsOpen || tab.allowedTools.trim() ? "active" : ""}`}
-                disabled={isBusy}
-                title="Configure allowed tools for this tab"
-                onClick={() => setToolsOpen((v) => !v)}
-              >
-                <UiIcons.Shield />
-                <span>{tab.allowedTools.trim() ? "Tools*" : "Tools"}</span>
-              </button>
-            )}
             {isCodex && approvalMode === "bypass" && (
               <span className="adapter-note" role="alert">{CODEX_APPROVALS.bypass.description}</span>
             )}
@@ -685,12 +647,11 @@ export function ChatComposer({
             )}
             {isBusy ? (
               <>
-                {tab.status === "running" && (
+                {tab.status === "running" && hasDraft && (
                   <>
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      disabled={!draft.trim() && attachments.length === 0}
                       title="Queue this message to auto-send when the current run finishes (Ctrl+Enter)"
                       onClick={() => submit("queue")}
                     >
@@ -699,7 +660,6 @@ export function ChatComposer({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      disabled={!draft.trim() && attachments.length === 0}
                       title="Interrupt current run and immediately send this prompt (Enter)"
                       onClick={() => submit("send")}
                     >
@@ -721,7 +681,7 @@ export function ChatComposer({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={!draft.trim() && attachments.length === 0}
+                disabled={!hasDraft}
                 onClick={() => submit("send")}
               >
                 <UiIcons.Send />

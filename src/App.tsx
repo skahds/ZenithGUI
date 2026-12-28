@@ -1061,10 +1061,6 @@ export function App() {
     updateTab(tabId, (t) => ({ ...t, approvalMode, updatedAt: Date.now() }));
   }
 
-  function handleChangeAllowedTools(tabId: string, allowedTools: string) {
-    updateTab(tabId, (t) => ({ ...t, allowedTools, updatedAt: Date.now() }));
-  }
-
   async function handleToggleRemoteControl(harness: HarnessKind) {
     const current = remoteStatuses.find((r) => r.harness === harness);
     if (current?.running) {
@@ -2509,9 +2505,6 @@ export function App() {
                     }
                     onChangeApprovalMode={(mode) =>
                       handleChangeApprovalMode(activeTab.id, mode)
-                    }
-                    onChangeAllowedTools={(tools) =>
-                      handleChangeAllowedTools(activeTab.id, tools)
                     }
                     onRespondPermission={handleRespondPermissionForActive}
                     onOpenFile={handleOpenFileFromChat}
