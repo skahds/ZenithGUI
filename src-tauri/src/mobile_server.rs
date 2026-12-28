@@ -258,7 +258,15 @@ impl MobileServerManager {
         inner.live_state = state.clone();
         drop(inner);
         if let Some(ref val) = state {
-            self.broadcast_event("state-updated", val);
+            let has_clients = !self
+                .sse_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if has_clients {
+                let mobile_val = state_for_mobile(val);
+                self.broadcast_event("state-updated", &mobile_val);
+            }
         }
     }
 
@@ -697,6 +705,20 @@ fn parse_json_body(body: &[u8]) -> Result<Value, String> {
     serde_json::from_slice(body).map_err(|e| format!("Invalid JSON body: {}", e))
 }
 
+fn state_for_mobile(state: &Value) -> Value {
+    let Some(obj) = state.as_object() else {
+        return state.clone();
+    };
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k == "closedTabs" {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Value::Object(out)
+}
+
 fn tab_id_of(tab: &Value) -> Option<&str> {
     tab.get("id").and_then(|v| v.as_str())
 }
@@ -986,13 +1008,13 @@ fn handle_api(
         }
         ("GET", "/api/state") => {
             if let Some(live) = manager.get_live_state() {
-                write_json(out, "200 OK", &live);
+                write_json(out, "200 OK", &state_for_mobile(&live));
                 return;
             }
             match load_app_state(app.clone()) {
                 Ok(Some(raw)) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                        write_json(out, "200 OK", &val);
+                        write_json(out, "200 OK", &state_for_mobile(&val));
                     } else {
                         write_json(out, "200 OK", &Value::Null);
                     }
@@ -1041,7 +1063,11 @@ fn handle_api(
                         }
                     }
                     let _ = app.emit("mobile-state-updated", &desktop_payload);
-                    write_json(out, "200 OK", &json!({ "ok": true, "state": merged }));
+                    write_json(
+                        out,
+                        "200 OK",
+                        &json!({ "ok": true, "state": state_for_mobile(&merged) }),
+                    );
                 }
                 Err(e) => write_error(out, "500 Internal Server Error", &e),
             }
