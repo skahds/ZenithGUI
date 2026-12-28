@@ -141,6 +141,7 @@ export async function respondPermission(opts: {
   requestId: string;
   decision: "allow" | "always_allow" | "deny";
   input: Record<string, unknown>;
+  toolName?: string;
 }): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("respond_permission", {
@@ -149,6 +150,7 @@ export async function respondPermission(opts: {
     requestId: opts.requestId,
     decision: opts.decision,
     input: opts.input,
+    toolName: opts.toolName ?? null,
   });
 }
 

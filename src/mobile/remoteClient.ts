@@ -111,6 +111,42 @@ async function apiFetch<T>(
   return data as T;
 }
 
+const KENARI_FALLBACK_MODELS: ModelOption[] = [
+  { id: "deepseek-v4-1-flash-1214", label: "deepseek-v4-1-flash-1214" },
+  { id: "qwen4-35b-a3b-uncensored", label: "qwen4-35b-a3b-uncensored" },
+];
+
+async function fetchKenariModels(): Promise<ModelOption[]> {
+  try {
+    const res = await fetch("https://kenari.id/v1/models");
+    if (!res.ok) return KENARI_FALLBACK_MODELS;
+    const payload = (await res.json()) as {
+      data?: Array<{ id?: string; name?: string }>;
+    };
+    const seen = new Set<string>();
+    const list: ModelOption[] = [];
+    for (const entry of payload.data ?? []) {
+      const id = typeof entry?.id === "string" ? entry.id.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const label =
+        typeof entry?.name === "string" && entry.name.trim()
+          ? entry.name.trim()
+          : id;
+      list.push({ id, label });
+    }
+    for (const fb of KENARI_FALLBACK_MODELS) {
+      if (!seen.has(fb.id)) {
+        list.push(fb);
+        seen.add(fb.id);
+      }
+    }
+    return list.length > 0 ? list : KENARI_FALLBACK_MODELS;
+  } catch {
+    return KENARI_FALLBACK_MODELS;
+  }
+}
+
 export const mobileApi = {
   ping: (token: string) => apiFetch<{ ok: boolean }>("/api/ping", token),
 
@@ -137,11 +173,15 @@ export const mobileApi = {
   getHarnesses: (token: string) =>
     apiFetch<HarnessAvailability[]>("/api/harnesses", token),
 
-  getModels: (token: string, harness: HarnessKind) =>
-    apiFetch<ModelOption[]>(
+  getModels: (token: string, harness: HarnessKind) => {
+    if (harness === "dsh") {
+      return fetchKenariModels();
+    }
+    return apiFetch<ModelOption[]>(
       `/api/models?harness=${encodeURIComponent(harness)}`,
       token
-    ),
+    );
+  },
 
   discoverProjects: (token: string) =>
     apiFetch<DiscoveredProject[]>("/api/projects/discover", token),
@@ -294,16 +334,22 @@ export function subscribeMobileEvents(
     onStateUpdated: (state: PersistedState) => void;
     onThemeUpdated: (palette: ThemePalette | null) => void;
     onPermissionResolved?: (payload: MobilePermissionResolvedPayload) => void;
+    onRunCancelled?: (payload: { tabId: string }) => void;
+    onUnauthorized?: () => void;
     onStatusChange?: (connected: boolean) => void;
   }
-): () => void {
+): { unsubscribe: () => void; reconnect: () => void } {
   let closed = false;
   let es: EventSource | null = null;
   let lastActivityAt = Date.now();
   let reconnectTimer: number | null = null;
+  let reconnectAttempt = 0;
+  let consecutiveErrors = 0;
+  let probingAuth = false;
 
   const markAlive = () => {
     lastActivityAt = Date.now();
+    consecutiveErrors = 0;
   };
 
   const cleanupEs = () => {
@@ -313,24 +359,80 @@ export function subscribeMobileEvents(
     }
   };
 
+  const clearReconnectTimer = () => {
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  let watchdog: number | null = null;
+
+  const teardown = () => {
+    closed = true;
+    if (watchdog !== null) {
+      window.clearInterval(watchdog);
+      watchdog = null;
+    }
+    clearReconnectTimer();
+    window.removeEventListener("online", onOnline);
+    window.removeEventListener("offline", onOffline);
+    window.removeEventListener("pageshow", onPageShow);
+    document.removeEventListener("visibilitychange", onVisibility);
+    cleanupEs();
+  };
+
   const connect = () => {
     if (closed) return;
     cleanupEs();
-    markAlive();
+    lastActivityAt = Date.now();
     const nextEs = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
     es = nextEs;
 
     nextEs.onopen = () => {
+      if (closed || es !== nextEs) return;
+      reconnectAttempt = 0;
       markAlive();
       handlers.onStatusChange?.(true);
     };
+
     nextEs.onerror = () => {
+      if (closed || es !== nextEs) return;
       handlers.onStatusChange?.(false);
+      consecutiveErrors += 1;
+
+      if (
+        consecutiveErrors >= 2 &&
+        (typeof navigator === "undefined" || navigator.onLine) &&
+        !probingAuth
+      ) {
+        probingAuth = true;
+        void mobileApi
+          .ping(token)
+          .catch((err) => {
+            if (closed) return;
+            if (err instanceof UnauthorizedError) {
+              teardown();
+              handlers.onUnauthorized?.();
+            }
+          })
+          .finally(() => {
+            probingAuth = false;
+          });
+      }
+
+      if (!closed && nextEs.readyState === EventSource.CLOSED) {
+        scheduleReconnect();
+      }
     };
 
-    nextEs.addEventListener("heartbeat", markAlive);
+    nextEs.addEventListener("heartbeat", () => {
+      if (closed || es !== nextEs) return;
+      markAlive();
+    });
 
     nextEs.addEventListener("cli-event", (ev) => {
+      if (closed || es !== nextEs) return;
       markAlive();
       try {
         const payload = JSON.parse((ev as MessageEvent).data) as MobileCliEventPayload;
@@ -341,6 +443,7 @@ export function subscribeMobileEvents(
     });
 
     nextEs.addEventListener("state-updated", (ev) => {
+      if (closed || es !== nextEs) return;
       markAlive();
       try {
         const state = JSON.parse((ev as MessageEvent).data) as PersistedState;
@@ -351,6 +454,7 @@ export function subscribeMobileEvents(
     });
 
     nextEs.addEventListener("permission-resolved", (ev) => {
+      if (closed || es !== nextEs) return;
       markAlive();
       try {
         const payload = JSON.parse(
@@ -362,7 +466,23 @@ export function subscribeMobileEvents(
       }
     });
 
+    nextEs.addEventListener("run-cancelled", (ev) => {
+      if (closed || es !== nextEs) return;
+      markAlive();
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          tabId: string;
+        };
+        if (payload?.tabId) {
+          handlers.onRunCancelled?.(payload);
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    });
+
     nextEs.addEventListener("theme-updated", (ev) => {
+      if (closed || es !== nextEs) return;
       markAlive();
       try {
         const data = JSON.parse((ev as MessageEvent).data) as {
@@ -379,42 +499,56 @@ export function subscribeMobileEvents(
     if (closed) return;
     handlers.onStatusChange?.(false);
     cleanupEs();
-    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    if (reconnectTimer !== null) return;
+    const delay = Math.min(500 * Math.pow(2, reconnectAttempt), 15_000);
+    reconnectAttempt = Math.min(reconnectAttempt + 1, 10);
     reconnectTimer = window.setTimeout(() => {
       reconnectTimer = null;
       connect();
-    }, 300);
+    }, delay);
+  };
+
+  const reconnectNow = () => {
+    if (closed) return;
+    clearReconnectTimer();
+    reconnectAttempt = 0;
+    connect();
   };
 
   // Detect stalled SSE connections after Wi-Fi <-> cellular switches.
-  const watchdog = window.setInterval(() => {
+  watchdog = window.setInterval(() => {
     if (closed || document.visibilityState !== "visible") return;
     if (Date.now() - lastActivityAt > 35_000) {
       scheduleReconnect();
     }
   }, 10_000);
 
-  const onOnline = () => scheduleReconnect();
+  const onOnline = () => reconnectNow();
   const onOffline = () => handlers.onStatusChange?.(false);
+  const shouldWakeReconnect = () =>
+    !es ||
+    es.readyState === EventSource.CLOSED ||
+    Date.now() - lastActivityAt > 15_000;
   const onVisibility = () => {
-    if (document.visibilityState === "visible" && Date.now() - lastActivityAt > 20_000) {
-      scheduleReconnect();
+    if (document.visibilityState === "visible" && shouldWakeReconnect()) {
+      reconnectNow();
+    }
+  };
+  const onPageShow = () => {
+    if (!closed && shouldWakeReconnect()) {
+      reconnectNow();
     }
   };
 
   window.addEventListener("online", onOnline);
   window.addEventListener("offline", onOffline);
+  window.addEventListener("pageshow", onPageShow);
   document.addEventListener("visibilitychange", onVisibility);
 
   connect();
 
-  return () => {
-    closed = true;
-    window.clearInterval(watchdog);
-    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-    window.removeEventListener("online", onOnline);
-    window.removeEventListener("offline", onOffline);
-    document.removeEventListener("visibilitychange", onVisibility);
-    cleanupEs();
+  return {
+    unsubscribe: teardown,
+    reconnect: reconnectNow,
   };
 }

@@ -1008,6 +1008,7 @@ export function App() {
       requestId,
       decision,
       input: req.input,
+      toolName: req.toolName,
     }).catch(() => {
       // ignore if process already ended
     });

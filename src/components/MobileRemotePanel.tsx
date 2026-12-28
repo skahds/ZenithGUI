@@ -34,6 +34,15 @@ export function MobileRemotePanel() {
     void refresh();
   }, []);
 
+  useEffect(() => {
+    if (!status?.running || !isTauriRuntime()) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void refresh();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [status?.running]);
+
   const toggle = async () => {
     if (!isTauriRuntime() || busy) return;
     setBusy(true);

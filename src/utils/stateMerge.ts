@@ -1,6 +1,141 @@
-import type { PersistedState, TabSession } from "../types";
+import type {
+  MessageBlock,
+  PermissionRequestItem,
+  PersistedState,
+  TabSession,
+  ToolCallItem,
+  UsageStats,
+} from "../types";
 
 export type ResolvedPermStatus = "allowed" | "always_allowed" | "denied";
+
+export function blocksContentSize(blocks?: MessageBlock[]): number {
+  if (!blocks || blocks.length === 0) return 0;
+  let size = blocks.length * 10;
+  for (const b of blocks) {
+    if (b.type === "text" || b.type === "thinking") {
+      size += b.text.length;
+    }
+  }
+  return size;
+}
+
+export function mergeToolCalls(
+  local?: ToolCallItem[],
+  incoming?: ToolCallItem[]
+): ToolCallItem[] | undefined {
+  if (!local?.length && !incoming?.length) return local ?? incoming;
+  if (!local?.length) return incoming;
+  if (!incoming?.length) return local;
+
+  const incById = new Map(incoming.map((tc) => [tc.id, tc]));
+  const seen = new Set<string>();
+  const merged: ToolCallItem[] = [];
+
+  for (const l of local) {
+    seen.add(l.id);
+    const inc = incById.get(l.id);
+    if (!inc) {
+      merged.push(l);
+      continue;
+    }
+    const lFinished = l.status === "done" || l.status === "error";
+    const incFinished = inc.status === "done" || inc.status === "error";
+    const status: ToolCallItem["status"] =
+      lFinished && !incFinished
+        ? l.status
+        : incFinished && !lFinished
+          ? inc.status
+          : l.status === "error" || inc.status === "error"
+            ? "error"
+            : inc.status;
+
+    const lOut = l.output ?? "";
+    const incOut = inc.output ?? "";
+    const output =
+      lOut.length > 0 && incOut.length === 0
+        ? l.output
+        : incOut.length > 0 && lOut.length === 0
+          ? inc.output
+          : incOut.length >= lOut.length && incOut.length > 0
+            ? inc.output
+            : lOut.length > 0
+              ? l.output
+              : (inc.output ?? l.output);
+
+    const isError = l.isError || inc.isError ? true : (inc.isError ?? l.isError);
+    merged.push({
+      ...l,
+      ...inc,
+      input:
+        Object.keys(inc.input ?? {}).length > 0 ? inc.input : (l.input ?? inc.input),
+      status,
+      output,
+      isError,
+    });
+  }
+
+  for (const inc of incoming) {
+    if (!seen.has(inc.id)) {
+      seen.add(inc.id);
+      merged.push(inc);
+    }
+  }
+
+  return merged;
+}
+
+export function mergePermissionRequests(
+  local?: PermissionRequestItem[],
+  incoming?: PermissionRequestItem[]
+): PermissionRequestItem[] | undefined {
+  if (!local?.length && !incoming?.length) return local ?? incoming;
+  if (!local?.length) return incoming;
+  if (!incoming?.length) return local;
+
+  const incById = new Map(incoming.map((pr) => [pr.requestId, pr]));
+  const seen = new Set<string>();
+  const merged: PermissionRequestItem[] = [];
+
+  for (const l of local) {
+    seen.add(l.requestId);
+    const inc = incById.get(l.requestId);
+    if (!inc) {
+      merged.push(l);
+      continue;
+    }
+    const status = l.status !== "pending" ? l.status : inc.status;
+    merged.push({ ...inc, ...l, status });
+  }
+
+  for (const inc of incoming) {
+    if (!seen.has(inc.requestId)) {
+      seen.add(inc.requestId);
+      merged.push(inc);
+    }
+  }
+
+  return merged;
+}
+
+function mergeUsage(base: UsageStats, other?: UsageStats): UsageStats {
+  if (!other) return base;
+  const otherAhead =
+    other.contextUsed > base.contextUsed ||
+    other.outputTokens > base.outputTokens ||
+    other.inputTokens > base.inputTokens ||
+    other.costUsd > base.costUsd;
+  if (!otherAhead) return base;
+  return {
+    ...base,
+    ...other,
+    contextUsed: Math.max(base.contextUsed, other.contextUsed),
+    outputTokens: Math.max(base.outputTokens, other.outputTokens),
+    inputTokens: Math.max(base.inputTokens, other.inputTokens),
+    costUsd: Math.max(base.costUsd, other.costUsd),
+    contextLimit: base.contextLimit || other.contextLimit,
+  };
+}
 
 export function collectResolvedPerms(
   tab: TabSession
@@ -71,24 +206,97 @@ export function mergeDesktopTabsFromMobile(
       continue;
     }
     const curRunning = cur.status === "running" || cur.status === "compacting";
+    const curMsgIds = new Set(cur.messages.map((m) => m.id));
+    const incMsgIds = new Set(inc.messages.map((m) => m.id));
+    const incLast = inc.messages[inc.messages.length - 1];
+    const hasCurMissingFromInc = cur.messages.some((m) => !incMsgIds.has(m.id));
+    const staleIncWithNewUserMsg =
+      cur.messages.length === inc.messages.length &&
+      inc.updatedAt > cur.updatedAt &&
+      Boolean(incLast && incLast.role === "user" && !curMsgIds.has(incLast.id)) &&
+      hasCurMissingFromInc;
+
     const desktopWins =
       cur.messages.length > inc.messages.length ||
       (curRunning && inc.messages.length <= cur.messages.length) ||
       (cur.messages.length === inc.messages.length &&
         cur.updatedAt >= inc.updatedAt);
 
-    if (desktopWins) {
+    const reconcileNewerMetadata = (base: TabSession): { tab: TabSession; changed: boolean } => {
+      if (inc.updatedAt <= cur.updatedAt) return { tab: base, changed: false };
+      let next = base;
+      let changed = false;
+      if (inc.approvalMode !== undefined && inc.approvalMode !== next.approvalMode) {
+        next = { ...next, approvalMode: inc.approvalMode };
+        changed = true;
+      }
+      if (inc.allowedTools !== undefined && inc.allowedTools !== next.allowedTools) {
+        const mergedTools = mergeAllowedTools(next.allowedTools, inc.allowedTools);
+        if (mergedTools !== next.allowedTools) {
+          next = { ...next, allowedTools: mergedTools };
+          changed = true;
+        }
+      }
+      if (inc.model !== undefined && inc.model !== next.model) {
+        next = { ...next, model: inc.model };
+        changed = true;
+      }
+      if (inc.effort !== undefined && inc.effort !== next.effort) {
+        next = { ...next, effort: inc.effort };
+        changed = true;
+      }
+      return { tab: next, changed };
+    };
+
+    if (staleIncWithNewUserMsg) {
       const incResolved = collectResolvedPerms(inc);
       const applied = applyResolvedPermsToTab(cur, incResolved);
-      if (applied.changed) modified = true;
-      nextTabs.push(applied.tab);
+      const trailingUserMsgs: typeof inc.messages = [];
+      for (let i = inc.messages.length - 1; i >= 0; i--) {
+        const m = inc.messages[i];
+        if (m.role === "user" && !curMsgIds.has(m.id)) {
+          trailingUserMsgs.unshift(m);
+        } else {
+          break;
+        }
+      }
+      let next: TabSession = {
+        ...applied.tab,
+        messages: [...applied.tab.messages, ...trailingUserMsgs],
+        status:
+          inc.status === "running" || inc.status === "compacting"
+            ? inc.status
+            : applied.tab.status,
+        updatedAt: Math.max(cur.updatedAt, inc.updatedAt),
+      };
+      next = reconcileNewerMetadata(next).tab;
+      modified = true;
+      nextTabs.push(next);
+    } else if (desktopWins) {
+      const incResolved = collectResolvedPerms(inc);
+      const applied = applyResolvedPermsToTab(cur, incResolved);
+      const meta = reconcileNewerMetadata(applied.tab);
+      if (applied.changed || meta.changed) modified = true;
+      nextTabs.push(meta.tab);
     } else {
       const curResolved = collectResolvedPerms(cur);
       const applied = applyResolvedPermsToTab(inc, curResolved);
-      const mergedTab =
-        !applied.tab.cliSessionId && cur.cliSessionId
-          ? { ...applied.tab, cliSessionId: cur.cliSessionId }
-          : applied.tab;
+      let mergedTab: TabSession = applied.tab;
+      if (!mergedTab.cliSessionId && cur.cliSessionId) {
+        mergedTab = { ...mergedTab, cliSessionId: cur.cliSessionId };
+      }
+      if (cur.decoration && !mergedTab.decoration) {
+        mergedTab = { ...mergedTab, decoration: cur.decoration };
+      } else if (cur.decoration) {
+        mergedTab = { ...mergedTab, decoration: cur.decoration };
+      }
+      if (cur.titleLocked) {
+        mergedTab = { ...mergedTab, title: cur.title, titleLocked: true };
+      }
+      const nextUsage = mergeUsage(mergedTab.usage, cur.usage);
+      if (nextUsage !== mergedTab.usage) {
+        mergedTab = { ...mergedTab, usage: nextUsage };
+      }
       modified = true;
       nextTabs.push(mergedTab);
     }
@@ -124,6 +332,7 @@ export interface MergeAuthoritativeStateOptions {
   preferLocalActive?: boolean;
   preferredActiveId?: string | null;
   isStreamingLocally?: (tabId: string) => boolean;
+  wasRecentlyFinishedLocally?: (tabId: string) => boolean;
   onRunFinished?: (tabId: string) => void;
 }
 
@@ -161,9 +370,25 @@ export function mergeAuthoritativeState(
       opts?.onRunFinished?.(incTab.id);
     }
 
+    const localLast = localTab.messages[localTab.messages.length - 1];
+    const incLast = incTab.messages[incTab.messages.length - 1];
+    // Guard against flipping a freshly finished local turn back to "running"
+    // using mobile's own clock (avoids cross-device clock skew issues).
+    const recentlyFinished =
+      opts?.wasRecentlyFinishedLocally?.(incTab.id) ?? false;
+    const localJustFinished =
+      !isStreamingLocally &&
+      recentlyFinished &&
+      localTab.status === "idle" &&
+      localLast?.role === "assistant" &&
+      !localLast.isStreaming &&
+      (incTab.status === "running" || incTab.status === "compacting") &&
+      localTab.messages.length >= incTab.messages.length;
+    const resolvedStatus = localJustFinished ? localTab.status : incTab.status;
+    const forceNotStreaming =
+      resolvedStatus === "idle" || resolvedStatus === "error";
+
     if (isStreamingLocally || isTabActive) {
-      const localLast = localTab.messages[localTab.messages.length - 1];
-      const incLast = incTab.messages[incTab.messages.length - 1];
       const localAhead =
         localTab.messages.length > incTab.messages.length ||
         (localTab.messages.length === incTab.messages.length &&
@@ -189,7 +414,9 @@ export function mergeAuthoritativeState(
                 im.role === "assistant"
               ))
           ) {
-            return lm;
+            return forceNotStreaming && lm.isStreaming
+              ? { ...lm, isStreaming: false }
+              : lm;
           }
           const thinking =
             (im.thinking?.length ?? 0) > (lm.thinking?.length ?? 0)
@@ -199,20 +426,46 @@ export function mergeAuthoritativeState(
             (im.content?.length ?? 0) > (lm.content?.length ?? 0)
               ? im.content
               : lm.content;
-          const toolCalls =
-            (im.toolCalls?.length ?? 0) > (lm.toolCalls?.length ?? 0)
-              ? im.toolCalls
-              : lm.toolCalls;
+          const toolCalls = mergeToolCalls(lm.toolCalls, im.toolCalls);
+          const permissionRequests = mergePermissionRequests(
+            lm.permissionRequests,
+            im.permissionRequests
+          );
           const blocks =
-            (im.blocks?.length ?? 0) > (lm.blocks?.length ?? 0)
+            blocksContentSize(im.blocks) > blocksContentSize(lm.blocks)
               ? im.blocks
               : lm.blocks;
-          return { ...lm, thinking, content, toolCalls, blocks };
+          const completedAt = im.completedAt ?? lm.completedAt;
+          const isStreaming = forceNotStreaming ? false : lm.isStreaming;
+          return {
+            ...lm,
+            thinking,
+            content,
+            toolCalls,
+            permissionRequests,
+            blocks,
+            completedAt,
+            isStreaming,
+          };
         });
+        const acceptIncTitle =
+          Boolean(incTab.titleLocked) ||
+          (Boolean(incTab.title) &&
+            incTab.title !== patched.title &&
+            incTab.title !== "New Chat");
         const mergedTab: TabSession = {
           ...patched,
           messages: mergedMessages,
-          status: incTab.status,
+          status: resolvedStatus,
+          usage: mergeUsage(patched.usage, incTab.usage),
+          title: acceptIncTitle ? incTab.title : patched.title,
+          titleLocked: acceptIncTitle
+            ? (incTab.titleLocked ?? patched.titleLocked)
+            : patched.titleLocked,
+          model: incTab.model || patched.model,
+          effort: incTab.effort ?? patched.effort,
+          approvalMode: incTab.approvalMode ?? patched.approvalMode,
+          decoration: incTab.decoration ?? patched.decoration,
           cliSessionId: incTab.cliSessionId ?? patched.cliSessionId,
         };
         return incTab.allowedTools !== mergedTab.allowedTools
@@ -228,7 +481,79 @@ export function mergeAuthoritativeState(
     }
 
     const localResolved = collectResolvedPerms(localTab);
-    const patched = applyResolvedPermsToTab(incTab, localResolved).tab;
+    let patched = applyResolvedPermsToTab(incTab, localResolved).tab;
+
+    if (localTab.messages.length === patched.messages.length) {
+      let msgsChanged = false;
+      const mergedMessages = patched.messages.map((im, i) => {
+        const lm = localTab.messages[i];
+        if (
+          !lm ||
+          (lm.id !== im.id &&
+            !(
+              i === patched.messages.length - 1 &&
+              lm.role === "assistant" &&
+              im.role === "assistant"
+            ))
+        ) {
+          if (localJustFinished && im.isStreaming) {
+            msgsChanged = true;
+            return { ...im, isStreaming: false };
+          }
+          return im;
+        }
+        const toolCalls = mergeToolCalls(lm.toolCalls, im.toolCalls);
+        const permissionRequests = mergePermissionRequests(
+          lm.permissionRequests,
+          im.permissionRequests
+        );
+        const content =
+          (lm.content?.length ?? 0) > (im.content?.length ?? 0)
+            ? lm.content
+            : im.content;
+        const thinking =
+          (lm.thinking?.length ?? 0) > (im.thinking?.length ?? 0)
+            ? lm.thinking
+            : im.thinking;
+        const blocks =
+          blocksContentSize(lm.blocks) > blocksContentSize(im.blocks)
+            ? lm.blocks
+            : im.blocks;
+        const completedAt = im.completedAt ?? lm.completedAt;
+        const isStreaming = localJustFinished ? false : im.isStreaming;
+
+        if (
+          toolCalls !== im.toolCalls ||
+          permissionRequests !== im.permissionRequests ||
+          content !== im.content ||
+          thinking !== im.thinking ||
+          blocks !== im.blocks ||
+          completedAt !== im.completedAt ||
+          isStreaming !== im.isStreaming
+        ) {
+          msgsChanged = true;
+          return {
+            ...im,
+            content,
+            thinking,
+            toolCalls,
+            permissionRequests,
+            blocks,
+            completedAt,
+            isStreaming,
+          };
+        }
+        return im;
+      });
+      if (msgsChanged) {
+        patched = { ...patched, messages: mergedMessages };
+      }
+    }
+
+    if (localJustFinished) {
+      patched = { ...patched, status: resolvedStatus };
+    }
+
     const keepLocalTools =
       localResolved.size > 0 && localTab.allowedTools !== patched.allowedTools;
     return keepLocalTools

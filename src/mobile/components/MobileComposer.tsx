@@ -1,10 +1,12 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import type { DraftAttachment, Project, TabSession } from "../../types";
 
 interface MobileComposerProps {
   activeTab: TabSession | null;
   activeProject: Project | null;
   isBusy: boolean;
+  sending?: boolean;
+  uploadingAttachment?: boolean;
   composerText: string;
   draftAttachments: DraftAttachment[];
   onComposerTextChange: (value: string) => void;
@@ -18,6 +20,8 @@ export function MobileComposer({
   activeTab,
   activeProject,
   isBusy,
+  sending = false,
+  uploadingAttachment = false,
   composerText,
   draftAttachments,
   onComposerTextChange,
@@ -27,6 +31,22 @@ export function MobileComposer({
   onCancel,
 }: MobileComposerProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const nextHeight = Math.min(120, Math.max(40, el.scrollHeight));
+    el.style.height = `${nextHeight}px`;
+  }, [composerText]);
+
+  const canSend = Boolean(
+    activeTab &&
+      activeProject &&
+      !sending &&
+      (composerText.trim() || draftAttachments.length > 0)
+  );
 
   return (
     <footer className="m-composer">
@@ -62,12 +82,14 @@ export function MobileComposer({
         <button
           className="m-icon-btn"
           style={{ height: 40, padding: "0 11px" }}
+          disabled={uploadingAttachment}
           onClick={() => fileInputRef.current?.click()}
           title="Attach image"
         >
-          Img
+          {uploadingAttachment ? "…" : "Img"}
         </button>
         <textarea
+          ref={textareaRef}
           className="m-textarea"
           rows={1}
           placeholder={activeProject ? "Message agent…" : "Create a chat first…"}
@@ -76,7 +98,9 @@ export function MobileComposer({
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
-              void onSend();
+              if (!isBusy && canSend) {
+                void onSend();
+              }
             }
           }}
         />
@@ -92,10 +116,10 @@ export function MobileComposer({
           <button
             className="m-btn primary"
             style={{ height: 40 }}
-            disabled={!activeTab || !activeProject}
+            disabled={!canSend}
             onClick={onSend}
           >
-            Send
+            {sending ? "…" : "Send"}
           </button>
         )}
       </div>

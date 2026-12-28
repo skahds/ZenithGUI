@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   APPROVAL_MODE_META,
   DEFAULT_USAGE,
@@ -29,6 +29,7 @@ import {
 } from "../modelUtils";
 import {
   captureTokenFromUrl,
+  clearMobileToken,
   mobileApi,
   saveMobileToken,
 } from "./remoteClient";
@@ -50,8 +51,12 @@ export default function MobileApp() {
     loading,
     state,
     setState,
+    stateRef,
     activeRunIdByTab,
     syncFromDesktop,
+    forceReconnect,
+    prepareForNewRun,
+    markTabCancelled,
     persistState,
   } = useMobileSync({
     token,
@@ -62,6 +67,10 @@ export default function MobileApp() {
 
   const [composerText, setComposerText] = useState("");
   const [draftAttachments, setDraftAttachments] = useState<DraftAttachment[]>([]);
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  const modelsReqSeqRef = useRef(0);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
   const [sheet, setSheet] = useState<"none" | "new" | "history" | "git" | "agents">("none");
@@ -101,6 +110,114 @@ export default function MobileApp() {
     return state.projects.find((p) => p.id === activeTab.projectId) ?? null;
   }, [state, activeTab]);
 
+  const runningCount = useMemo(
+    () =>
+      (state?.tabs ?? []).filter(
+        (t) => t.status === "running" || t.status === "compacting"
+      ).length,
+    [state?.tabs]
+  );
+
+  const pendingPermCount = (tab: TabSession): number =>
+    tab.messages.reduce(
+      (sum, m) =>
+        sum + (m.permissionRequests?.filter((p) => p.status === "pending").length ?? 0),
+      0
+    );
+
+  const allProjectChoices = useMemo(() => {
+    const saved = (state?.projects ?? []).map((p) => ({
+      name: p.name,
+      path: p.path,
+      saved: true,
+    }));
+    const savedLower = new Set(saved.map((p) => p.path.toLowerCase()));
+    const disc = discoveredProjects
+      .filter((dp) => !savedLower.has(dp.path.toLowerCase()))
+      .map((dp) => ({
+        name: dp.name,
+        path: dp.path,
+        saved: false,
+      }));
+    const combined = [...saved, ...disc];
+    const q = projectSearch.trim().toLowerCase();
+    if (!q) return combined;
+    return combined.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)
+    );
+  }, [state?.projects, discoveredProjects, projectSearch]);
+
+  const effectiveNewModels = useMemo<ModelOption[]>(() => {
+    if (modelOptions.length > 0) return modelOptions;
+    return HARNESS_META[newHarness].models.map((id) => ({
+      id,
+      label: id,
+    }));
+  }, [modelOptions, newHarness]);
+
+  const groupedNewModels = useMemo(
+    () => groupModels(effectiveNewModels),
+    [effectiveNewModels]
+  );
+
+  const activeNewGroupInfo = useMemo(() => {
+    for (const g of groupedNewModels) {
+      const idx = g.variants.findIndex((v) => v.id === newModel);
+      if (idx !== -1) {
+        return {
+          group: g,
+          variantIndex: idx,
+          variant: g.variants[idx],
+        };
+      }
+    }
+    const first = groupedNewModels[0];
+    if (!first) return null;
+    return {
+      group: first,
+      variantIndex: 0,
+      variant: first.variants[0],
+    };
+  }, [groupedNewModels, newModel]);
+
+  const activeNewEffortVariants =
+    activeNewGroupInfo && activeNewGroupInfo.group.variants.length > 1
+      ? activeNewGroupInfo.group.variants
+      : null;
+
+  const activeNewExplicitEfforts =
+    !activeNewEffortVariants &&
+    activeNewGroupInfo?.variant.efforts &&
+    activeNewGroupInfo.variant.efforts.length > 1
+      ? activeNewGroupInfo.variant.efforts
+      : null;
+
+  const newExplicitEffortIndex = useMemo(() => {
+    if (!activeNewExplicitEfforts) return 0;
+    if (newEffort) {
+      const idx = activeNewExplicitEfforts.findIndex(
+        (lvl) => lvl.toLowerCase() === newEffort.toLowerCase()
+      );
+      if (idx !== -1) return idx;
+    }
+    const medIdx = activeNewExplicitEfforts.findIndex(
+      (lvl) => lvl.toLowerCase() === "medium"
+    );
+    return medIdx !== -1
+      ? medIdx
+      : Math.floor(activeNewExplicitEfforts.length / 2);
+  }, [activeNewExplicitEfforts, newEffort]);
+
+  const contextUsed = activeTab?.usage.contextUsed ?? 0;
+  const contextLimit =
+    activeTab?.usage.contextLimit ??
+    (activeTab ? HARNESS_CONTEXT_LIMITS[activeTab.harness] : 500000);
+  const contextPct =
+    contextLimit > 0 ? Math.min(100, Math.round((contextUsed / contextLimit) * 100)) : 0;
+  const isBusy =
+    activeTab?.status === "running" || activeTab?.status === "compacting";
+
   // Register minimal service worker for installable PWA (requires HTTPS)
   useEffect(() => {
     if (
@@ -127,6 +244,7 @@ export default function MobileApp() {
       // treat as raw token
     }
     saveMobileToken(extracted);
+    setAuthError(null);
     setToken(extracted);
     setTokenInput("");
   };
@@ -138,6 +256,7 @@ export default function MobileApp() {
   };
 
   const handleSend = async () => {
+    if (sendingRef.current || isBusy) return;
     if (!state || !activeTab || !activeProject) {
       setBannerError("Select or create a chat bound to a project first.");
       return;
@@ -145,63 +264,96 @@ export default function MobileApp() {
     const text = composerText.trim();
     if (!text && draftAttachments.length === 0) return;
 
-    const attachmentSuffix = draftAttachments
-      .map((a) => `\n[Attached image: ${a.path}]`)
-      .join("");
-    const fullPrompt = `${text}${attachmentSuffix}`.trim();
-
-    const userMsg: ChatMessage = {
-      id: makeId(),
-      role: "user",
-      content: fullPrompt,
-      createdAt: Date.now(),
-    };
-
-    const nextTabs = state.tabs.map((t) =>
-      t.id === activeTab.id
-        ? {
-            ...t,
-            messages: [...t.messages, userMsg],
-            status: "running" as const,
-            updatedAt: Date.now(),
-          }
-        : t
-    );
-    const nextState: PersistedState = { ...state, tabs: nextTabs };
-    setComposerText("");
-    setDraftAttachments([]);
-    await persistState(nextState);
+    sendingRef.current = true;
+    setSending(true);
+    const prevText = composerText;
+    const prevAttachments = draftAttachments;
 
     try {
-      const res = await mobileApi.startRun(token, {
-        tabId: activeTab.id,
-        harness: activeTab.harness,
-        model: activeTab.model,
-        projectPath: activeProject.path,
-        prompt: fullPrompt,
-        sessionId: activeTab.cliSessionId ?? null,
-        approvalMode: activeTab.approvalMode,
-        allowedTools: activeTab.allowedTools || null,
-        effort: activeTab.effort ?? null,
-      });
-      activeRunIdByTab.current.set(activeTab.id, res.runId);
-    } catch (err) {
-      activeRunIdByTab.current.delete(activeTab.id);
-      const errMsg = err instanceof Error ? err.message : String(err);
-      setBannerError(errMsg);
-      const recoveredState: PersistedState = {
-        ...nextState,
-        tabs: nextState.tabs.map((t) =>
-          t.id === activeTab.id
-            ? {
-                ...t,
-                status: "error" as const,
-                updatedAt: Date.now(),
-              }
-            : t
-        ),
+      const attachmentSuffix = prevAttachments
+        .map((a) => `\n[Attached image: ${a.path}]`)
+        .join("");
+      const fullPrompt = `${text}${attachmentSuffix}`.trim();
+
+      const userMsg: ChatMessage = {
+        id: makeId(),
+        role: "user",
+        content: fullPrompt,
+        createdAt: Date.now(),
       };
-      await persistState(recoveredState);
+
+      const isFirstMessage = activeTab.messages.length === 0 && !activeTab.titleLocked;
+      const titleSeed = text || prevAttachments[0]?.name || "Attachment";
+      const autoTitle =
+        titleSeed.length > 26 ? `${titleSeed.slice(0, 26)}…` : titleSeed;
+
+      const nextTabs = state.tabs.map((t) =>
+        t.id === activeTab.id
+          ? {
+              ...t,
+              title: isFirstMessage ? autoTitle : t.title,
+              messages: [...t.messages, userMsg],
+              status: "running" as const,
+              updatedAt: Date.now(),
+            }
+          : t
+      );
+      const nextState: PersistedState = { ...state, tabs: nextTabs };
+      setComposerText("");
+      setDraftAttachments([]);
+      const saved = await persistState(nextState);
+      if (!saved) {
+        setComposerText(prevText);
+        setDraftAttachments(prevAttachments);
+        return;
+      }
+
+      prepareForNewRun(activeTab.id);
+
+      try {
+        const res = await mobileApi.startRun(token, {
+          tabId: activeTab.id,
+          harness: activeTab.harness,
+          model: activeTab.model,
+          projectPath: activeProject.path,
+          prompt: fullPrompt,
+          sessionId: activeTab.cliSessionId ?? null,
+          approvalMode: activeTab.approvalMode,
+          allowedTools: activeTab.allowedTools || null,
+          effort: activeTab.effort ?? null,
+        });
+        activeRunIdByTab.current.set(activeTab.id, res.runId);
+      } catch (err) {
+        activeRunIdByTab.current.delete(activeTab.id);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        setBannerError(errMsg);
+        const current = stateRef.current ?? nextState;
+        const errChatMsg: ChatMessage = {
+          id: makeId(),
+          role: "assistant",
+          content: `Failed to start run: ${errMsg}`,
+          isError: true,
+          createdAt: Date.now(),
+          completedAt: Date.now(),
+        };
+        const recoveredState: PersistedState = {
+          ...current,
+          tabs: current.tabs.map((t) =>
+            t.id === activeTab.id
+              ? {
+                  ...t,
+                  status: "error" as const,
+                  messages: [...t.messages, errChatMsg],
+                  updatedAt: Date.now(),
+                }
+              : t
+          ),
+        };
+        await persistState(recoveredState);
+      }
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
     }
   };
 
@@ -209,17 +361,20 @@ export default function MobileApp() {
     if (!activeTab) return;
     try {
       await mobileApi.cancelRun(token, activeTab.id);
+      markTabCancelled(activeTab.id);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleCompact = async () => {
-    if (!state || !activeTab || !activeProject) return;
+    if (!state || !activeTab || !activeProject || isBusy) return;
     const nextTabs = state.tabs.map((t) =>
       t.id === activeTab.id ? { ...t, status: "compacting" as const } : t
     );
-    await persistState({ ...state, tabs: nextTabs });
+    const saved = await persistState({ ...state, tabs: nextTabs });
+    if (!saved) return;
+    prepareForNewRun(activeTab.id);
     try {
       const res = await mobileApi.startCompact(token, {
         tabId: activeTab.id,
@@ -230,7 +385,19 @@ export default function MobileApp() {
       });
       activeRunIdByTab.current.set(activeTab.id, res.runId);
     } catch (err) {
+      activeRunIdByTab.current.delete(activeTab.id);
       setBannerError(err instanceof Error ? err.message : String(err));
+      const current = stateRef.current;
+      if (current) {
+        await persistState({
+          ...current,
+          tabs: current.tabs.map((t) =>
+            t.id === activeTab.id && t.status === "compacting"
+              ? { ...t, status: "idle" as const, updatedAt: Date.now() }
+              : t
+          ),
+        });
+      }
     }
   };
 
@@ -314,30 +481,56 @@ export default function MobileApp() {
     }
   };
 
+  const handlePermissionRef = useRef(handlePermission);
+  handlePermissionRef.current = handlePermission;
+  const stableOnPermission = useCallback(
+    (
+      requestId: string,
+      decision: "allow" | "always_allow" | "deny",
+      input: Record<string, unknown>,
+      toolName?: string
+    ) => {
+      void handlePermissionRef.current(requestId, decision, input, toolName);
+    },
+    []
+  );
+
   const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    setUploadingAttachment(true);
     try {
       const reader = new FileReader();
       reader.onload = async () => {
-        const result = String(reader.result ?? "");
-        const base64 = result.includes(",") ? result.split(",")[1] : result;
-        const uploaded = await mobileApi.uploadAttachment(token, file.name, base64);
-        setDraftAttachments((prev) => [
-          ...prev,
-          {
-            id: makeId(),
-            name: file.name,
-            path: uploaded.path,
-            mimeType: file.type || "image/png",
-            size: file.size,
-          },
-        ]);
+        try {
+          const result = String(reader.result ?? "");
+          const base64 = result.includes(",") ? result.split(",")[1] : result;
+          const uploaded = await mobileApi.uploadAttachment(token, file.name, base64);
+          setDraftAttachments((prev) => [
+            ...prev,
+            {
+              id: makeId(),
+              name: file.name,
+              path: uploaded.path,
+              mimeType: file.type || "image/png",
+              size: file.size,
+            },
+          ]);
+        } catch (err) {
+          setBannerError(err instanceof Error ? err.message : String(err));
+        } finally {
+          setUploadingAttachment(false);
+        }
+      };
+      reader.onerror = () => {
+        setBannerError("Failed to read selected file.");
+        setUploadingAttachment(false);
       };
       reader.readAsDataURL(file);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
+      setUploadingAttachment(false);
     }
   };
 
@@ -345,6 +538,7 @@ export default function MobileApp() {
     setProjectSearch("");
     setShowCustomPath(false);
     setSheet("new");
+    const reqSeq = ++modelsReqSeqRef.current;
     try {
       const [discovered, models] = await Promise.all([
         mobileApi.discoverProjects(token),
@@ -359,6 +553,7 @@ export default function MobileApp() {
             ""
         );
       }
+      if (reqSeq !== modelsReqSeqRef.current) return;
       setModelOptions(models);
       if (models.length > 0 && !newModel) {
         const grouped = groupModels(models);
@@ -381,8 +576,10 @@ export default function MobileApp() {
 
   const handleNewHarnessChange = async (h: HarnessKind) => {
     setNewHarness(h);
+    const reqSeq = ++modelsReqSeqRef.current;
     try {
       const models = await mobileApi.getModels(token, h);
+      if (reqSeq !== modelsReqSeqRef.current) return;
       setModelOptions(models);
       const grouped = groupModels(models);
       const first = grouped[0];
@@ -400,6 +597,7 @@ export default function MobileApp() {
         setNewEffort("");
       }
     } catch {
+      if (reqSeq !== modelsReqSeqRef.current) return;
       setModelOptions([]);
       setNewModel(HARNESS_META[h].models[0] ?? "");
       setNewEffort("");
@@ -414,13 +612,26 @@ export default function MobileApp() {
     );
     let projects = state.projects;
     if (!project) {
-      project = {
-        id: makeId(),
-        name: basename(normPath),
-        path: normPath,
-        lastUsedAt: Date.now(),
-      };
-      projects = [project, ...projects];
+      let resolvedPath = normPath;
+      try {
+        const ensured = await mobileApi.ensureProject(token, normPath);
+        if (ensured.path) resolvedPath = ensured.path;
+      } catch (err) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+        return;
+      }
+      project = projects.find(
+        (p) => p.path.toLowerCase() === resolvedPath.toLowerCase()
+      );
+      if (!project) {
+        project = {
+          id: makeId(),
+          name: basename(resolvedPath),
+          path: resolvedPath,
+          lastUsedAt: Date.now(),
+        };
+        projects = [project, ...projects];
+      }
     }
     saveLastApprovalMode(newApprovalMode);
     const tab = createNewTab({
@@ -584,6 +795,34 @@ export default function MobileApp() {
     }
   };
 
+  const handleCloseTab = async (tabId: string) => {
+    if (!state) return;
+    const target = state.tabs.find((t) => t.id === tabId);
+    if (target && (target.status === "running" || target.status === "compacting")) {
+      await mobileApi.cancelRun(token, tabId).catch(() => {});
+      markTabCancelled(tabId);
+    }
+    const latest = stateRef.current ?? state;
+    const remaining = latest.tabs.filter((t) => t.id !== tabId);
+    const nextActiveId =
+      latest.activeTabId === tabId
+        ? remaining[0]?.id ?? null
+        : latest.activeTabId;
+    await persistState(
+      { ...latest, tabs: remaining, activeTabId: nextActiveId },
+      { closeTabId: tabId, preferLocalActive: true }
+    );
+  };
+
+  const handleStopTab = async (tabId: string) => {
+    try {
+      await mobileApi.cancelRun(token, tabId);
+      markTabCancelled(tabId);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   // Pairing screen
   if (!token) {
     return (
@@ -612,135 +851,6 @@ export default function MobileApp() {
     );
   }
 
-  const handleCloseTab = async (tabId: string) => {
-    if (!state) return;
-    const remaining = state.tabs.filter((t) => t.id !== tabId);
-    const nextActiveId =
-      state.activeTabId === tabId
-        ? remaining[0]?.id ?? null
-        : state.activeTabId;
-    await persistState(
-      { ...state, tabs: remaining, activeTabId: nextActiveId },
-      { closeTabId: tabId, preferLocalActive: true }
-    );
-  };
-
-  const handleStopTab = async (tabId: string) => {
-    try {
-      await mobileApi.cancelRun(token, tabId);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const runningCount = useMemo(
-    () =>
-      (state?.tabs ?? []).filter(
-        (t) => t.status === "running" || t.status === "compacting"
-      ).length,
-    [state?.tabs]
-  );
-
-  const pendingPermCount = (tab: TabSession): number =>
-    tab.messages.reduce(
-      (sum, m) =>
-        sum + (m.permissionRequests?.filter((p) => p.status === "pending").length ?? 0),
-      0
-    );
-
-  const allProjectChoices = useMemo(() => {
-    const saved = (state?.projects ?? []).map((p) => ({
-      name: p.name,
-      path: p.path,
-      saved: true,
-    }));
-    const savedLower = new Set(saved.map((p) => p.path.toLowerCase()));
-    const disc = discoveredProjects
-      .filter((dp) => !savedLower.has(dp.path.toLowerCase()))
-      .map((dp) => ({
-        name: dp.name,
-        path: dp.path,
-        saved: false,
-      }));
-    const combined = [...saved, ...disc];
-    const q = projectSearch.trim().toLowerCase();
-    if (!q) return combined;
-    return combined.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)
-    );
-  }, [state?.projects, discoveredProjects, projectSearch]);
-
-  const effectiveNewModels = useMemo<ModelOption[]>(() => {
-    if (modelOptions.length > 0) return modelOptions;
-    return HARNESS_META[newHarness].models.map((id) => ({
-      id,
-      label: id,
-    }));
-  }, [modelOptions, newHarness]);
-
-  const groupedNewModels = useMemo(
-    () => groupModels(effectiveNewModels),
-    [effectiveNewModels]
-  );
-
-  const activeNewGroupInfo = useMemo(() => {
-    for (const g of groupedNewModels) {
-      const idx = g.variants.findIndex((v) => v.id === newModel);
-      if (idx !== -1) {
-        return {
-          group: g,
-          variantIndex: idx,
-          variant: g.variants[idx],
-        };
-      }
-    }
-    const first = groupedNewModels[0];
-    if (!first) return null;
-    return {
-      group: first,
-      variantIndex: 0,
-      variant: first.variants[0],
-    };
-  }, [groupedNewModels, newModel]);
-
-  const activeNewEffortVariants =
-    activeNewGroupInfo && activeNewGroupInfo.group.variants.length > 1
-      ? activeNewGroupInfo.group.variants
-      : null;
-
-  const activeNewExplicitEfforts =
-    !activeNewEffortVariants &&
-    activeNewGroupInfo?.variant.efforts &&
-    activeNewGroupInfo.variant.efforts.length > 1
-      ? activeNewGroupInfo.variant.efforts
-      : null;
-
-  const newExplicitEffortIndex = useMemo(() => {
-    if (!activeNewExplicitEfforts) return 0;
-    if (newEffort) {
-      const idx = activeNewExplicitEfforts.findIndex(
-        (lvl) => lvl.toLowerCase() === newEffort.toLowerCase()
-      );
-      if (idx !== -1) return idx;
-    }
-    const medIdx = activeNewExplicitEfforts.findIndex(
-      (lvl) => lvl.toLowerCase() === "medium"
-    );
-    return medIdx !== -1
-      ? medIdx
-      : Math.floor(activeNewExplicitEfforts.length / 2);
-  }, [activeNewExplicitEfforts, newEffort]);
-
-  const contextUsed = activeTab?.usage.contextUsed ?? 0;
-  const contextLimit =
-    activeTab?.usage.contextLimit ??
-    (activeTab ? HARNESS_CONTEXT_LIMITS[activeTab.harness] : 500000);
-  const contextPct =
-    contextLimit > 0 ? Math.min(100, Math.round((contextUsed / contextLimit) * 100)) : 0;
-  const isBusy =
-    activeTab?.status === "running" || activeTab?.status === "compacting";
-
   return (
     <div className="m-root">
       <header className="m-header">
@@ -759,6 +869,16 @@ export default function MobileApp() {
           </span>
         </button>
         <div className="m-header-actions">
+          {!connected && (
+            <button
+              type="button"
+              className="m-reconnect-pill"
+              onClick={() => void forceReconnect()}
+              title="Tap to reconnect"
+            >
+              Offline · Retry
+            </button>
+          )}
           <button className="m-icon-btn" onClick={() => setSheet("agents")} title="Agents">
             Agents
           </button>
@@ -804,7 +924,7 @@ export default function MobileApp() {
         activeTab={activeTab}
         activeProject={activeProject}
         token={token}
-        onPermission={handlePermission}
+        onPermission={stableOnPermission}
         onOpenLightbox={setLightboxUrl}
       />
 
@@ -812,6 +932,8 @@ export default function MobileApp() {
         activeTab={activeTab}
         activeProject={activeProject}
         isBusy={isBusy}
+        sending={sending}
+        uploadingAttachment={uploadingAttachment}
         composerText={composerText}
         draftAttachments={draftAttachments}
         onComposerTextChange={setComposerText}
@@ -915,6 +1037,17 @@ export default function MobileApp() {
                 onClick={() => void openNewChatSheet()}
               >
                 + New Chat
+              </button>
+              <button
+                type="button"
+                className="m-btn"
+                onClick={() => {
+                  clearMobileToken();
+                  setToken("");
+                  setSheet("none");
+                }}
+              >
+                Unpair Device
               </button>
             </div>
           </div>

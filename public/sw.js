@@ -16,5 +16,14 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") {
     return;
   }
-  event.respondWith(fetch(event.request));
+  event.respondWith(
+    fetch(event.request).catch(
+      () =>
+        new Response("Offline", {
+          status: 503,
+          statusText: "Service Unavailable",
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        })
+    )
+  );
 });

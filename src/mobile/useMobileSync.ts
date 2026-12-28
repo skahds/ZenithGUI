@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import type { ChatMessage, NormalizedEvent, PersistedState } from "../types";
 import { applyPaletteToDocument } from "../themes";
 import { makeId } from "../store";
+import {
+  appendMessageBlockRef,
+  appendMessageDelta,
+} from "../hooks/useStreamingDeltas";
 import { mergeAuthoritativeState } from "../utils/stateMerge";
 import {
   clearMobileToken,
@@ -15,6 +19,18 @@ interface UseMobileSyncOptions {
   setToken: (token: string) => void;
   setAuthError: (err: string | null) => void;
   setBannerError: (err: string | null) => void;
+}
+
+type PendingDeltaSegment = {
+  kind: "text" | "thinking";
+  text: string;
+};
+
+function parseRunSeq(runId: string): number {
+  const idx = runId.lastIndexOf("-");
+  if (idx === -1) return 0;
+  const parsed = Number(runId.slice(idx + 1));
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 export function useMobileSync({
@@ -31,7 +47,114 @@ export function useMobileSync({
 
   const activeRunIdByTab = useRef<Map<string, string>>(new Map());
   const assistantMsgIdByTab = useRef<Map<string, string>>(new Map());
+  const recentlyFinishedAtByTabRef = useRef<Map<string, number>>(new Map());
+  const pendingDeltasRef = useRef<Map<string, PendingDeltaSegment[]>>(new Map());
+  const flushRafRef = useRef<number | null>(null);
   const catchUpTimerRef = useRef<number | null>(null);
+  const syncSeqRef = useRef(0);
+  const reconnectRef = useRef<(() => void) | null>(null);
+
+  const handleUnauthorized = () => {
+    clearMobileToken();
+    setToken("");
+    setAuthError("Pairing token expired or changed. Please re-pair.");
+  };
+
+  const ensureAssistantMsg = (
+    tabId: string,
+    messages: ChatMessage[]
+  ): { msg: ChatMessage; idx: number } => {
+    const trackedId = assistantMsgIdByTab.current.get(tabId);
+    if (trackedId) {
+      const idx = messages.findIndex((m) => m.id === trackedId);
+      if (idx !== -1) {
+        const cloned = { ...messages[idx] };
+        messages[idx] = cloned;
+        return { msg: cloned, idx };
+      }
+    }
+    const lastIdx = messages.length - 1;
+    const last = messages[lastIdx];
+    if (last && last.role === "assistant" && last.isStreaming) {
+      const cloned = { ...last };
+      messages[lastIdx] = cloned;
+      assistantMsgIdByTab.current.set(tabId, cloned.id);
+      return { msg: cloned, idx: lastIdx };
+    }
+    const fresh: ChatMessage = {
+      id: makeId(),
+      role: "assistant",
+      content: "",
+      createdAt: Date.now(),
+      isStreaming: true,
+    };
+    assistantMsgIdByTab.current.set(tabId, fresh.id);
+    messages.push(fresh);
+    return { msg: fresh, idx: messages.length - 1 };
+  };
+
+  const flushPendingDeltas = () => {
+    if (flushRafRef.current !== null) {
+      window.cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
+    const pending = pendingDeltasRef.current;
+    if (pending.size === 0) return;
+    const snapshot = new Map(pending);
+    pending.clear();
+
+    setState((prev) => {
+      if (!prev) return prev;
+      const now = Date.now();
+      let changed = false;
+      const tabs = prev.tabs.map((tab) => {
+        const segments = snapshot.get(tab.id);
+        if (!segments || segments.length === 0) return tab;
+        changed = true;
+        const messages = [...tab.messages];
+        const { msg, idx } = ensureAssistantMsg(tab.id, messages);
+        let next = msg;
+        for (const seg of segments) {
+          next = appendMessageDelta(next, seg.kind, seg.text);
+        }
+        messages[idx] = next;
+        return {
+          ...tab,
+          messages,
+          updatedAt: now,
+        };
+      });
+      if (!changed) return prev;
+      const nextState = { ...prev, tabs };
+      stateRef.current = nextState;
+      return nextState;
+    });
+  };
+
+  const queueDelta = (
+    tabId: string,
+    kind: "text" | "thinking",
+    chunk: string
+  ) => {
+    if (!chunk) return;
+    const map = pendingDeltasRef.current;
+    const segments = map.get(tabId);
+    if (segments) {
+      const last = segments[segments.length - 1];
+      if (last && last.kind === kind) {
+        last.text += chunk;
+      } else {
+        segments.push({ kind, text: chunk });
+      }
+    } else {
+      map.set(tabId, [{ kind, text: chunk }]);
+    }
+    if (flushRafRef.current === null) {
+      flushRafRef.current = window.requestAnimationFrame(() => {
+        flushPendingDeltas();
+      });
+    }
+  };
 
   const mergeWithRunTracking = (
     prev: PersistedState | null,
@@ -41,24 +164,41 @@ export function useMobileSync({
     mergeAuthoritativeState(prev, incoming, {
       ...opts,
       isStreamingLocally: (tabId) => activeRunIdByTab.current.has(tabId),
+      wasRecentlyFinishedLocally: (tabId) => {
+        const ts = recentlyFinishedAtByTabRef.current.get(tabId);
+        return ts !== undefined && Date.now() - ts < 4000;
+      },
       onRunFinished: (tabId) => {
+        pendingDeltasRef.current.delete(tabId);
         activeRunIdByTab.current.delete(tabId);
         assistantMsgIdByTab.current.delete(tabId);
       },
     });
 
   const applyAuthoritativeState = (incoming: PersistedState) => {
-    setState((prev) => mergeWithRunTracking(prev, incoming));
+    flushPendingDeltas();
+    setState((prev) => {
+      const nextState = mergeWithRunTracking(prev, incoming);
+      stateRef.current = nextState;
+      return nextState;
+    });
   };
 
   const syncFromDesktop = () => {
     if (!token) return;
+    const seq = ++syncSeqRef.current;
     void mobileApi
       .getState(token)
       .then((loaded) => {
+        if (seq !== syncSeqRef.current) return;
         if (loaded) applyAuthoritativeState(loaded);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (seq !== syncSeqRef.current) return;
+        if (err instanceof UnauthorizedError) {
+          handleUnauthorized();
+        }
+      });
   };
 
   const scheduleCatchUp = (delayMs = 600) => {
@@ -71,10 +211,79 @@ export function useMobileSync({
     }, delayMs);
   };
 
-  // Helper to apply incoming CLI events to the tab state
-  const applyCliEvent = (tabId: string, event: NormalizedEvent) => {
+  const prepareForNewRun = (tabId: string) => {
+    pendingDeltasRef.current.delete(tabId);
+    activeRunIdByTab.current.delete(tabId);
+    assistantMsgIdByTab.current.delete(tabId);
+    recentlyFinishedAtByTabRef.current.delete(tabId);
+  };
+
+  const markTabCancelled = (tabId: string) => {
+    pendingDeltasRef.current.delete(tabId);
+    activeRunIdByTab.current.delete(tabId);
+    assistantMsgIdByTab.current.delete(tabId);
+    recentlyFinishedAtByTabRef.current.set(tabId, Date.now());
     setState((prev) => {
       if (!prev) return prev;
+      const now = Date.now();
+      const nextState: PersistedState = {
+        ...prev,
+        tabs: prev.tabs.map((tab) => {
+          if (tab.id !== tabId) return tab;
+          const messages = tab.messages.map((m) => {
+            const hasRunningTool = m.toolCalls?.some(
+              (tc) => tc.status === "running"
+            );
+            if (!m.isStreaming && !hasRunningTool) return m;
+            return {
+              ...m,
+              ...(m.isStreaming
+                ? { isStreaming: false, completedAt: m.completedAt ?? now }
+                : {}),
+              ...(hasRunningTool
+                ? {
+                    toolCalls: m.toolCalls?.map((tc) =>
+                      tc.status === "running"
+                        ? {
+                            ...tc,
+                            status: "done" as const,
+                            output: tc.output ?? "(cancelled)",
+                          }
+                        : tc
+                    ),
+                  }
+                : {}),
+            };
+          });
+          return {
+            ...tab,
+            messages,
+            status: "idle" as const,
+            updatedAt: now,
+          };
+        }),
+      };
+      stateRef.current = nextState;
+      return nextState;
+    });
+  };
+
+  // Helper to apply incoming CLI events to the tab state
+  const applyCliEvent = (tabId: string, event: NormalizedEvent) => {
+    if (event.type === "message_delta") {
+      queueDelta(tabId, "text", event.text);
+      return;
+    }
+    if (event.type === "thinking_delta") {
+      queueDelta(tabId, "thinking", event.text);
+      return;
+    }
+
+    flushPendingDeltas();
+
+    setState((prev) => {
+      if (!prev) return prev;
+      const now = Date.now();
       const tabs = prev.tabs.map((tab) => {
         if (tab.id !== tabId) return tab;
         const messages = [...tab.messages];
@@ -82,95 +291,91 @@ export function useMobileSync({
         let status = tab.status;
         let cliSessionId = tab.cliSessionId;
 
-        const ensureAssistantMsg = (): ChatMessage => {
-          const trackedId = assistantMsgIdByTab.current.get(tabId);
-          if (trackedId) {
-            const idx = messages.findIndex((m) => m.id === trackedId);
-            if (idx !== -1) {
-              const cloned = { ...messages[idx] };
-              messages[idx] = cloned;
-              return cloned;
-            }
-          }
-          const last = messages[messages.length - 1];
-          if (last && last.role === "assistant" && last.isStreaming) {
-            const cloned = { ...last };
-            messages[messages.length - 1] = cloned;
-            assistantMsgIdByTab.current.set(tabId, cloned.id);
-            return cloned;
-          }
-          const fresh: ChatMessage = {
-            id: makeId(),
-            role: "assistant",
-            content: "",
-            createdAt: Date.now(),
-            isStreaming: true,
-          };
-          assistantMsgIdByTab.current.set(tabId, fresh.id);
-          messages.push(fresh);
-          return fresh;
-        };
-
         switch (event.type) {
           case "init":
             cliSessionId = event.sessionId;
             status = tab.status === "compacting" ? "compacting" : "running";
             break;
-          case "message_delta": {
-            const m = ensureAssistantMsg();
-            m.content += event.text;
-            break;
-          }
-          case "thinking_delta": {
-            const m = ensureAssistantMsg();
-            m.thinking = (m.thinking ?? "") + event.text;
-            break;
-          }
           case "message_done": {
-            const m = ensureAssistantMsg();
-            if (event.text) m.content = event.text;
-            m.isStreaming = false;
+            const { msg, idx } = ensureAssistantMsg(tabId, messages);
+            const hasTextBlock = Boolean(
+              msg.blocks?.some((b) => b.type === "text" && b.text.length > 0)
+            );
+            const next: ChatMessage =
+              hasTextBlock || !event.text
+                ? { ...msg, content: msg.content || event.text }
+                : appendMessageDelta(msg, "text", event.text);
+            next.isStreaming = false;
+            next.completedAt = msg.completedAt ?? now;
+            messages[idx] = next;
             break;
           }
           case "tool_use": {
-            const m = ensureAssistantMsg();
-            const list = [...(m.toolCalls ?? [])];
-            list.push({
-              id: event.id,
-              name: event.name,
-              input: event.input,
-              status: "running",
-            });
-            m.toolCalls = list;
-            break;
-          }
-          case "tool_result": {
-            const m = ensureAssistantMsg();
-            m.toolCalls = (m.toolCalls ?? []).map((tc) =>
-              tc.id === event.id
-                ? {
-                    ...tc,
-                    output: event.output,
-                    status: event.isError ? "error" : "done",
-                    isError: event.isError,
-                  }
-                : tc
+            const { msg, idx } = ensureAssistantMsg(tabId, messages);
+            messages[idx] = appendMessageBlockRef(
+              {
+                ...msg,
+                toolCalls: [
+                  ...(msg.toolCalls ?? []),
+                  {
+                    id: event.id,
+                    name: event.name,
+                    input: event.input,
+                    status: "running",
+                  },
+                ],
+              },
+              { type: "tool_use", id: event.id }
             );
             break;
           }
-          case "permission_request": {
-            const m = ensureAssistantMsg();
-            const perms = [...(m.permissionRequests ?? [])];
-            if (!perms.some((p) => p.requestId === event.requestId)) {
-              perms.push({
-                requestId: event.requestId,
-                toolName: event.toolName,
-                input: event.input,
-                reason: event.reason,
-                status: "pending",
-              });
+          case "tool_result": {
+            let targetIdx = -1;
+            for (let i = messages.length - 1; i >= 0; i--) {
+              if (messages[i].toolCalls?.some((tc) => tc.id === event.id)) {
+                targetIdx = i;
+                break;
+              }
             }
-            m.permissionRequests = perms;
+            if (targetIdx !== -1) {
+              const target = messages[targetIdx];
+              messages[targetIdx] = {
+                ...target,
+                toolCalls: (target.toolCalls ?? []).map((tc) =>
+                  tc.id === event.id
+                    ? {
+                        ...tc,
+                        output: event.output,
+                        status: event.isError ? "error" : "done",
+                        isError: event.isError,
+                      }
+                    : tc
+                ),
+              };
+            }
+            break;
+          }
+          case "permission_request": {
+            const { msg, idx } = ensureAssistantMsg(tabId, messages);
+            const existing = msg.permissionRequests ?? [];
+            if (!existing.some((p) => p.requestId === event.requestId)) {
+              messages[idx] = appendMessageBlockRef(
+                {
+                  ...msg,
+                  permissionRequests: [
+                    ...existing,
+                    {
+                      requestId: event.requestId,
+                      toolName: event.toolName,
+                      input: event.input,
+                      reason: event.reason,
+                      status: "pending",
+                    },
+                  ],
+                },
+                { type: "permission_request", requestId: event.requestId }
+              );
+            }
             break;
           }
           case "usage": {
@@ -195,11 +400,21 @@ export function useMobileSync({
             break;
           }
           case "error": {
+            for (let i = 0; i < messages.length; i++) {
+              const m = messages[i];
+              if (m.role === "assistant" && m.isStreaming) {
+                messages[i] = {
+                  ...m,
+                  isStreaming: false,
+                  completedAt: m.completedAt ?? now,
+                };
+              }
+            }
             messages.push({
               id: makeId(),
               role: "assistant",
               content: event.message,
-              createdAt: Date.now(),
+              createdAt: now,
               isError: true,
             });
             status = "error";
@@ -209,15 +424,31 @@ export function useMobileSync({
           }
           case "done": {
             const trackedId = assistantMsgIdByTab.current.get(tabId);
-            if (trackedId) {
-              const idx = messages.findIndex((m) => m.id === trackedId);
-              if (idx !== -1 && messages[idx].isStreaming) {
-                messages[idx] = { ...messages[idx], isStreaming: false };
+            for (let i = 0; i < messages.length; i++) {
+              const m = messages[i];
+              const isTrackedOrStreaming =
+                m.id === trackedId ||
+                (m.role === "assistant" && m.isStreaming);
+              const hasRunningTool = m.toolCalls?.some(
+                (tc) => tc.status === "running"
+              );
+              if (isTrackedOrStreaming || hasRunningTool) {
+                messages[i] = {
+                  ...m,
+                  ...(isTrackedOrStreaming && m.isStreaming
+                    ? { isStreaming: false, completedAt: m.completedAt ?? now }
+                    : {}),
+                  ...(hasRunningTool
+                    ? {
+                        toolCalls: m.toolCalls?.map((tc) =>
+                          tc.status === "running"
+                            ? { ...tc, status: "done" as const }
+                            : tc
+                        ),
+                      }
+                    : {}),
+                };
               }
-            }
-            const last = messages[messages.length - 1];
-            if (last && last.role === "assistant" && last.isStreaming) {
-              messages[messages.length - 1] = { ...last, isStreaming: false };
             }
             if (status !== "error") status = "idle";
             activeRunIdByTab.current.delete(tabId);
@@ -232,23 +463,43 @@ export function useMobileSync({
           usage,
           status,
           cliSessionId,
-          updatedAt: Date.now(),
+          updatedAt: now,
         };
       });
       const nextState = { ...prev, tabs };
       stateRef.current = nextState;
-      if (event.type === "done" || event.type === "error") {
+      if (event.type === "done") {
         // Desktop is authoritative: catch up to its persisted state after the run finishes
+        scheduleCatchUp(350);
+      } else if (event.type === "error") {
         scheduleCatchUp(600);
       }
       return nextState;
     });
   };
 
+  // Cancel any pending RAF on unmount
+  useEffect(() => {
+    return () => {
+      if (flushRafRef.current !== null) {
+        window.cancelAnimationFrame(flushRafRef.current);
+        flushRafRef.current = null;
+      }
+      pendingDeltasRef.current.clear();
+    };
+  }, []);
+
   // Load initial state, theme & subscribe to live SSE stream
   useEffect(() => {
     if (!token) {
+      setConnected(false);
       setLoading(false);
+      setState(null);
+      stateRef.current = null;
+      activeRunIdByTab.current.clear();
+      assistantMsgIdByTab.current.clear();
+      recentlyFinishedAtByTabRef.current.clear();
+      pendingDeltasRef.current.clear();
       return;
     }
 
@@ -265,29 +516,27 @@ export function useMobileSync({
         if (themeRes.palette) {
           applyPaletteToDocument(themeRes.palette);
         }
-        setState(
-          loadedState ?? {
-            version: 1,
-            projects: [],
-            tabs: [],
-            activeTabId: null,
-          }
-        );
+        const initial: PersistedState = loadedState ?? {
+          version: 1,
+          projects: [],
+          tabs: [],
+          activeTabId: null,
+        };
+        setState(initial);
+        stateRef.current = initial;
         setLoading(false);
       })
       .catch((err) => {
         if (cancelled) return;
         if (err instanceof UnauthorizedError) {
-          clearMobileToken();
-          setToken("");
-          setAuthError("Invalid or expired pairing token.");
+          handleUnauthorized();
         } else {
           setBannerError(err instanceof Error ? err.message : String(err));
         }
         setLoading(false);
       });
 
-    const unsub = subscribeMobileEvents(token, {
+    const sub = subscribeMobileEvents(token, {
       onStatusChange: (isConnected) => {
         setConnected(isConnected);
         if (isConnected) {
@@ -297,15 +546,26 @@ export function useMobileSync({
       onCliEvent: ({ tabId, runId, event }) => {
         const knownRun = activeRunIdByTab.current.get(tabId);
         if (knownRun && knownRun !== runId) {
-          if (event.type === "init") {
+          if (
+            event.type === "init" ||
+            parseRunSeq(runId) > parseRunSeq(knownRun)
+          ) {
             // A new run started (e.g., steered on desktop or previous done was missed)
+            flushPendingDeltas();
             activeRunIdByTab.current.set(tabId, runId);
             assistantMsgIdByTab.current.delete(tabId);
+            recentlyFinishedAtByTabRef.current.delete(tabId);
           } else {
             return;
           }
         }
-        activeRunIdByTab.current.set(tabId, runId);
+        if (event.type === "done" || event.type === "error") {
+          activeRunIdByTab.current.delete(tabId);
+          recentlyFinishedAtByTabRef.current.set(tabId, Date.now());
+        } else {
+          activeRunIdByTab.current.set(tabId, runId);
+          recentlyFinishedAtByTabRef.current.delete(tabId);
+        }
         applyCliEvent(tabId, event);
       },
       onStateUpdated: (nextState) => {
@@ -313,9 +573,10 @@ export function useMobileSync({
         applyAuthoritativeState(nextState);
       },
       onPermissionResolved: ({ tabId, requestId, decision, status, toolName }) => {
+        flushPendingDeltas();
         setState((prev) => {
           if (!prev) return prev;
-          return {
+          const nextState: PersistedState = {
             ...prev,
             tabs: prev.tabs.map((tab) => {
               if (tab.id !== tabId) return tab;
@@ -344,12 +605,20 @@ export function useMobileSync({
               return { ...tab, allowedTools: nextAllowedTools, messages };
             }),
           };
+          stateRef.current = nextState;
+          return nextState;
         });
       },
+      onRunCancelled: ({ tabId }) => {
+        flushPendingDeltas();
+        markTabCancelled(tabId);
+      },
+      onUnauthorized: handleUnauthorized,
       onThemeUpdated: (palette) => {
         applyPaletteToDocument(palette);
       },
     });
+    reconnectRef.current = sub.reconnect;
 
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
@@ -360,35 +629,56 @@ export function useMobileSync({
 
     return () => {
       cancelled = true;
+      reconnectRef.current = null;
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (flushRafRef.current !== null) {
+        window.cancelAnimationFrame(flushRafRef.current);
+        flushRafRef.current = null;
+      }
+      pendingDeltasRef.current.clear();
       if (catchUpTimerRef.current !== null) {
         window.clearTimeout(catchUpTimerRef.current);
         catchUpTimerRef.current = null;
       }
-      unsub();
+      sub.unsubscribe();
     };
   }, [token]);
+
+  const forceReconnect = () => {
+    reconnectRef.current?.();
+    syncFromDesktop();
+  };
 
   const persistState = async (
     next: PersistedState,
     opts?: { closeTabId?: string; preferLocalActive?: boolean }
-  ) => {
+  ): Promise<boolean> => {
+    flushPendingDeltas();
     setState(next);
+    stateRef.current = next;
     try {
       const res = await mobileApi.saveState(token, next, {
         closeTabId: opts?.closeTabId,
       });
       if (res?.state) {
         const canonical = res.state;
-        setState((prev) =>
-          mergeWithRunTracking(prev, canonical, {
+        setState((prev) => {
+          const merged = mergeWithRunTracking(prev, canonical, {
             preferLocalActive: opts?.preferLocalActive,
             preferredActiveId: next.activeTabId,
-          })
-        );
+          });
+          stateRef.current = merged;
+          return merged;
+        });
       }
+      return true;
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      if (err instanceof UnauthorizedError) {
+        handleUnauthorized();
+      } else {
+        setBannerError(err instanceof Error ? err.message : String(err));
+      }
+      return false;
     }
   };
 
@@ -400,6 +690,9 @@ export function useMobileSync({
     stateRef,
     activeRunIdByTab,
     syncFromDesktop,
+    forceReconnect,
+    prepareForNewRun,
+    markTabCancelled,
     persistState,
   };
 }

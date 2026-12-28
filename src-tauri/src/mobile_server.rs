@@ -4,7 +4,7 @@ use crate::adapters::{
 use crate::{
     compile_time_repo_root, discover_local_projects_impl, ensure_project_dir, git, history,
     load_app_state, load_app_state_unlocked, next_run_id, save_app_state_unlocked,
-    save_clipboard_attachment, state_file_lock,
+    save_clipboard_attachment, state_file_lock, write_state_file_only_unlocked,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -15,14 +15,17 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 const DEFAULT_PORT: u16 = 4177;
+const SSE_CHANNEL_CAPACITY: usize = 256;
+const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+static NEXT_SSE_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 const IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico", "avif",
 ];
@@ -53,7 +56,19 @@ struct ServerInner {
 #[derive(Clone)]
 pub struct MobileServerManager {
     inner: Arc<Mutex<ServerInner>>,
-    sse_clients: Arc<Mutex<Vec<Sender<String>>>>,
+    sse_clients: Arc<Mutex<Vec<(u64, SyncSender<String>)>>>,
+}
+
+struct SseClientGuard {
+    id: u64,
+    clients: Arc<Mutex<Vec<(u64, SyncSender<String>)>>>,
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        clients.retain(|(cid, _)| *cid != self.id);
+    }
 }
 
 impl Default for MobileServerManager {
@@ -253,19 +268,88 @@ impl MobileServerManager {
             .clone()
     }
 
-    pub fn set_live_state(&self, state: Option<Value>) {
+    pub fn set_live_state(&self, state: Option<Value>, broadcast: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.live_state = state.clone();
         drop(inner);
-        if let Some(ref val) = state {
-            let has_clients = !self
-                .sse_clients
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty();
-            if has_clients {
-                let mobile_val = state_for_mobile(val);
-                self.broadcast_event("state-updated", &mobile_val);
+        if broadcast {
+            if let Some(ref val) = state {
+                let has_clients = !self
+                    .sse_clients
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if has_clients {
+                    let mobile_val = state_for_mobile(val);
+                    self.broadcast_event("state-updated", &mobile_val);
+                }
+            }
+        }
+    }
+
+    pub fn patch_live_state_permission(
+        &self,
+        tab_id: &str,
+        request_id: &str,
+        decision: &str,
+        mapped_status: &str,
+        tool_name: Option<&str>,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut state_val) = inner.live_state {
+            patch_state_value_permission(
+                state_val,
+                tab_id,
+                request_id,
+                decision,
+                mapped_status,
+                tool_name,
+            );
+        }
+    }
+
+    pub fn patch_live_state_cancelled(&self, tab_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut state_val) = inner.live_state else {
+            return;
+        };
+        if let Some(tabs) = state_val.get_mut("tabs").and_then(|t| t.as_array_mut()) {
+            for t in tabs {
+                if tab_id_of(t) == Some(tab_id) {
+                    if let Some(obj) = t.as_object_mut() {
+                        obj.insert("status".to_string(), json!("idle"));
+                    }
+                    if let Some(messages) = t.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                        for msg in messages {
+                            if msg.get("isStreaming").and_then(|v| v.as_bool()) == Some(true) {
+                                if let Some(mobj) = msg.as_object_mut() {
+                                    mobj.insert("isStreaming".to_string(), json!(false));
+                                }
+                            }
+                            if let Some(tool_calls) =
+                                msg.get_mut("toolCalls").and_then(|tc| tc.as_array_mut())
+                            {
+                                for tc in tool_calls {
+                                    if tc.get("status").and_then(|s| s.as_str()) == Some("running")
+                                    {
+                                        if let Some(tcobj) = tc.as_object_mut() {
+                                            tcobj.insert("status".to_string(), json!("done"));
+                                            let missing_output = tcobj
+                                                .get("output")
+                                                .map_or(true, Value::is_null);
+                                            if missing_output {
+                                                tcobj.insert(
+                                                    "output".to_string(),
+                                                    json!("(cancelled)"),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -297,7 +381,10 @@ impl MobileServerManager {
         };
         let frame = format!("event: {}\ndata: {}\n\n", event_name, json_str);
         let mut clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
-        clients.retain(|tx| tx.send(frame.clone()).is_ok());
+        clients.retain(|(_, tx)| match tx.try_send(frame.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        });
     }
 
     pub fn start(&self, app: AppHandle, port: Option<u16>) -> Result<MobileServerStatus, String> {
@@ -482,6 +569,8 @@ fn write_error(stream: &mut TcpStream, status: &str, message: &str) {
 }
 
 fn handle_sse(mut stream: TcpStream, manager: MobileServerManager) {
+    let _ = stream.set_write_timeout(Some(SSE_WRITE_TIMEOUT));
+
     let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\nX-Accel-Buffering: no\r\n\r\n";
     if stream.write_all(header.as_bytes()).is_err() {
         return;
@@ -489,11 +578,16 @@ fn handle_sse(mut stream: TcpStream, manager: MobileServerManager) {
     let _ = stream.write_all(b": connected\n\n");
     let _ = stream.flush();
 
-    let (tx, rx) = mpsc::channel::<String>();
+    let client_id = NEXT_SSE_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::sync_channel::<String>(SSE_CHANNEL_CAPACITY);
     {
         let mut clients = manager.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
-        clients.push(tx);
+        clients.push((client_id, tx));
     }
+    let _guard = SseClientGuard {
+        id: client_id,
+        clients: Arc::clone(&manager.sse_clients),
+    };
 
     loop {
         match rx.recv_timeout(Duration::from_secs(15)) {
@@ -826,12 +920,158 @@ fn append_allowed_tool(tab: &mut Value, tool_name: &str) -> bool {
     false
 }
 
+fn patch_state_value_permission(
+    state_val: &mut Value,
+    tab_id: &str,
+    request_id: &str,
+    decision: &str,
+    mapped_status: &str,
+    tool_name: Option<&str>,
+) -> bool {
+    let mut resolved = HashMap::new();
+    resolved.insert(request_id.to_string(), mapped_status.to_string());
+    let mut changed = false;
+    if let Some(tabs) = state_val.get_mut("tabs").and_then(|t| t.as_array_mut()) {
+        for t in tabs {
+            if tab_id_of(t) == Some(tab_id) {
+                if apply_resolved_permissions(t, &resolved) {
+                    changed = true;
+                }
+                if decision == "always_allow" {
+                    let fallback_tool = if tool_name.is_none() {
+                        t.get("messages")
+                            .and_then(|m| m.as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|m| {
+                                m.get("permissionRequests").and_then(|p| p.as_array())
+                            })
+                            .flatten()
+                            .find(|p| {
+                                p.get("requestId").and_then(|id| id.as_str()) == Some(request_id)
+                            })
+                            .and_then(|p| p.get("toolName").and_then(|n| n.as_str()))
+                            .map(str::to_string)
+                    } else {
+                        None
+                    };
+                    if let Some(tn) = tool_name.or(fallback_tool.as_deref()) {
+                        if append_allowed_tool(t, tn) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn merge_mobile_metadata(merged: &mut Value, incoming: &Value) {
+    if let Some(obj) = merged.as_object_mut() {
+        if let Some(mode) = incoming.get("approvalMode") {
+            obj.insert("approvalMode".to_string(), mode.clone());
+        }
+        if let Some(model) = incoming
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("model".to_string(), json!(model));
+        }
+        if let Some(effort) = incoming.get("effort") {
+            obj.insert("effort".to_string(), effort.clone());
+        }
+    }
+    if let Some(tools) = incoming.get("allowedTools").and_then(|v| v.as_str()) {
+        for part in tools.split([',', '\n']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                append_allowed_tool(merged, trimmed);
+            }
+        }
+    }
+}
+
+fn context_used_of(tab: &Value) -> u64 {
+    tab.get("usage")
+        .and_then(|u| u.get("contextUsed"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().map(|f| f as u64))
+        })
+        .unwrap_or(0)
+}
+
 fn merge_tab_desktop_priority(current: &Value, incoming: &Value) -> Value {
     let cur_msgs = msg_count_of(current);
     let inc_msgs = msg_count_of(incoming);
     let cur_ts = updated_at_of(current);
     let inc_ts = updated_at_of(incoming);
     let cur_running = is_tab_active_run(current);
+
+    // Prevent stale mobile state from wiping desktop's assistant reply when mobile
+    // appended a new user message before receiving desktop's reply.
+    if cur_msgs > 0 && inc_msgs > 0 {
+        if let (Some(cur_arr), Some(inc_arr)) = (
+            current.get("messages").and_then(|v| v.as_array()),
+            incoming.get("messages").and_then(|v| v.as_array()),
+        ) {
+            let cur_ids: std::collections::HashSet<&str> = cur_arr
+                .iter()
+                .filter_map(|m| m.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+                .collect();
+            let inc_ids: std::collections::HashSet<&str> = inc_arr
+                .iter()
+                .filter_map(|m| m.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+                .collect();
+            let inc_last_is_new_user = inc_arr.last().map_or(false, |m| {
+                m.get("role").and_then(|v| v.as_str()) == Some("user")
+                    && m.get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map_or(false, |id| !cur_ids.contains(id))
+            });
+            let cur_has_unique_msg = cur_ids.iter().any(|id| !inc_ids.contains(id));
+            if inc_last_is_new_user && cur_has_unique_msg {
+                let mut merged = current.clone();
+                let mut trailing_new_users: Vec<Value> = Vec::new();
+                for m in inc_arr.iter().rev() {
+                    let is_user = m.get("role").and_then(|v| v.as_str()) == Some("user");
+                    let is_new = m
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map_or(false, |id| !cur_ids.contains(id));
+                    if is_user && is_new {
+                        trailing_new_users.push(m.clone());
+                    } else {
+                        break;
+                    }
+                }
+                trailing_new_users.reverse();
+                if let Some(m_arr) = merged.get_mut("messages").and_then(|v| v.as_array_mut()) {
+                    m_arr.extend(trailing_new_users);
+                }
+                if is_tab_active_run(incoming) {
+                    if let (Some(obj), Some(st)) =
+                        (merged.as_object_mut(), incoming.get("status"))
+                    {
+                        obj.insert("status".to_string(), st.clone());
+                    }
+                }
+                if let Some(obj) = merged.as_object_mut() {
+                    obj.insert("updatedAt".to_string(), json!(inc_ts.max(cur_ts)));
+                }
+                let inc_resolved = collect_resolved_permissions(incoming);
+                apply_resolved_permissions(&mut merged, &inc_resolved);
+                if inc_ts > cur_ts {
+                    merge_mobile_metadata(&mut merged, incoming);
+                }
+                return merged;
+            }
+        }
+    }
 
     let desktop_wins = cur_msgs > inc_msgs
         || (cur_running && inc_msgs <= cur_msgs)
@@ -841,32 +1081,46 @@ fn merge_tab_desktop_priority(current: &Value, incoming: &Value) -> Value {
         let mut merged = current.clone();
         let inc_resolved = collect_resolved_permissions(incoming);
         apply_resolved_permissions(&mut merged, &inc_resolved);
-        // Preserve newer mobile metadata edits (approvalMode / allowedTools)
+        // Preserve newer mobile metadata edits (approvalMode / allowedTools / model / effort)
         // when desktop won only because of message count or active run.
         if inc_ts > cur_ts {
-            if let Some(obj) = merged.as_object_mut() {
-                if let Some(mode) = incoming.get("approvalMode") {
-                    obj.insert("approvalMode".to_string(), mode.clone());
-                }
-                if let Some(tools) = incoming.get("allowedTools").and_then(|v| v.as_str()) {
-                    for part in tools.split([',', '\n']) {
-                        let trimmed = part.trim();
-                        if !trimmed.is_empty() {
-                            append_allowed_tool(&mut merged, trimmed);
-                        }
-                    }
-                }
-            }
+            merge_mobile_metadata(&mut merged, incoming);
         }
         merged
     } else {
         let mut merged = incoming.clone();
         let cur_resolved = collect_resolved_permissions(current);
         apply_resolved_permissions(&mut merged, &cur_resolved);
-        if merged.get("cliSessionId").and_then(|v| v.as_str()).is_none() {
-            if let Some(sid) = current.get("cliSessionId").and_then(|v| v.as_str()) {
-                if let Some(obj) = merged.as_object_mut() {
+        let cur_ctx = context_used_of(current);
+        let inc_ctx = context_used_of(incoming);
+        if let Some(obj) = merged.as_object_mut() {
+            if obj
+                .get("cliSessionId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                if let Some(sid) = current
+                    .get("cliSessionId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
                     obj.insert("cliSessionId".to_string(), json!(sid));
+                }
+            }
+            if obj.get("decoration").map_or(true, Value::is_null) {
+                if let Some(dec) = current.get("decoration") {
+                    if !dec.is_null() {
+                        obj.insert("decoration".to_string(), dec.clone());
+                    }
+                }
+            }
+            if current.get("titleLocked").and_then(|v| v.as_bool()) == Some(true) {
+                obj.insert("titleLocked".to_string(), json!(true));
+            }
+            if cur_ctx > inc_ctx {
+                if let Some(usage) = current.get("usage") {
+                    obj.insert("usage".to_string(), usage.clone());
                 }
             }
         }
@@ -999,7 +1253,7 @@ fn handle_api(
         }
         ("GET", "/api/events") => {
             if let Ok(cloned) = out.try_clone() {
-                let _ = cloned.set_write_timeout(None);
+                let _ = cloned.set_write_timeout(Some(SSE_WRITE_TIMEOUT));
                 handle_sse(cloned, manager.clone());
             }
         }
@@ -1036,6 +1290,15 @@ fn handle_api(
                 }
             };
             let close_tab_id = query.get("closeTabId").map(String::as_str);
+            if let Some(cid) = close_tab_id.filter(|s| !s.is_empty()) {
+                let _ = app
+                    .state::<adapters::opencode_acp::OpencodeAcpManager>()
+                    .cancel_tab(cid);
+                let _ = app
+                    .state::<adapters::dsh_acp::DshAcpManager>()
+                    .cancel_tab(cid);
+                let _ = app.state::<SubprocessManager>().cancel(cid);
+            }
             let save_res: Result<Value, String> = {
                 let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
                 let current_val: Option<Value> = manager.get_live_state().or_else(|| {
@@ -1317,6 +1580,10 @@ fn handle_api(
                 .state::<adapters::dsh_acp::DshAcpManager>()
                 .cancel_tab(tab_id);
             let cancelled_sub = app.state::<SubprocessManager>().cancel(tab_id);
+            manager.patch_live_state_cancelled(tab_id);
+            let cancel_payload = json!({ "tabId": tab_id });
+            let _ = app.emit("mobile-run-cancelled", &cancel_payload);
+            manager.broadcast_event("run-cancelled", &cancel_payload);
             write_json(
                 out,
                 "200 OK",
@@ -1380,46 +1647,33 @@ fn handle_api(
                     // Notify desktop immediately and all other connected mobile clients
                     let _ = app.emit("mobile-permission-resolved", &perm_payload);
                     manager.broadcast_event("permission-resolved", &perm_payload);
-                    // Also patch the persisted state on disk atomically so reconnects see the resolution
+                    // Patch live_state in memory without broadcasting state-updated
+                    manager.patch_live_state_permission(
+                        tab_id,
+                        request_id,
+                        decision,
+                        mapped_status,
+                        tool_name.as_deref(),
+                    );
+                    // Persist directly to state.json without overwriting live_state or spamming state-updated
                     {
                         let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
-                        if let Ok(Some(raw)) = load_app_state_unlocked(app) {
+                        if let Some(live_val) = manager.get_live_state() {
+                            if let Ok(updated_str) = serde_json::to_string(&live_val) {
+                                let _ = write_state_file_only_unlocked(app, &updated_str);
+                            }
+                        } else if let Ok(Some(raw)) = load_app_state_unlocked(app) {
                             if let Ok(mut state_val) = serde_json::from_str::<Value>(&raw) {
-                                let mut resolved = HashMap::new();
-                                resolved.insert(request_id.to_string(), mapped_status.to_string());
-                                let mut changed = false;
-                                if let Some(tabs) = state_val.get_mut("tabs").and_then(|t| t.as_array_mut()) {
-                                    for t in tabs {
-                                        if tab_id_of(t) == Some(tab_id) {
-                                            if apply_resolved_permissions(t, &resolved) {
-                                                changed = true;
-                                            }
-                                            if decision == "always_allow" {
-                                                let fallback_tool = if tool_name.is_none() {
-                                                    t.get("messages")
-                                                        .and_then(|m| m.as_array())
-                                                        .into_iter()
-                                                        .flatten()
-                                                        .filter_map(|m| m.get("permissionRequests").and_then(|p| p.as_array()))
-                                                        .flatten()
-                                                        .find(|p| p.get("requestId").and_then(|id| id.as_str()) == Some(request_id))
-                                                        .and_then(|p| p.get("toolName").and_then(|n| n.as_str()))
-                                                        .map(str::to_string)
-                                                } else {
-                                                    None
-                                                };
-                                                if let Some(ref tn) = tool_name.as_deref().or(fallback_tool.as_deref()) {
-                                                    if append_allowed_tool(t, tn) {
-                                                        changed = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if changed {
+                                if patch_state_value_permission(
+                                    &mut state_val,
+                                    tab_id,
+                                    request_id,
+                                    decision,
+                                    mapped_status,
+                                    tool_name.as_deref(),
+                                ) {
                                     if let Ok(updated_str) = serde_json::to_string(&state_val) {
-                                        let _ = save_app_state_unlocked(app, &updated_str);
+                                        let _ = write_state_file_only_unlocked(app, &updated_str);
                                     }
                                 }
                             }
@@ -1556,5 +1810,307 @@ fn handle_api(
             write_json(out, "200 OK", &serde_json::to_value(rc.statuses()).unwrap_or(json!([])));
         }
         _ => write_error(out, "404 Not Found", "Unknown API endpoint"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_for_mobile_strips_closed_tabs() {
+        let state = json!({
+            "version": 1,
+            "activeTabId": "t1",
+            "projects": [{ "id": "p1", "name": "Demo" }],
+            "tabs": [{ "id": "t1", "messages": [] }],
+            "closedTabs": [{ "id": "t-old" }],
+        });
+        let mobile = state_for_mobile(&state);
+        assert!(mobile.get("closedTabs").is_none());
+        assert_eq!(mobile.get("activeTabId"), Some(&json!("t1")));
+        assert_eq!(mobile.get("projects").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
+        assert_eq!(mobile.get("tabs").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
+    }
+
+    #[test]
+    fn merge_tab_keeps_desktop_active_stream_and_newer_mobile_metadata() {
+        let desktop = json!({
+            "id": "t1",
+            "status": "running",
+            "updatedAt": 100,
+            "model": "claude-sonnet",
+            "effort": "medium",
+            "approvalMode": "ask",
+            "allowedTools": "Read",
+            "messages": [
+                { "id": "m1", "role": "user", "content": "hi" },
+                {
+                    "id": "m2",
+                    "role": "assistant",
+                    "content": "streaming...",
+                    "isStreaming": true,
+                    "permissionRequests": [
+                        { "requestId": "req-1", "toolName": "Bash", "status": "pending" }
+                    ]
+                }
+            ]
+        });
+        let mobile = json!({
+            "id": "t1",
+            "status": "idle",
+            "updatedAt": 200,
+            "model": "claude-opus",
+            "effort": "high",
+            "approvalMode": "auto",
+            "allowedTools": "Write",
+            "messages": [
+                { "id": "m1", "role": "user", "content": "hi" },
+                {
+                    "id": "m2",
+                    "role": "assistant",
+                    "content": "stale",
+                    "permissionRequests": [
+                        { "requestId": "req-1", "toolName": "Bash", "status": "allowed" }
+                    ]
+                }
+            ]
+        });
+
+        let merged = merge_tab_desktop_priority(&desktop, &mobile);
+        assert_eq!(merged["status"], "running");
+        assert_eq!(merged["messages"][1]["content"], "streaming...");
+        assert_eq!(merged["messages"][1]["permissionRequests"][0]["status"], "allowed");
+        assert_eq!(merged["approvalMode"], "auto");
+        assert_eq!(merged["model"], "claude-opus");
+        assert_eq!(merged["effort"], "high");
+        assert_eq!(merged["allowedTools"], "Read, Write");
+    }
+
+    #[test]
+    fn merge_tab_mobile_wins_reconciles_permissions_and_preserves_fields() {
+        let desktop = json!({
+            "id": "t1",
+            "status": "idle",
+            "updatedAt": 100,
+            "cliSessionId": "sid-desktop",
+            "decoration": { "color": "blue", "icon": "star" },
+            "titleLocked": true,
+            "usage": { "contextUsed": 4500 },
+            "messages": [
+                {
+                    "id": "m1",
+                    "role": "assistant",
+                    "permissionRequests": [
+                        { "requestId": "req-1", "toolName": "Bash", "status": "denied" }
+                    ]
+                }
+            ]
+        });
+        let mobile = json!({
+            "id": "t1",
+            "status": "idle",
+            "updatedAt": 200,
+            "titleLocked": false,
+            "usage": { "contextUsed": 1200 },
+            "messages": [
+                {
+                    "id": "m1",
+                    "role": "assistant",
+                    "permissionRequests": [
+                        { "requestId": "req-1", "toolName": "Bash", "status": "pending" }
+                    ]
+                },
+                { "id": "m2", "role": "user", "content": "follow up" }
+            ]
+        });
+
+        let merged = merge_tab_desktop_priority(&desktop, &mobile);
+        assert_eq!(merged["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["messages"][0]["permissionRequests"][0]["status"], "denied");
+        assert_eq!(merged["cliSessionId"], "sid-desktop");
+        assert_eq!(merged["decoration"]["color"], "blue");
+        assert_eq!(merged["titleLocked"], true);
+        assert_eq!(merged["usage"]["contextUsed"], 4500);
+    }
+
+    #[test]
+    fn merge_tab_does_not_wipe_desktop_reply_when_stale_mobile_appends_user_msg() {
+        let desktop = json!({
+            "id": "t1",
+            "status": "idle",
+            "updatedAt": 150,
+            "approvalMode": "ask",
+            "allowedTools": "Read",
+            "messages": [
+                { "id": "u1", "role": "user", "content": "first" },
+                {
+                    "id": "a1",
+                    "role": "assistant",
+                    "content": "desktop reply",
+                    "permissionRequests": [
+                        { "requestId": "req-1", "toolName": "Bash", "status": "pending" }
+                    ]
+                }
+            ]
+        });
+        let mobile = json!({
+            "id": "t1",
+            "status": "running",
+            "updatedAt": 250,
+            "approvalMode": "auto",
+            "allowedTools": "Edit",
+            "messages": [
+                { "id": "u1", "role": "user", "content": "first" },
+                { "id": "u2", "role": "user", "content": "new from phone" }
+            ]
+        });
+
+        let merged = merge_tab_desktop_priority(&desktop, &mobile);
+        let msgs = merged["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["id"], "u1");
+        assert_eq!(msgs[1]["id"], "a1");
+        assert_eq!(msgs[1]["content"], "desktop reply");
+        assert_eq!(msgs[2]["id"], "u2");
+        assert_eq!(merged["status"], "running");
+        assert_eq!(merged["updatedAt"], 250);
+        assert_eq!(merged["approvalMode"], "auto");
+        assert_eq!(merged["allowedTools"], "Read, Edit");
+    }
+
+    #[test]
+    fn merge_mobile_state_closes_tab_preserves_active_and_adds_new_items() {
+        let desktop = json!({
+            "version": 1,
+            "activeTabId": "t1",
+            "projects": [{ "id": "p1", "name": "DesktopProj" }],
+            "tabs": [
+                { "id": "t1", "updatedAt": 10, "messages": [] },
+                { "id": "t2", "updatedAt": 10, "messages": [] }
+            ]
+        });
+        let mobile = json!({
+            "version": 1,
+            "activeTabId": "t3",
+            "projects": [
+                { "id": "p1", "name": "OverwriteAttempt" },
+                { "id": "p2", "name": "MobileProj" }
+            ],
+            "tabs": [
+                { "id": "t1", "updatedAt": 5, "messages": [] },
+                { "id": "t3", "updatedAt": 20, "messages": [{ "id": "u1", "role": "user" }] }
+            ]
+        });
+
+        let merged = merge_mobile_state_with_desktop(&desktop, &mobile, Some("t2"));
+        assert_eq!(merged["activeTabId"], "t1");
+        let projects = merged["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0]["name"], "DesktopProj");
+        assert_eq!(projects[1]["id"], "p2");
+
+        let tabs = merged["tabs"].as_array().unwrap();
+        let ids: Vec<&str> = tabs.iter().filter_map(tab_id_of).collect();
+        assert_eq!(ids, vec!["t1", "t3"]);
+    }
+
+    #[test]
+    fn patch_live_state_permission_updates_status_and_allowed_tools_without_broadcast() {
+        let mgr = MobileServerManager::default();
+        let (tx, rx) = mpsc::sync_channel::<String>(4);
+        mgr.sse_clients.lock().unwrap().push((1, tx));
+
+        let initial = json!({
+            "tabs": [{
+                "id": "t1",
+                "allowedTools": "Read",
+                "messages": [{
+                    "id": "m1",
+                    "permissionRequests": [
+                        { "requestId": "r1", "toolName": "Bash", "status": "pending" },
+                        { "requestId": "r2", "toolName": "Write", "status": "pending" }
+                    ]
+                }]
+            }]
+        });
+        mgr.set_live_state(Some(initial), false);
+        assert!(rx.try_recv().is_err());
+
+        mgr.patch_live_state_permission("t1", "r1", "always_allow", "always_allowed", None);
+        mgr.patch_live_state_permission("t1", "r2", "deny", "denied", Some("Write"));
+        assert!(rx.try_recv().is_err());
+
+        let live = mgr.get_live_state().unwrap();
+        assert_eq!(
+            live["tabs"][0]["messages"][0]["permissionRequests"][0]["status"],
+            "always_allowed"
+        );
+        assert_eq!(
+            live["tabs"][0]["messages"][0]["permissionRequests"][1]["status"],
+            "denied"
+        );
+        assert_eq!(live["tabs"][0]["allowedTools"], "Read, Bash");
+    }
+
+    #[test]
+    fn patch_live_state_cancelled_stops_stream_and_running_tools_without_broadcast() {
+        let mgr = MobileServerManager::default();
+        let (tx, rx) = mpsc::sync_channel::<String>(4);
+        mgr.sse_clients.lock().unwrap().push((1, tx));
+
+        let initial = json!({
+            "tabs": [{
+                "id": "t1",
+                "status": "running",
+                "messages": [{
+                    "id": "m1",
+                    "isStreaming": true,
+                    "toolCalls": [
+                        { "id": "tc1", "status": "running" },
+                        { "id": "tc2", "status": "running", "output": "partial" },
+                        { "id": "tc3", "status": "done", "output": "ok" }
+                    ]
+                }]
+            }]
+        });
+        mgr.set_live_state(Some(initial), false);
+        mgr.patch_live_state_cancelled("t1");
+        assert!(rx.try_recv().is_err());
+
+        let live = mgr.get_live_state().unwrap();
+        let tab = &live["tabs"][0];
+        assert_eq!(tab["status"], "idle");
+        assert_eq!(tab["messages"][0]["isStreaming"], false);
+        assert_eq!(tab["messages"][0]["toolCalls"][0]["status"], "done");
+        assert_eq!(tab["messages"][0]["toolCalls"][0]["output"], "(cancelled)");
+        assert_eq!(tab["messages"][0]["toolCalls"][1]["status"], "done");
+        assert_eq!(tab["messages"][0]["toolCalls"][1]["output"], "partial");
+        assert_eq!(tab["messages"][0]["toolCalls"][2]["status"], "done");
+        assert_eq!(tab["messages"][0]["toolCalls"][2]["output"], "ok");
+    }
+
+    #[test]
+    fn broadcast_event_drops_full_and_disconnected_clients() {
+        let mgr = MobileServerManager::default();
+        let (tx_ok, rx_ok) = mpsc::sync_channel::<String>(4);
+        let (tx_full, _rx_full) = mpsc::sync_channel::<String>(1);
+        let (tx_dead, rx_dead) = mpsc::sync_channel::<String>(4);
+        drop(rx_dead);
+        tx_full.try_send("filler".to_string()).unwrap();
+
+        {
+            let mut clients = mgr.sse_clients.lock().unwrap();
+            clients.push((1, tx_ok));
+            clients.push((2, tx_full));
+            clients.push((3, tx_dead));
+        }
+
+        mgr.broadcast_event("ping", &json!({ "ok": true }));
+
+        let clients = mgr.sse_clients.lock().unwrap();
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].0, 1);
+        assert!(rx_ok.try_recv().unwrap().contains("event: ping"));
     }
 }

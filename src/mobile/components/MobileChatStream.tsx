@@ -1,5 +1,12 @@
-import { useEffect, useRef } from "react";
-import type { ChatMessage, Project, TabSession } from "../../types";
+import { memo, useEffect, useRef, useState } from "react";
+import type {
+  ChatMessage,
+  HarnessKind,
+  PermissionRequestItem,
+  Project,
+  TabSession,
+  ToolCallItem,
+} from "../../types";
 import { renderFormattedText } from "../../components/MarkdownRenderer";
 import { formatFullTimestamp, formatMessageTimestamp } from "../../utils/time";
 import { getMobileFileUrl } from "../remoteClient";
@@ -19,6 +26,391 @@ interface MobileChatStreamProps {
   onOpenLightbox: (url: string) => void;
 }
 
+const COMMAND_KEYS = ["command", "CommandLine", "cmd"] as const;
+const PATH_KEYS = [
+  "file_path",
+  "path",
+  "target_file",
+  "TargetFile",
+  "filename",
+] as const;
+
+function truncateText(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen)}\n… (truncated)`;
+}
+
+function getPermissionPreview(input: Record<string, unknown> | undefined): {
+  preview: string | null;
+  fullJson: string | null;
+} {
+  if (!input || typeof input !== "object") {
+    return { preview: null, fullJson: null };
+  }
+  const keys = Object.keys(input);
+  if (keys.length === 0) {
+    return { preview: null, fullJson: null };
+  }
+
+  let fullJson: string | null = null;
+  try {
+    fullJson = truncateText(JSON.stringify(input, null, 2), 4000);
+  } catch {
+    fullJson = null;
+  }
+
+  for (const k of COMMAND_KEYS) {
+    const val = input[k];
+    if (typeof val === "string" && val.trim()) {
+      return { preview: truncateText(val.trim(), 400), fullJson };
+    }
+  }
+  for (const k of PATH_KEYS) {
+    const val = input[k];
+    if (typeof val === "string" && val.trim()) {
+      return { preview: truncateText(val.trim(), 300), fullJson };
+    }
+  }
+  if (fullJson) {
+    const compact = fullJson.replace(/\s+/g, " ").trim();
+    return { preview: compact.length > 220 ? `${compact.slice(0, 220)}…` : compact, fullJson };
+  }
+  return { preview: null, fullJson: null };
+}
+
+function formatToolInput(input: Record<string, unknown> | undefined): string {
+  if (!input || Object.keys(input).length === 0) return "";
+  try {
+    return truncateText(JSON.stringify(input, null, 2), 2000);
+  } catch {
+    return String(input);
+  }
+}
+
+function MobileToolGroup({ items }: { items: ToolCallItem[] }) {
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const expanded = expandedId ? items.find((tc) => tc.id === expandedId) : null;
+
+  return (
+    <div className="m-tools-wrap">
+      <div className="m-tools">
+        {items.map((tc) => {
+          const isOpen = tc.id === expandedId;
+          const dotClass = tc.isError ? "error" : tc.status;
+          return (
+            <button
+              key={tc.id}
+              type="button"
+              className={`m-tool-pill ${tc.isError ? "error" : ""} ${
+                isOpen ? "active" : ""
+              }`}
+              onClick={() => setExpandedId(isOpen ? null : tc.id)}
+              aria-expanded={isOpen}
+            >
+              <span className={`m-tool-dot ${dotClass}`} />
+              <span>{tc.name}</span>
+            </button>
+          );
+        })}
+      </div>
+      {expanded && (
+        <div className="m-tool-detail">
+          <div className="m-tool-detail-head">
+            <span>{expanded.name}</span>
+            <span className="m-tool-detail-status">
+              {expanded.isError ? "error" : expanded.status}
+            </span>
+          </div>
+          {formatToolInput(expanded.input) && (
+            <div className="m-tool-detail-sec">
+              <div className="m-tool-detail-label">Input</div>
+              <pre>{formatToolInput(expanded.input)}</pre>
+            </div>
+          )}
+          {expanded.output && (
+            <div className="m-tool-detail-sec">
+              <div className="m-tool-detail-label">Output</div>
+              <pre>{truncateText(expanded.output, 2000)}</pre>
+            </div>
+          )}
+          {!formatToolInput(expanded.input) && !expanded.output && (
+            <div className="m-tool-detail-empty">No input or output recorded.</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface MobileMessageItemProps {
+  msg: ChatMessage;
+  harness: HarnessKind;
+  token: string;
+  onPermission: MobileChatStreamProps["onPermission"];
+  onOpenLightbox: (url: string) => void;
+}
+
+const MobileMessageItem = memo(function MobileMessageItem({
+  msg,
+  harness,
+  token,
+  onPermission,
+  onOpenLightbox,
+}: MobileMessageItemProps) {
+  const imgs = extractImagePaths(msg.content);
+  const hasOrderedBlocks =
+    msg.role === "assistant" &&
+    Array.isArray(msg.blocks) &&
+    msg.blocks.length > 0;
+
+  const renderPermCard = (perm: PermissionRequestItem) => {
+    const { preview, fullJson } = getPermissionPreview(perm.input);
+    return (
+      <div key={perm.requestId} className="m-perm-card">
+        <div>
+          <strong>Permission needed:</strong> {perm.toolName}
+        </div>
+        {perm.reason && (
+          <div style={{ color: "var(--text-secondary)" }}>{perm.reason}</div>
+        )}
+        {preview && <pre className="m-perm-input">{preview}</pre>}
+        {fullJson && fullJson !== preview && (
+          <details className="m-perm-details">
+            <summary>Full input</summary>
+            <pre>{fullJson}</pre>
+          </details>
+        )}
+        {perm.status === "pending" ? (
+          <div className="m-perm-actions">
+            <button
+              className="m-btn primary"
+              onClick={() =>
+                onPermission(perm.requestId, "allow", perm.input, perm.toolName)
+              }
+            >
+              Allow
+            </button>
+            <button
+              className="m-btn"
+              onClick={() =>
+                onPermission(
+                  perm.requestId,
+                  "always_allow",
+                  perm.input,
+                  perm.toolName
+                )
+              }
+            >
+              Always
+            </button>
+            <button
+              className="m-btn danger"
+              onClick={() =>
+                onPermission(perm.requestId, "deny", perm.input, perm.toolName)
+              }
+            >
+              Deny
+            </button>
+          </div>
+        ) : (
+          <div style={{ color: "var(--text-muted)" }}>
+            Decision: {perm.status}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderOrderedBlocks = () => {
+    const blocks = msg.blocks ?? [];
+    const toolMap = new Map((msg.toolCalls ?? []).map((tc) => [tc.id, tc]));
+    const permMap = new Map(
+      (msg.permissionRequests ?? []).map((pr) => [pr.requestId, pr])
+    );
+    const renderedPermIds = new Set<string>();
+    const nodes: React.ReactNode[] = [];
+    let i = 0;
+
+    while (i < blocks.length) {
+      const b = blocks[i];
+      if (b.type === "thinking") {
+        nodes.push(
+          <details className="m-thinking" key={`think-${i}`}>
+            <summary>Thinking</summary>
+            <pre>{b.text}</pre>
+          </details>
+        );
+        i += 1;
+      } else if (b.type === "text") {
+        if (b.text) {
+          nodes.push(
+            <div className="m-md" key={`text-${i}`}>
+              {renderFormattedText(b.text)}
+            </div>
+          );
+        }
+        i += 1;
+      } else if (b.type === "tool_use") {
+        const items: ToolCallItem[] = [];
+        const startIdx = i;
+        while (i < blocks.length && blocks[i].type === "tool_use") {
+          const tb = blocks[i];
+          if (tb.type === "tool_use") {
+            const item = toolMap.get(tb.id);
+            if (item) items.push(item);
+          }
+          i += 1;
+        }
+        if (items.length > 0) {
+          nodes.push(<MobileToolGroup key={`tools-${startIdx}`} items={items} />);
+        }
+      } else if (b.type === "permission_request") {
+        const startIdx = i;
+        const items: PermissionRequestItem[] = [];
+        while (i < blocks.length && blocks[i].type === "permission_request") {
+          const pb = blocks[i];
+          if (pb.type === "permission_request") {
+            const item = permMap.get(pb.requestId);
+            if (item) {
+              items.push(item);
+              renderedPermIds.add(item.requestId);
+            }
+          }
+          i += 1;
+        }
+        if (items.length > 0) {
+          nodes.push(
+            <div
+              key={`perms-${startIdx}`}
+              style={{ display: "flex", flexDirection: "column", gap: 6 }}
+            >
+              {items.map(renderPermCard)}
+            </div>
+          );
+        }
+      } else {
+        i += 1;
+      }
+    }
+
+    const unreferencedPerms = (msg.permissionRequests ?? []).filter(
+      (pr) => !renderedPermIds.has(pr.requestId)
+    );
+    if (unreferencedPerms.length > 0) {
+      nodes.push(
+        <div
+          key="perms-fallback"
+          style={{ display: "flex", flexDirection: "column", gap: 6 }}
+        >
+          {unreferencedPerms.map(renderPermCard)}
+        </div>
+      );
+    }
+
+    return nodes;
+  };
+
+  return (
+    <div className={`m-msg ${msg.role} ${msg.isError ? "error" : ""}`}>
+      <div className="m-msg-role">
+        <span>
+          {msg.role === "user"
+            ? "You"
+            : msg.role === "assistant"
+              ? harness
+              : "System"}
+        </span>
+        <span className="m-msg-meta">
+          {msg.isStreaming ? (
+            <span style={{ color: "var(--warn)" }}>streaming…</span>
+          ) : (
+            (() => {
+              const displayTs =
+                msg.role === "assistant"
+                  ? (msg.completedAt ?? msg.createdAt)
+                  : msg.createdAt;
+              return (
+                displayTs > 0 && (
+                  <time
+                    className="m-msg-time"
+                    dateTime={new Date(displayTs).toISOString()}
+                    title={formatFullTimestamp(displayTs)}
+                  >
+                    {formatMessageTimestamp(displayTs)}
+                  </time>
+                )
+              );
+            })()
+          )}
+        </span>
+      </div>
+
+      {hasOrderedBlocks ? (
+        <>
+          {renderOrderedBlocks()}
+          {imgs.length > 0 && (
+            <div className="m-img-grid">
+              {imgs.map((p) => {
+                const url = getMobileFileUrl(p, token);
+                return (
+                  <img
+                    key={p}
+                    src={url}
+                    alt={basename(p)}
+                    className="m-img-thumb"
+                    loading="lazy"
+                    onClick={() => onOpenLightbox(url)}
+                  />
+                );
+              })}
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          {msg.thinking && (
+            <details className="m-thinking">
+              <summary>Thinking</summary>
+              <pre>{msg.thinking}</pre>
+            </details>
+          )}
+
+          {msg.content &&
+            (msg.role === "user" ? (
+              <div className="m-msg-text">{msg.content}</div>
+            ) : (
+              <div className="m-md">{renderFormattedText(msg.content)}</div>
+            ))}
+
+          {imgs.length > 0 && (
+            <div className="m-img-grid">
+              {imgs.map((p) => {
+                const url = getMobileFileUrl(p, token);
+                return (
+                  <img
+                    key={p}
+                    src={url}
+                    alt={basename(p)}
+                    className="m-img-thumb"
+                    loading="lazy"
+                    onClick={() => onOpenLightbox(url)}
+                  />
+                );
+              })}
+            </div>
+          )}
+
+          {msg.toolCalls && msg.toolCalls.length > 0 && (
+            <MobileToolGroup items={msg.toolCalls} />
+          )}
+
+          {msg.permissionRequests?.map(renderPermCard)}
+        </>
+      )}
+    </div>
+  );
+});
+
 export function MobileChatStream({
   loading,
   activeTab,
@@ -27,294 +419,87 @@ export function MobileChatStream({
   onPermission,
   onOpenLightbox,
 }: MobileChatStreamProps) {
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const containerRef = useRef<HTMLElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const [showJumpBtn, setShowJumpBtn] = useState(false);
 
-  // Auto-scroll to latest message (and as streaming COT/reply grows)
+  const handleScroll = () => {
+    const el = containerRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = dist < 100;
+    isNearBottomRef.current = near;
+    setShowJumpBtn(!near);
+  };
+
+  // Snap to bottom when switching tabs
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    isNearBottomRef.current = true;
+    setShowJumpBtn(false);
+  }, [activeTab?.id]);
+
+  // Follow streaming/new messages ONLY when user is near bottom
   const lastMsg = activeTab?.messages[activeTab.messages.length - 1];
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (!isNearBottomRef.current) return;
+    const el = containerRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
   }, [
-    activeTab?.id,
     activeTab?.messages.length,
     lastMsg?.content?.length,
     lastMsg?.thinking?.length,
+    lastMsg?.toolCalls?.length,
+    lastMsg?.permissionRequests?.length,
+    lastMsg?.blocks?.length,
   ]);
 
+  const handleJumpToBottom = () => {
+    const el = containerRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    isNearBottomRef.current = true;
+    setShowJumpBtn(false);
+  };
+
   return (
-    <main className="m-messages">
-      {loading ? (
-        <div className="m-empty">Loading chats…</div>
-      ) : !activeTab ? (
-        <div className="m-empty">
-          No active chats yet. Tap <strong>+ New</strong> to start a session.
-        </div>
-      ) : activeTab.messages.length === 0 ? (
-        <div className="m-empty">
-          Start a message in <strong>{activeProject?.name ?? "this chat"}</strong>.
-        </div>
-      ) : (
-        activeTab.messages.map((msg) => {
-          const imgs = extractImagePaths(msg.content);
-          const hasOrderedBlocks =
-            msg.role === "assistant" &&
-            Array.isArray(msg.blocks) &&
-            msg.blocks.length > 0;
-          const renderPermCard = (
-            perm: NonNullable<ChatMessage["permissionRequests"]>[number]
-          ) => (
-            <div key={perm.requestId} className="m-perm-card">
-              <div>
-                <strong>Permission needed:</strong> {perm.toolName}
-              </div>
-              {perm.reason && (
-                <div style={{ color: "var(--text-secondary)" }}>{perm.reason}</div>
-              )}
-              {perm.status === "pending" ? (
-                <div className="m-perm-actions">
-                  <button
-                    className="m-btn primary"
-                    onClick={() =>
-                      onPermission(
-                        perm.requestId,
-                        "allow",
-                        perm.input,
-                        perm.toolName
-                      )
-                    }
-                  >
-                    Allow
-                  </button>
-                  <button
-                    className="m-btn"
-                    onClick={() =>
-                      onPermission(
-                        perm.requestId,
-                        "always_allow",
-                        perm.input,
-                        perm.toolName
-                      )
-                    }
-                  >
-                    Always
-                  </button>
-                  <button
-                    className="m-btn danger"
-                    onClick={() =>
-                      onPermission(
-                        perm.requestId,
-                        "deny",
-                        perm.input,
-                        perm.toolName
-                      )
-                    }
-                  >
-                    Deny
-                  </button>
-                </div>
-              ) : (
-                <div style={{ color: "var(--text-muted)" }}>
-                  Decision: {perm.status}
-                </div>
-              )}
-            </div>
-          );
-
-          const renderOrderedBlocks = () => {
-            const blocks = msg.blocks ?? [];
-            const toolMap = new Map((msg.toolCalls ?? []).map((tc) => [tc.id, tc]));
-            const permMap = new Map(
-              (msg.permissionRequests ?? []).map((pr) => [pr.requestId, pr])
-            );
-            const nodes: React.ReactNode[] = [];
-            let i = 0;
-
-            while (i < blocks.length) {
-              const b = blocks[i];
-              if (b.type === "thinking") {
-                nodes.push(
-                  <details className="m-thinking" key={`think-${i}`}>
-                    <summary>Thinking</summary>
-                    <pre>{b.text}</pre>
-                  </details>
-                );
-                i += 1;
-              } else if (b.type === "text") {
-                if (b.text) {
-                  nodes.push(
-                    <div className="m-md" key={`text-${i}`}>
-                      {renderFormattedText(b.text)}
-                    </div>
-                  );
-                }
-                i += 1;
-              } else if (b.type === "tool_use") {
-                const items: NonNullable<ChatMessage["toolCalls"]> = [];
-                const startIdx = i;
-                while (i < blocks.length && blocks[i].type === "tool_use") {
-                  const tb = blocks[i];
-                  if (tb.type === "tool_use") {
-                    const item = toolMap.get(tb.id);
-                    if (item) items.push(item);
-                  }
-                  i += 1;
-                }
-                if (items.length > 0) {
-                  nodes.push(
-                    <div className="m-tools" key={`tools-${startIdx}`}>
-                      {items.map((tc) => (
-                        <span
-                          key={tc.id}
-                          className={`m-tool-pill ${tc.isError ? "error" : ""}`}
-                        >
-                          {tc.name}
-                        </span>
-                      ))}
-                    </div>
-                  );
-                }
-              } else if (b.type === "permission_request") {
-                const startIdx = i;
-                const items: NonNullable<ChatMessage["permissionRequests"]> = [];
-                while (i < blocks.length && blocks[i].type === "permission_request") {
-                  const pb = blocks[i];
-                  if (pb.type === "permission_request") {
-                    const item = permMap.get(pb.requestId);
-                    if (item) items.push(item);
-                  }
-                  i += 1;
-                }
-                if (items.length > 0) {
-                  nodes.push(
-                    <div
-                      key={`perms-${startIdx}`}
-                      style={{ display: "flex", flexDirection: "column", gap: 6 }}
-                    >
-                      {items.map(renderPermCard)}
-                    </div>
-                  );
-                }
-              } else {
-                i += 1;
-              }
-            }
-
-            return nodes;
-          };
-
-          return (
-            <div
+    <div className="m-messages-wrap">
+      <main className="m-messages" ref={containerRef} onScroll={handleScroll}>
+        {loading ? (
+          <div className="m-empty">Loading chats…</div>
+        ) : !activeTab ? (
+          <div className="m-empty">
+            No active chats yet. Tap <strong>+</strong> to start a session.
+          </div>
+        ) : activeTab.messages.length === 0 ? (
+          <div className="m-empty">
+            Start a message in <strong>{activeProject?.name ?? "this chat"}</strong>.
+          </div>
+        ) : (
+          activeTab.messages.map((msg) => (
+            <MobileMessageItem
               key={msg.id}
-              className={`m-msg ${msg.role} ${msg.isError ? "error" : ""}`}
-            >
-              <div className="m-msg-role">
-                <span>
-                  {msg.role === "user"
-                    ? "You"
-                    : msg.role === "assistant"
-                      ? activeTab.harness
-                      : "System"}
-                </span>
-                <span className="m-msg-meta">
-                  {msg.isStreaming ? (
-                    <span style={{ color: "var(--warn)" }}>streaming…</span>
-                  ) : (
-                    (() => {
-                      const displayTs =
-                        msg.role === "assistant"
-                          ? (msg.completedAt ?? msg.createdAt)
-                          : msg.createdAt;
-                      return (
-                        displayTs > 0 && (
-                          <time
-                            className="m-msg-time"
-                            dateTime={new Date(displayTs).toISOString()}
-                            title={formatFullTimestamp(displayTs)}
-                          >
-                            {formatMessageTimestamp(displayTs)}
-                          </time>
-                        )
-                      );
-                    })()
-                  )}
-                </span>
-              </div>
-
-              {hasOrderedBlocks ? (
-                <>
-                  {renderOrderedBlocks()}
-                  {imgs.length > 0 && (
-                    <div className="m-img-grid">
-                      {imgs.map((p) => {
-                        const url = getMobileFileUrl(p, token);
-                        return (
-                          <img
-                            key={p}
-                            src={url}
-                            alt={basename(p)}
-                            className="m-img-thumb"
-                            loading="lazy"
-                            onClick={() => onOpenLightbox(url)}
-                          />
-                        );
-                      })}
-                    </div>
-                  )}
-                </>
-              ) : (
-                <>
-                  {msg.thinking && (
-                    <details className="m-thinking">
-                      <summary>Thinking</summary>
-                      <pre>{msg.thinking}</pre>
-                    </details>
-                  )}
-
-                  {msg.content &&
-                    (msg.role === "user" ? (
-                      <div className="m-msg-text">{msg.content}</div>
-                    ) : (
-                      <div className="m-md">{renderFormattedText(msg.content)}</div>
-                    ))}
-
-                  {imgs.length > 0 && (
-                    <div className="m-img-grid">
-                      {imgs.map((p) => {
-                        const url = getMobileFileUrl(p, token);
-                        return (
-                          <img
-                            key={p}
-                            src={url}
-                            alt={basename(p)}
-                            className="m-img-thumb"
-                            loading="lazy"
-                            onClick={() => onOpenLightbox(url)}
-                          />
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {msg.toolCalls && msg.toolCalls.length > 0 && (
-                    <div className="m-tools">
-                      {msg.toolCalls.map((tc) => (
-                        <span
-                          key={tc.id}
-                          className={`m-tool-pill ${tc.isError ? "error" : ""}`}
-                        >
-                          {tc.name}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {msg.permissionRequests?.map(renderPermCard)}
-                </>
-              )}
-            </div>
-          );
-        })
+              msg={msg}
+              harness={activeTab.harness}
+              token={token}
+              onPermission={onPermission}
+              onOpenLightbox={onOpenLightbox}
+            />
+          ))
+        )}
+      </main>
+      {showJumpBtn && (
+        <button
+          type="button"
+          className="m-jump-bottom"
+          onClick={handleJumpToBottom}
+        >
+          ↓ Latest
+        </button>
       )}
-      <div ref={messagesEndRef} />
-    </main>
+    </div>
   );
 }

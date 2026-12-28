@@ -260,6 +260,7 @@ fn start_cli_compact(
 
 #[tauri::command]
 fn respond_permission(
+    app: AppHandle,
     manager: State<'_, SubprocessManager>,
     dsh_manager: State<'_, dsh_acp::DshAcpManager>,
     oc_manager: State<'_, opencode_acp::OpencodeAcpManager>,
@@ -268,8 +269,9 @@ fn respond_permission(
     request_id: String,
     decision: String,
     input: serde_json::Value,
+    tool_name: Option<String>,
 ) -> Result<(), String> {
-    match harness.as_str() {
+    let res = match harness.as_str() {
         "claude" => {
             let payload = claude::build_control_response(&request_id, &decision, &input);
             manager.send_stdin_line(&tab_id, &payload)
@@ -287,7 +289,34 @@ fn respond_permission(
             "Permission responses are not supported for '{}'.",
             other
         )),
+    };
+    if res.is_ok() {
+        let mapped_status = match decision.as_str() {
+            "deny" => "denied",
+            "always_allow" => "always_allowed",
+            _ => "allowed",
+        };
+        if let Some(ms) = app.try_state::<mobile_server::MobileServerManager>() {
+            ms.patch_live_state_permission(
+                &tab_id,
+                &request_id,
+                &decision,
+                mapped_status,
+                tool_name.as_deref(),
+            );
+            ms.broadcast_event(
+                "permission-resolved",
+                &serde_json::json!({
+                    "tabId": tab_id,
+                    "requestId": request_id,
+                    "decision": decision,
+                    "status": mapped_status,
+                    "toolName": tool_name,
+                }),
+            );
+        }
     }
+    res
 }
 
 #[tauri::command]
@@ -545,7 +574,7 @@ pub(crate) fn load_app_state_unlocked(app: &AppHandle) -> Result<Option<String>,
     Ok(Some(content))
 }
 
-pub(crate) fn save_app_state_unlocked(app: &AppHandle, json: &str) -> Result<(), String> {
+pub(crate) fn write_state_file_only_unlocked(app: &AppHandle, json: &str) -> Result<(), String> {
     let path = state_file_path(app)?;
     let seq = STATE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
@@ -555,9 +584,14 @@ pub(crate) fn save_app_state_unlocked(app: &AppHandle, json: &str) -> Result<(),
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Failed to persist state '{}': {}", path.display(), e));
     }
+    Ok(())
+}
+
+pub(crate) fn save_app_state_unlocked(app: &AppHandle, json: &str) -> Result<(), String> {
+    write_state_file_only_unlocked(app, json)?;
     if let Some(ms) = app.try_state::<mobile_server::MobileServerManager>() {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(json) {
-            ms.set_live_state(Some(val));
+            ms.set_live_state(Some(val), true);
         }
     }
     Ok(())
@@ -1042,10 +1076,11 @@ fn sync_mobile_theme(
 fn sync_mobile_live_state(
     ms: State<'_, mobile_server::MobileServerManager>,
     json: String,
+    broadcast: Option<bool>,
 ) -> Result<(), String> {
     let val = serde_json::from_str::<serde_json::Value>(&json)
         .map_err(|e| format!("Invalid live state JSON: {}", e))?;
-    ms.set_live_state(Some(val));
+    ms.set_live_state(Some(val), broadcast.unwrap_or(false));
     Ok(())
 }
 

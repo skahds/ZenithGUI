@@ -7,7 +7,7 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { fetchRemoteControlStatus } from "../cliAdapter";
+import { cancelCliRun, fetchRemoteControlStatus } from "../cliAdapter";
 import { isTauriRuntime } from "../platform";
 import { makeId, savePersistedState } from "../store";
 import { mergeDesktopTabsFromMobile } from "../utils/stateMerge";
@@ -43,6 +43,13 @@ export interface UseRemoteSyncOptions {
   setActiveTabId: Dispatch<SetStateAction<string>>;
 }
 
+function parseRunSeq(runId: string): number {
+  const idx = runId.lastIndexOf("-");
+  if (idx < 0) return -1;
+  const n = Number.parseInt(runId.slice(idx + 1), 10);
+  return Number.isFinite(n) ? n : -1;
+}
+
 export function useRemoteSync({
   hydrated,
   projects,
@@ -71,18 +78,33 @@ export function useRemoteSync({
     return () => window.clearInterval(timer);
   }, [anyRemoteRunning, setRemoteStatuses]);
 
-  const anyTabRunning = tabs.some(
-    (t) => t.status === "running" || t.status === "compacting"
-  );
-  const skipNextSaveRef = useRef(false);
-  const lastSyncedMsgCountRef = useRef(0);
-  const totalMsgCount = tabs.reduce((sum, t) => sum + t.messages.length, 0);
+  const projectsRef = useRef<Project[]>(projects);
+  projectsRef.current = projects;
 
-  // Immediately sync when a new message is added on desktop while a run starts,
-  // and push throttled live in-memory snapshots to mobile while streaming so
-  // reconnecting phones never lose COT (thinking) or mid-work replies.
+  const remoteRunIdByTabRef = useRef<Map<string, string>>(new Map());
+  const skipNextSaveRef = useRef(false);
+  const didInitSyncRef = useRef(false);
+  const prevStructuralSigRef = useRef("");
+  const prevRunningCountRef = useRef(0);
+
+  const runningCount = tabs.filter(
+    (t) => t.status === "running" || t.status === "compacting"
+  ).length;
+  const anyTabRunning = runningCount > 0;
+  const structuralSig = [
+    projects.map((p) => p.id).join(","),
+    ...tabs.map(
+      (t) =>
+        `${t.id}|${t.status}|${t.title}|${t.messages.length}|${t.model}|${t.effort ?? ""}|${t.approvalMode}|${t.allowedTools}|${t.cliSessionId ?? ""}|${t.projectId ?? ""}`
+    ),
+  ].join(";;");
+
+  // Immediately save on run completion & structural changes, push silent
+  // throttled live-state updates during pure token streaming, and debounce
+  // idle saves at 600ms so desktop edits appear snappily on mobile.
   const lastLiveSyncAtRef = useRef(0);
   const liveSyncTimerRef = useRef<number | null>(null);
+  const idleSaveTimerRef = useRef<number | null>(null);
   const latestStateRef = useRef<{
     projects: Project[];
     tabs: TabSession[];
@@ -102,12 +124,39 @@ export function useRemoteSync({
 
   useEffect(() => {
     if (!hydrated) return;
-    if (skipNextSaveRef.current) {
-      lastSyncedMsgCountRef.current = totalMsgCount;
+
+    if (!didInitSyncRef.current) {
+      didInitSyncRef.current = true;
+      prevStructuralSigRef.current = structuralSig;
+      prevRunningCountRef.current = runningCount;
       return;
     }
-    if (anyTabRunning && totalMsgCount > lastSyncedMsgCountRef.current) {
-      lastSyncedMsgCountRef.current = totalMsgCount;
+
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      prevStructuralSigRef.current = structuralSig;
+      prevRunningCountRef.current = runningCount;
+      return;
+    }
+
+    const structuralChanged = structuralSig !== prevStructuralSigRef.current;
+    const runJustFinished = runningCount < prevRunningCountRef.current;
+    prevStructuralSigRef.current = structuralSig;
+    prevRunningCountRef.current = runningCount;
+
+    const clearTimers = () => {
+      if (liveSyncTimerRef.current !== null) {
+        window.clearTimeout(liveSyncTimerRef.current);
+        liveSyncTimerRef.current = null;
+      }
+      if (idleSaveTimerRef.current !== null) {
+        window.clearTimeout(idleSaveTimerRef.current);
+        idleSaveTimerRef.current = null;
+      }
+    };
+
+    if (runJustFinished || (anyTabRunning && structuralChanged)) {
+      clearTimers();
       lastLiveSyncAtRef.current = Date.now();
       void savePersistedState({
         version: 1,
@@ -119,6 +168,10 @@ export function useRemoteSync({
         lastApprovalMode,
       });
     } else if (anyTabRunning && isTauriRuntime()) {
+      if (idleSaveTimerRef.current !== null) {
+        window.clearTimeout(idleSaveTimerRef.current);
+        idleSaveTimerRef.current = null;
+      }
       const pushLive = () => {
         liveSyncTimerRef.current = null;
         const snap = latestStateRef.current;
@@ -126,6 +179,7 @@ export function useRemoteSync({
         lastLiveSyncAtRef.current = Date.now();
         void invoke("sync_mobile_live_state", {
           json: JSON.stringify({ version: 1, ...snap }),
+          broadcast: false,
         }).catch(() => {});
       };
       const elapsed = Date.now() - lastLiveSyncAtRef.current;
@@ -143,12 +197,24 @@ export function useRemoteSync({
         window.clearTimeout(liveSyncTimerRef.current);
         liveSyncTimerRef.current = null;
       }
-      lastSyncedMsgCountRef.current = totalMsgCount;
+      if (idleSaveTimerRef.current !== null) {
+        window.clearTimeout(idleSaveTimerRef.current);
+      }
+      idleSaveTimerRef.current = window.setTimeout(() => {
+        idleSaveTimerRef.current = null;
+        const snap = latestStateRef.current;
+        if (!snap) return;
+        void savePersistedState({
+          version: 1,
+          ...snap,
+        });
+      }, 600);
     }
   }, [
     hydrated,
     anyTabRunning,
-    totalMsgCount,
+    runningCount,
+    structuralSig,
     projects,
     tabs,
     activeTabId,
@@ -163,37 +229,12 @@ export function useRemoteSync({
         window.clearTimeout(liveSyncTimerRef.current);
         liveSyncTimerRef.current = null;
       }
+      if (idleSaveTimerRef.current !== null) {
+        window.clearTimeout(idleSaveTimerRef.current);
+        idleSaveTimerRef.current = null;
+      }
     };
   }, []);
-
-  useEffect(() => {
-    if (!hydrated || anyTabRunning) return;
-    if (skipNextSaveRef.current) {
-      skipNextSaveRef.current = false;
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      void savePersistedState({
-        version: 1,
-        projects,
-        tabs,
-        activeTabId,
-        closedTabs,
-        lastSelection,
-        lastApprovalMode,
-      });
-    }, 1500);
-    return () => window.clearTimeout(timer);
-  }, [
-    hydrated,
-    anyTabRunning,
-    projects,
-    tabs,
-    activeTabId,
-    closedTabs,
-    lastSelection,
-    lastApprovalMode,
-  ]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -232,23 +273,52 @@ export function useRemoteSync({
       const payload = ev.payload;
       if (!payload) return;
 
-      let anyChanged = false;
+      const explicitCloseId =
+        typeof payload.closedTabId === "string" && payload.closedTabId
+          ? payload.closedTabId
+          : null;
+
+      if (explicitCloseId) {
+        const controller = abortControllers.current.get(explicitCloseId);
+        if (controller) {
+          controller.abort();
+          abortControllers.current.delete(explicitCloseId);
+        }
+        remoteRunIdByTabRef.current.delete(explicitCloseId);
+        void cancelCliRun(explicitCloseId);
+      }
+
+      // Compute synchronously BEFORE calling setProjects/setTabs so React 19
+      // async state updaters don't miss skipNextSaveRef.
+      let projectsChanged = false;
+      if (Array.isArray(payload.projects) && payload.projects.length > 0) {
+        const existingIds = new Set(projectsRef.current.map((p) => p.id));
+        projectsChanged = payload.projects.some((p) => p && !existingIds.has(p.id));
+      }
+
+      let tabsChanged = false;
+      if (Array.isArray(payload.tabs)) {
+        tabsChanged = mergeDesktopTabsFromMobile(
+          tabsRef.current,
+          payload.tabs,
+          explicitCloseId
+        ).modified;
+      }
+
+      if (projectsChanged || tabsChanged) {
+        skipNextSaveRef.current = true;
+      }
 
       if (Array.isArray(payload.projects) && payload.projects.length > 0) {
         setProjects((prev) => {
           const existingIds = new Set(prev.map((p) => p.id));
           const added = payload.projects!.filter((p) => p && !existingIds.has(p.id));
           if (added.length === 0) return prev;
-          anyChanged = true;
           return [...prev, ...added];
         });
       }
 
       if (Array.isArray(payload.tabs)) {
-        const explicitCloseId =
-          typeof payload.closedTabId === "string" && payload.closedTabId
-            ? payload.closedTabId
-            : null;
         setTabs((prev) => {
           const result = mergeDesktopTabsFromMobile(
             prev,
@@ -256,7 +326,6 @@ export function useRemoteSync({
             explicitCloseId
           );
           if (!result.modified) return prev;
-          anyChanged = true;
           return result.tabs;
         });
 
@@ -271,13 +340,6 @@ export function useRemoteSync({
           setActiveTabId((prev) => prev || payload.activeTabId || "");
         }
       }
-
-      if (anyChanged) {
-        skipNextSaveRef.current = true;
-        window.setTimeout(() => {
-          skipNextSaveRef.current = false;
-        }, 200);
-      }
     })
       .then((fn) => {
         unlisten = fn;
@@ -286,7 +348,62 @@ export function useRemoteSync({
     return () => {
       if (unlisten) unlisten();
     };
-  }, [setActiveTabId, setProjects, setTabs]);
+  }, [abortControllers, setActiveTabId, setProjects, setTabs, tabsRef]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    listen<{ tabId: string }>("mobile-run-cancelled", (ev) => {
+      const tabId = ev.payload?.tabId;
+      if (!tabId) return;
+      const controller = abortControllers.current.get(tabId);
+      if (controller) {
+        controller.abort();
+        abortControllers.current.delete(tabId);
+      }
+      remoteRunIdByTabRef.current.delete(tabId);
+      const now = Date.now();
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== tabId) return tab;
+          return {
+            ...tab,
+            status: "idle",
+            updatedAt: now,
+            messages: tab.messages.map((m) => {
+              const hasRunningTool = Boolean(
+                m.toolCalls?.some((tc) => tc.status === "running")
+              );
+              if (!m.isStreaming && !hasRunningTool) return m;
+              return {
+                ...m,
+                isStreaming: false,
+                completedAt: m.completedAt ?? now,
+                toolCalls: hasRunningTool
+                  ? m.toolCalls?.map((tc) =>
+                      tc.status === "running"
+                        ? {
+                            ...tc,
+                            status: "done" as const,
+                            output: tc.output ?? "(cancelled)",
+                          }
+                        : tc
+                    )
+                  : m.toolCalls,
+              };
+            }),
+          };
+        })
+      );
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [abortControllers, setTabs]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -358,7 +475,25 @@ export function useRemoteSync({
       if (!payload?.tabId || !payload?.event) return;
       // Skip runs started directly by this desktop window (already handled by runCliStream).
       if (abortControllers.current.has(payload.tabId)) return;
-      const { tabId, event } = payload;
+      const { tabId, runId, event } = payload;
+
+      if (runId) {
+        const trackedRunId = remoteRunIdByTabRef.current.get(tabId);
+        if (trackedRunId && trackedRunId !== runId) {
+          const incomingSeq = parseRunSeq(runId);
+          const trackedSeq = parseRunSeq(trackedRunId);
+          if (incomingSeq >= 0 && trackedSeq >= 0 && incomingSeq < trackedSeq) {
+            return;
+          }
+          remoteRunIdByTabRef.current.set(tabId, runId);
+        } else if (!trackedRunId && event.type !== "done" && event.type !== "error") {
+          remoteRunIdByTabRef.current.set(tabId, runId);
+        }
+      }
+
+      if (event.type === "error" || event.type === "done") {
+        remoteRunIdByTabRef.current.delete(tabId);
+      }
 
       setTabs((prev) =>
         prev.map((tab) => {
@@ -420,6 +555,7 @@ export function useRemoteSync({
                   ? { ...m, content: m.content || event.text }
                   : appendMessageDelta(m, "text", event.text);
               next.isStreaming = false;
+              next.completedAt = next.completedAt ?? Date.now();
               messages[messages.length - 1] = next;
               break;
             }
@@ -443,17 +579,32 @@ export function useRemoteSync({
               break;
             }
             case "tool_result": {
-              const m = ensureAssistantMsg();
-              m.toolCalls = (m.toolCalls ?? []).map((tc) =>
-                tc.id === event.id
-                  ? {
-                      ...tc,
-                      output: event.output,
-                      status: event.isError ? "error" : "done",
-                      isError: event.isError,
-                    }
-                  : tc
-              );
+              let targetIdx = -1;
+              for (let i = messages.length - 1; i >= 0; i--) {
+                if (
+                  messages[i].role === "assistant" &&
+                  messages[i].toolCalls?.some((tc) => tc.id === event.id)
+                ) {
+                  targetIdx = i;
+                  break;
+                }
+              }
+              if (targetIdx >= 0) {
+                const target = messages[targetIdx];
+                messages[targetIdx] = {
+                  ...target,
+                  toolCalls: (target.toolCalls ?? []).map((tc) =>
+                    tc.id === event.id
+                      ? {
+                          ...tc,
+                          output: event.output,
+                          status: event.isError ? "error" : "done",
+                          isError: event.isError,
+                        }
+                      : tc
+                  ),
+                };
+              }
               break;
             }
             case "permission_request": {
@@ -482,20 +633,47 @@ export function useRemoteSync({
             case "usage":
               usage = { ...usage, ...event.stats };
               break;
-            case "error":
+            case "error": {
+              const now = Date.now();
+              const last = messages[messages.length - 1];
+              if (last && last.role === "assistant" && last.isStreaming) {
+                messages[messages.length - 1] = {
+                  ...last,
+                  isStreaming: false,
+                  completedAt: last.completedAt ?? now,
+                };
+              }
               messages.push({
                 id: makeId(),
                 role: "assistant",
                 content: event.message,
-                createdAt: Date.now(),
+                createdAt: now,
                 isError: true,
               });
               status = "error";
               break;
+            }
             case "done": {
-              const last = messages[messages.length - 1];
-              if (last && last.role === "assistant" && last.isStreaming) {
-                messages[messages.length - 1] = { ...last, isStreaming: false };
+              const now = Date.now();
+              for (let i = 0; i < messages.length; i++) {
+                const m = messages[i];
+                const hasRunningTool = Boolean(
+                  m.toolCalls?.some((tc) => tc.status === "running")
+                );
+                if (m.isStreaming || hasRunningTool) {
+                  messages[i] = {
+                    ...m,
+                    isStreaming: false,
+                    completedAt: m.completedAt ?? now,
+                    toolCalls: hasRunningTool
+                      ? m.toolCalls?.map((tc) =>
+                          tc.status === "running"
+                            ? { ...tc, status: "done" as const }
+                            : tc
+                        )
+                      : m.toolCalls,
+                  };
+                }
               }
               if (status !== "error") status = "idle";
               break;
