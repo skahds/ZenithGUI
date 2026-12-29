@@ -35,6 +35,7 @@
     "targets": "all",
     "resources": [
       "resources/kenari-flash-effort.yml",
+      "resources/dsh-compact.mjs",
       "resources/whisper"
     ],
     "icon": [

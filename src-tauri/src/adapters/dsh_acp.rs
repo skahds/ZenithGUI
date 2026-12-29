@@ -1,14 +1,14 @@
 use super::{
     build_command, emit_event, kill_process_tree, resolve_cli, validate_cwd, NormalizedEvent,
-    UsagePatch,
+    SubprocessManager, UsagePatch,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -641,6 +641,230 @@ impl DshAcpManager {
 
         Ok(())
     }
+
+    pub fn start_compact(
+        &self,
+        app: AppHandle,
+        tab_id: String,
+        run_id: String,
+        model: String,
+        project_path: String,
+        session_id: Option<String>,
+    ) -> Result<(), String> {
+        let cwd = validate_cwd(&project_path)?;
+        let cwd_str = cwd.to_string_lossy().to_string();
+        let session_id = session_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Start a dsh conversation before compacting.".to_string())?;
+        let exe = resolve_cli("dsh")
+            .ok_or_else(|| "CLI 'dsh' not found on PATH or standard install locations.".to_string())?;
+        let plugin_path = resolve_resource_path(&app, "resources/dsh-compact.mjs")
+            .ok_or_else(|| "Bundled resource 'resources/dsh-compact.mjs' was not found.".to_string())?;
+
+        // Close any warm dsh ACP session for this tab first so it releases the
+        // session write lease and reloads the compacted log on the next turn.
+        self.close_tab(&tab_id);
+
+        let patch_guard = TempPatchGuard::create(&build_compact_patch_yaml(&plugin_path))?;
+        let mut args = build_acp_args(&app);
+        args.push("--patch".to_string());
+        args.push(patch_guard.path.to_string_lossy().to_string());
+
+        let mut cmd = build_command(&exe, &args, &cwd);
+        cmd.stdin(Stdio::null());
+        cmd.env("ZENITH_DSH_COMPACT_SESSION_ID", &session_id);
+        cmd.env("ZENITH_DSH_COMPACT_CWD", &cwd_str);
+        if !model.trim().is_empty() {
+            cmd.env("ZENITH_DSH_COMPACT_MODEL", model.trim());
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn '{} --profile acp' for compaction: {}", exe.display(), e))?;
+
+        let pid = child.id();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        app.state::<SubprocessManager>().register(
+            &tab_id,
+            run_id.clone(),
+            pid,
+            Arc::clone(&cancelled),
+            None,
+        );
+
+        thread::spawn(move || {
+            let _patch_guard = patch_guard;
+            let stderr_handle = child
+                .stderr
+                .take()
+                .map(|pipe| thread::spawn(move || super::drain_stderr_capped(pipe)));
+
+            let mut compact_result: Option<DshCompactResult> = None;
+            if let Some(stdout) = child.stdout.take() {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Some(parsed) = parse_compact_result_line(&line) {
+                        compact_result = Some(parsed);
+                    }
+                }
+            }
+
+            let status = child.wait();
+            let stderr_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+
+            app.state::<SubprocessManager>()
+                .unregister_if_match(&tab_id, &run_id);
+
+            if cancelled.load(Ordering::SeqCst) {
+                return;
+            }
+
+            let emit = |ev| emit_event(&app, &tab_id, &run_id, ev);
+            match compact_result {
+                Some(res) if res.ok => {
+                    emit(NormalizedEvent::Init {
+                        session_id,
+                        harness: "dsh".to_string(),
+                        model,
+                        cwd: cwd_str,
+                    });
+                    if let Some(stats) = res.usage {
+                        emit(NormalizedEvent::Usage { stats });
+                    }
+                    emit(NormalizedEvent::MessageDone { text: res.message });
+                }
+                Some(res) => {
+                    emit(NormalizedEvent::Error {
+                        message: res.message,
+                    });
+                }
+                None => {
+                    let detail = stderr_text.trim();
+                    let message = if !detail.is_empty() {
+                        format!("dsh compaction failed:\n{}", detail)
+                    } else if let Ok(exit) = status {
+                        format!("dsh compaction exited without a result ({})", exit)
+                    } else {
+                        "dsh compaction stopped unexpectedly.".to_string()
+                    };
+                    emit(NormalizedEvent::Error { message });
+                }
+            }
+            emit(NormalizedEvent::Done);
+        });
+
+        Ok(())
+    }
+}
+
+struct DshCompactResult {
+    ok: bool,
+    message: String,
+    usage: Option<UsagePatch>,
+}
+
+struct TempPatchGuard {
+    path: PathBuf,
+}
+
+impl TempPatchGuard {
+    fn create(contents: &str) -> Result<Self, String> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = format!("zenith-dsh-compact-{}-{}.yml", std::process::id(), nonce);
+        let path = env::temp_dir().join(file_name);
+        std::fs::write(&path, contents)
+            .map_err(|e| format!("Failed to write temporary dsh compact patch: {}", e))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempPatchGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn resolve_resource_path(app: &AppHandle, resource: &str) -> Option<PathBuf> {
+    app.path()
+        .resource_dir()
+        .ok()
+        .map(|dir| dir.join(resource))
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            cfg!(debug_assertions)
+                .then(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(resource))
+                .filter(|path| path.is_file())
+        })
+}
+
+fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    encoded.push_str("file://");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                encoded.push_str(&format!("%{:02X}", byte));
+            }
+        }
+    }
+    encoded
+}
+
+fn build_compact_patch_yaml(plugin_path: &Path) -> String {
+    let url = path_to_file_url(plugin_path).replace('\'', "''");
+    format!(
+        "- id: acp-app-startup\n  disabled: true\n- id: acp\n  disabled: true\n- insert:\n    - id: zenith-dsh-compact\n      name: '{}'\n",
+        url
+    )
+}
+
+fn parse_compact_result_line(line: &str) -> Option<DshCompactResult> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    if val.get("type").and_then(Value::as_str) != Some("zenith_compact_result") {
+        return None;
+    }
+    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let message = val
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if ok {
+                "dsh context compacted.".to_string()
+            } else {
+                "dsh compaction failed.".to_string()
+            }
+        });
+    let context_used = val.get("afterTokens").and_then(Value::as_u64);
+    let context_limit = val.get("contextLimit").and_then(Value::as_u64);
+    let usage = if context_used.is_some() || context_limit.is_some() {
+        Some(UsagePatch {
+            input_tokens: None,
+            output_tokens: None,
+            context_used,
+            context_limit,
+            cost_usd: None,
+        })
+    } else {
+        None
+    };
+    Some(DshCompactResult { ok, message, usage })
 }
 
 fn sess_lock(sess: &DshAcpSession) -> std::sync::MutexGuard<'_, DshSessionShared> {
@@ -668,18 +892,7 @@ fn build_acp_args(app: &AppHandle) -> Vec<String> {
         args.push("--patch".to_string());
         args.push(patch_path.to_string_lossy().to_string());
         if std::fs::read_to_string(&patch_path).is_ok_and(|s| needs_kenari_efforts(&s)) {
-            let resource = "resources/kenari-flash-effort.yml";
-            let overlay = app
-                .path()
-                .resource_dir()
-                .ok()
-                .map(|dir| dir.join(resource))
-                .filter(|path| path.is_file())
-                .or_else(|| {
-                    cfg!(debug_assertions)
-                        .then(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(resource))
-                });
-            if let Some(path) = overlay {
+            if let Some(path) = resolve_resource_path(app, "resources/kenari-flash-effort.yml") {
                 args.extend(["--patch".into(), path.to_string_lossy().into_owned()]);
             }
         }
@@ -1674,5 +1887,36 @@ mod tests {
         assert_eq!(allow["result"]["outcome"]["optionId"], "allow-once");
         let deny = build_permission_response_value(&pending, "deny");
         assert_eq!(deny["result"]["outcome"]["optionId"], "reject-once");
+    }
+
+    #[test]
+    fn builds_compact_patch_yaml_and_encodes_spaces() {
+        let yaml = build_compact_patch_yaml(Path::new(r"C:\Program Files\Zenith\dsh-compact.mjs"));
+        assert!(yaml.contains("id: acp-app-startup"));
+        assert!(yaml.contains("id: acp"));
+        assert!(yaml.contains("name: 'file:///C:/Program%20Files/Zenith/dsh-compact.mjs'"));
+    }
+
+    #[test]
+    fn parses_dsh_compact_result_lines() {
+        assert!(parse_compact_result_line("plain log output").is_none());
+        assert!(parse_compact_result_line(r#"{"type":"other","ok":true}"#).is_none());
+
+        let ok = parse_compact_result_line(
+            r#"{"type":"zenith_compact_result","ok":true,"afterTokens":4200,"contextLimit":1000000,"message":"Compacted 8 history items (~12,000 tokens)."}"#,
+        )
+        .expect("expected ok compact result");
+        assert!(ok.ok);
+        assert_eq!(ok.message, "Compacted 8 history items (~12,000 tokens).");
+        let usage = ok.usage.expect("expected usage patch");
+        assert_eq!(usage.context_used, Some(4200));
+        assert_eq!(usage.context_limit, Some(1_000_000));
+
+        let err = parse_compact_result_line(
+            r#"{"type":"zenith_compact_result","ok":false,"message":"dsh session not found."}"#,
+        )
+        .expect("expected error compact result");
+        assert!(!err.ok);
+        assert_eq!(err.message, "dsh session not found.");
     }
 }

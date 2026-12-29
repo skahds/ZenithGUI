@@ -247,21 +247,34 @@ fn start_cli_compact(
         codex::start_compact(app, tab_id, run_id.clone(), model, project_path, session_id)?;
         return Ok(StartRunResult { run_id });
     }
-    if (harness == "dsh" || harness == "opencode") && should_use_opencode(&harness, &model) {
+    if harness == "dsh" || harness == "opencode" {
         let run_id = next_run_id(&tab_id);
-        let oc_manager = app.state::<opencode_acp::OpencodeAcpManager>();
-        let routed_sid = strip_foreign_session_id(session_id, true);
-        oc_manager.start_run(
-            app.clone(),
-            tab_id,
-            run_id.clone(),
-            model,
-            project_path,
-            "/compact".to_string(),
-            routed_sid,
-            Some("ask".to_string()),
-            None,
-        )?;
+        let use_oc = should_use_opencode(&harness, &model);
+        let routed_sid = strip_foreign_session_id(session_id, use_oc);
+        if use_oc {
+            let oc_manager = app.state::<opencode_acp::OpencodeAcpManager>();
+            oc_manager.start_run(
+                app.clone(),
+                tab_id,
+                run_id.clone(),
+                model,
+                project_path,
+                "/compact".to_string(),
+                routed_sid,
+                Some("ask".to_string()),
+                None,
+            )?;
+        } else {
+            let dsh_manager = app.state::<dsh_acp::DshAcpManager>();
+            dsh_manager.start_compact(
+                app.clone(),
+                tab_id,
+                run_id.clone(),
+                model,
+                project_path,
+                routed_sid,
+            )?;
+        }
         return Ok(StartRunResult { run_id });
     }
 
