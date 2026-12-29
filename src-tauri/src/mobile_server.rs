@@ -6,6 +6,7 @@ use crate::{
     load_app_state_unlocked, save_app_state_with_value_unlocked,
     save_clipboard_attachment, state_file_lock, write_state_file_only_unlocked,
 };
+use flate2::{write::GzEncoder, Compression};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::hash_map::RandomState;
@@ -611,9 +612,19 @@ fn write_response_with_cache(
     content_type: &str,
     cache_control: &str,
     body: &[u8],
+    gzip: bool,
 ) {
+    let compressed = if gzip && body.len() >= 1024 {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(body).and_then(|_| encoder.finish()).ok()
+            .filter(|bytes| bytes.len() < body.len())
+    } else {
+        None
+    };
+    let encoding = if compressed.is_some() { "Content-Encoding: gzip\r\n" } else { "" };
+    let body = compressed.as_deref().unwrap_or(body);
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\n{encoding}Vary: Accept-Encoding\r\nContent-Length: {}\r\nCache-Control: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         body.len(),
@@ -625,7 +636,7 @@ fn write_response_with_cache(
 }
 
 fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
-    write_response_with_cache(stream, status, content_type, "no-store", body);
+    write_response_with_cache(stream, status, content_type, "no-store", body, false);
 }
 
 fn write_json(stream: &mut TcpStream, status: &str, value: &Value) {
@@ -637,15 +648,38 @@ fn write_error(stream: &mut TcpStream, status: &str, message: &str) {
     write_json(stream, status, &json!({ "error": message }));
 }
 
-fn handle_sse(mut stream: TcpStream, manager: MobileServerManager) {
-    let _ = stream.set_write_timeout(Some(SSE_WRITE_TIMEOUT));
+fn write_mobile_snapshot(stream: &mut TcpStream, state: &Value, gzip: bool) {
+    let mobile = state_for_mobile(state);
+    if gzip {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        if serde_json::to_writer(&mut encoder, &mobile).is_ok() {
+            if let Ok(body) = encoder.finish() {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+                return;
+            }
+        }
+    }
+    write_json(stream, "200 OK", &mobile);
+}
 
-    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\nX-Accel-Buffering: no\r\n\r\n";
+fn handle_sse(mut stream: TcpStream, manager: MobileServerManager, gzip: bool) {
+    let _ = stream.set_write_timeout(Some(SSE_WRITE_TIMEOUT));
+    let encoding = if gzip { "Content-Encoding: gzip\r\n" } else { "" };
+    let header = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{encoding}Cache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nX-Accel-Buffering: no\r\n\r\n");
     if stream.write_all(header.as_bytes()).is_err() {
         return;
     }
-    let _ = stream.write_all(b": connected\n\n");
-    let _ = stream.flush();
+    // Flush each event so the browser can deliver deltas immediately.
+    let mut stream: Box<dyn Write> = if gzip {
+        Box::new(GzEncoder::new(stream, Compression::fast()))
+    } else {
+        Box::new(stream)
+    };
 
     let client_id = NEXT_SSE_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::sync_channel::<Arc<str>>(SSE_CHANNEL_CAPACITY);
@@ -660,6 +694,9 @@ fn handle_sse(mut stream: TcpStream, manager: MobileServerManager) {
         count: Arc::clone(&manager.sse_client_count),
     };
 
+    if stream.write_all(b": connected\n\n").is_err() || stream.flush().is_err() {
+        return;
+    }
     loop {
         match rx.recv_timeout(Duration::from_secs(15)) {
             Ok(frame) => {
@@ -761,9 +798,12 @@ fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerMan
         return;
     }
 
+    let gzip = headers.get("accept-encoding").is_some_and(|enc| {
+        enc.split(',').any(|item| item.trim().eq_ignore_ascii_case("gzip"))
+    });
     // Authenticated API routes (token already verified above)
     if path.starts_with("/api/") {
-        handle_api(&mut out, &method, &path, &query, &body, &app, &manager);
+        handle_api(&mut out, &method, &path, &query, &body, &app, &manager, gzip);
         return;
     }
 
@@ -878,6 +918,8 @@ fn handle_connection(stream: TcpStream, app: AppHandle, manager: MobileServerMan
                 mime_for_path(&file_path),
                 cache_control,
                 &bytes,
+                gzip && matches!(file_path.extension().and_then(|s| s.to_str()),
+                    Some("js" | "mjs" | "css" | "html" | "svg")),
             );
         }
         Err(_) => {
@@ -1343,6 +1385,7 @@ fn handle_api(
     body: &[u8],
     app: &AppHandle,
     manager: &MobileServerManager,
+    gzip: bool,
 ) {
     match (method, path) {
         ("GET", "/api/ping") => {
@@ -1351,7 +1394,7 @@ fn handle_api(
         ("GET", "/api/events") => {
             if let Ok(cloned) = out.try_clone() {
                 let _ = cloned.set_write_timeout(Some(SSE_WRITE_TIMEOUT));
-                handle_sse(cloned, manager.clone());
+                handle_sse(cloned, manager.clone(), gzip);
             }
         }
         ("GET", "/api/theme") => {
@@ -1359,7 +1402,7 @@ fn handle_api(
         }
         ("GET", "/api/state") => {
             if let Some(live) = manager.get_live_state() {
-                write_json(out, "200 OK", &state_for_mobile(&live));
+                write_mobile_snapshot(out, &live, gzip);
                 return;
             }
             let loaded = {
@@ -1369,7 +1412,7 @@ fn handle_api(
             match loaded {
                 Ok(Some(raw)) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                        write_json(out, "200 OK", &state_for_mobile(&val));
+                        write_mobile_snapshot(out, &val, gzip);
                     } else {
                         write_json(out, "200 OK", &Value::Null);
                     }
@@ -1398,15 +1441,16 @@ fn handle_api(
                     .close_tab(cid);
                 let _ = app.state::<SubprocessManager>().cancel(cid);
             }
-            let save_res: Result<Arc<Value>, String> = {
+            let save_res = (|| -> Result<Arc<Value>, String> {
                 let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
-                let current_val: Option<Arc<Value>> = manager.get_live_state().or_else(|| {
-                    load_app_state_unlocked(app)
-                        .ok()
-                        .flatten()
-                        .and_then(|s| serde_json::from_str(&s).ok())
-                        .map(Arc::new)
-                });
+                // A partial update must never replace an unreadable workspace.
+                let current_val = match manager.get_live_state() {
+                    Some(live) => Some(live),
+                    None => load_app_state_unlocked(app)?
+                        .map(|s| serde_json::from_str::<Value>(&s).map(Arc::new))
+                        .transpose()
+                        .map_err(|e| format!("Cannot load workspace: {e}"))?,
+                };
                 let merged = match current_val {
                     Some(ref cur) => merge_mobile_state_with_desktop(cur, &parsed, close_tab_id),
                     None => parsed,
@@ -1423,7 +1467,7 @@ fn handle_api(
                     }
                     Err(e) => Err(format!("Serialize error: {}", e)),
                 }
-            };
+            })();
             // save_app_state_with_value_unlocked persists to disk and broadcasts "state-updated" to SSE clients
             match save_res {
                 Ok(merged) => {
@@ -1436,11 +1480,13 @@ fn handle_api(
                     } else {
                         let _ = app.emit("mobile-state-updated", merged.as_ref());
                     }
-                    write_json(
-                        out,
-                        "200 OK",
-                        &json!({ "ok": true, "state": state_for_mobile(&merged) }),
-                    );
+                    if query.get("ack").is_some_and(|value| value == "1") {
+                        write_json(out, "200 OK", &json!({ "ok": true }));
+                    } else {
+                        write_json(out, "200 OK", &json!({
+                            "ok": true, "state": state_for_mobile(&merged)
+                        }));
+                    }
                 }
                 Err(e) => write_error(out, "500 Internal Server Error", &e),
             }
@@ -1827,6 +1873,103 @@ fn handle_api(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_events_are_readable_before_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        reader.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (writer, _) = listener.accept().unwrap();
+        let manager = MobileServerManager::default();
+        let server = manager.clone();
+        let worker = thread::spawn(move || handle_sse(writer, server, true));
+        let mut response = BufReader::new(reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(response.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut decoded = flate2::read::GzDecoder::new(response);
+        let mut greeting = [0; b": connected\n\n".len()];
+        decoded.read_exact(&mut greeting).unwrap();
+        assert_eq!(&greeting, b": connected\n\n");
+        manager.broadcast_raw_event("cli-event", "{}");
+        let mut frame = [0; b"event: cli-event\ndata: {}\n\n".len()];
+        decoded.read_exact(&mut frame).unwrap();
+        assert_eq!(&frame, b"event: cli-event\ndata: {}\n\n");
+        manager.sse_clients.lock().unwrap().clear();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn static_asset_preserves_cache_headers_and_negotiates_gzip() {
+        let asset = b"function render() {}\n".repeat(512);
+        for gzip in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut writer, _) = listener.accept().unwrap();
+            write_response_with_cache(&mut writer, "200 OK", "application/javascript",
+                "public, immutable", &asset, gzip);
+            drop(writer);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let (header, body) = bytes.split_at(end);
+            let header = std::str::from_utf8(header).unwrap();
+            assert!(header.contains("Vary: Accept-Encoding"));
+            assert!(header.contains("Cache-Control: public, immutable"));
+            assert!(header.contains(&format!("Content-Length: {}\r\n", body.len())));
+            assert_eq!(header.contains("Content-Encoding: gzip"), gzip);
+            if gzip {
+                assert!(body.len() < asset.len());
+                let mut decoded = Vec::new();
+                flate2::read::GzDecoder::new(body).read_to_end(&mut decoded).unwrap();
+                assert_eq!(decoded, asset);
+            } else {
+                assert_eq!(body, asset);
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_snapshot_round_trips_without_closed_tabs() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut writer, _) = listener.accept().unwrap();
+        let state = json!({"tabs": [{"text": "test".repeat(8192)}], "closedTabs": [1]});
+        write_mobile_snapshot(&mut writer, &state, true);
+        drop(writer);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let (header, body) = bytes.split_at(end);
+        assert!(std::str::from_utf8(header).unwrap().contains("Content-Encoding: gzip"));
+        assert!(body.len() < 1024);
+        let decoded: Value = serde_json::from_reader(flate2::read::GzDecoder::new(body)).unwrap();
+        assert_eq!(decoded, state_for_mobile(&state));
+    }
+
+    #[test]
+    fn create_then_send_from_phone_preserves_unrelated_desktop_chat() {
+        let original = json!({"id":"desktop", "messages":[{"id":"m"}], "status":"running"});
+        let desktop = json!({"tabs":[original], "activeTabId":"desktop", "projects":[]});
+        let mut patch = json!({
+            "tabs":[{"id":"phone","projectId":"p","harness":"agy","messages":[],"status":"idle"}],
+            "projects":[{"id":"p","path":"D:/project"}], "activeTabId":"phone"
+        });
+        let created = merge_mobile_state_with_desktop(&desktop, &patch, None);
+        patch["tabs"][0]["messages"] = json!([{"role":"user","id":"first"}]);
+        patch["tabs"][0]["status"] = json!("running");
+        patch["tabs"][0]["updatedAt"] = json!(10);
+        let sent = merge_mobile_state_with_desktop(&created, &patch, None);
+        assert_eq!(sent["tabs"][0], original);
+        assert_eq!(sent["tabs"][1]["messages"], patch["tabs"][0]["messages"]);
+        assert_eq!(sent["projects"], patch["projects"]);
+        assert_eq!(sent["activeTabId"], "desktop");
+    }
 
     #[test]
     fn state_for_mobile_strips_closed_tabs() {

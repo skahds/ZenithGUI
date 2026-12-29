@@ -51,6 +51,8 @@ export default function MobileApp() {
 
   const {
     connected,
+    syncError,
+    setSyncError,
     loading,
     state,
     setState,
@@ -82,6 +84,7 @@ export default function MobileApp() {
   // New chat modal state
   const [discoveredProjects, setDiscoveredProjects] = useState<DiscoveredProject[]>([]);
   const [selectedProjectPath, setSelectedProjectPath] = useState("");
+  const [creatingChat, setCreatingChat] = useState(false);
   const [projectSearch, setProjectSearch] = useState("");
   const [showCustomPath, setShowCustomPath] = useState(false);
   const [newHarness, setNewHarness] = useState<HarnessKind>("agy");
@@ -122,25 +125,23 @@ export default function MobileApp() {
     [state?.tabs]
   );
 
-  const pendingPermCountByTab = useMemo(() => {
-    const map = new Map<string, number>();
+  const pendingByTab = useMemo(() => {
+    const map = new Map<string, { count: number; first: number }>();
     for (const tab of state?.tabs ?? []) {
-      const count = tab.messages.reduce(
-        (sum, m) =>
-          sum +
-          (m.permissionRequests?.filter((p) => p.status === "pending").length ??
-            0),
-        0
-      );
-      map.set(tab.id, count);
+      let count = 0;
+      let first = -1;
+      tab.messages.forEach((message, index) => {
+        if (!message.permissionRequests) return;
+        for (const request of message.permissionRequests) {
+          if (request.status !== "pending") continue;
+          if (!count) first = index;
+          count++;
+        }
+      });
+      if (count) map.set(tab.id, { count, first });
     }
     return map;
   }, [state?.tabs]);
-
-  const pendingPermCount = useCallback(
-    (tab: TabSession): number => pendingPermCountByTab.get(tab.id) ?? 0,
-    [pendingPermCountByTab]
-  );
 
   const allProjectChoices = useMemo(() => {
     const saved = (state?.projects ?? []).map((p) => ({
@@ -322,7 +323,7 @@ export default function MobileApp() {
       const nextState: PersistedState = { ...state, tabs: nextTabs };
       setComposerText("");
       setDraftAttachments([]);
-      const saved = await persistState(nextState);
+      const saved = await persistState(nextState, { changedTabId: activeTab.id });
       if (!saved) {
         setComposerText(prevText);
         setDraftAttachments(prevAttachments);
@@ -382,7 +383,7 @@ export default function MobileApp() {
               : t
           ),
         };
-        await persistState(recoveredState);
+        await persistState(recoveredState, { changedTabId: activeTab.id });
       }
     } finally {
       sendingRef.current = false;
@@ -405,7 +406,7 @@ export default function MobileApp() {
     const nextTabs = state.tabs.map((t) =>
       t.id === activeTab.id ? { ...t, status: "compacting" as const } : t
     );
-    const saved = await persistState({ ...state, tabs: nextTabs });
+    const saved = await persistState({ ...state, tabs: nextTabs }, { changedTabId: activeTab.id });
     if (!saved) return;
     prepareForNewRun(activeTab.id);
     try {
@@ -429,7 +430,7 @@ export default function MobileApp() {
               ? { ...t, status: "idle" as const, updatedAt: Date.now() }
               : t
           ),
-        });
+        }, { changedTabId: activeTab.id });
       }
     }
   };
@@ -602,21 +603,14 @@ export default function MobileApp() {
     setProjectSearch("");
     setShowCustomPath(false);
     setSheet("new");
+    setSelectedProjectPath(prev => prev || activeProject?.path || state?.projects[0]?.path || "");
+    void mobileApi.discoverProjects(token).then(discovered => {
+      setDiscoveredProjects(discovered);
+      setSelectedProjectPath(prev => prev || discovered[0]?.path || "");
+    }).catch(() => {});
     const reqSeq = ++modelsReqSeqRef.current;
     try {
-      const [discovered, models] = await Promise.all([
-        mobileApi.discoverProjects(token),
-        mobileApi.getModels(token, newHarness).catch(() => []),
-      ]);
-      setDiscoveredProjects(discovered);
-      if (!selectedProjectPath) {
-        setSelectedProjectPath(
-          activeProject?.path ??
-            state?.projects[0]?.path ??
-            discovered[0]?.path ??
-            ""
-        );
-      }
+      const models = await mobileApi.getModels(token, newHarness);
       if (reqSeq !== modelsReqSeqRef.current) return;
       setModelOptions(models);
       if (models.length > 0 && !newModel) {
@@ -624,7 +618,7 @@ export default function MobileApp() {
         const first = grouped[0];
         if (first) {
           const picked = pickBestVariant(first.variants, "medium");
-          setNewModel(picked.id);
+          setNewModel(current => current || picked.id);
           setNewEffort("");
         }
       }
@@ -662,7 +656,19 @@ export default function MobileApp() {
   };
 
   const handleCreateChat = async () => {
-    if (!state || !selectedProjectPath.trim()) return;
+    if (creatingChat || !state || !selectedProjectPath.trim()) return;
+    setCreatingChat(true);
+    setBannerError(null);
+    try {
+      await createChat(state);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingChat(false);
+    }
+  };
+
+  const createChat = async (state: PersistedState) => {
     const normPath = selectedProjectPath.trim();
     let project = state.projects.find(
       (p) => p.path.toLowerCase() === normPath.toLowerCase()
@@ -677,6 +683,8 @@ export default function MobileApp() {
         setBannerError(err instanceof Error ? err.message : String(err));
         return;
       }
+      state = stateRef.current ?? state;
+      projects = state.projects;
       project = projects.find(
         (p) => p.path.toLowerCase() === resolvedPath.toLowerCase()
       );
@@ -694,7 +702,7 @@ export default function MobileApp() {
     const tab = createNewTab({
       project,
       harness: newHarness,
-      model: newModel || HARNESS_META[newHarness].models[0] || "",
+      model: activeNewGroupInfo?.variant.id ?? "",
       effort: activeNewExplicitEfforts?.[newExplicitEffortIndex],
       approvalMode: newApprovalMode,
       index: state.tabs.length,
@@ -705,8 +713,8 @@ export default function MobileApp() {
       tabs: [...state.tabs, tab],
       activeTabId: tab.id,
     };
-    setSheet("none");
-    await persistState(next, { preferLocalActive: true });
+    const saved = await persistState(next, { changedTabId: tab.id, preferLocalActive: true, creating: true });
+    if (saved) setSheet("none");
   };
 
   const openHistorySheet = async () => {
@@ -774,7 +782,7 @@ export default function MobileApp() {
           tabs: [...state.tabs, tab],
           activeTabId: tab.id,
         },
-        { preferLocalActive: true }
+        { changedTabId: tab.id, preferLocalActive: true }
       );
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
@@ -927,7 +935,7 @@ export default function MobileApp() {
           </span>
         </button>
         <div className="m-header-actions">
-          {!connected && (
+          {!connected && !loading && (
             <button
               type="button"
               className="m-reconnect-pill"
@@ -946,19 +954,20 @@ export default function MobileApp() {
           <button className="m-icon-btn" onClick={openGitSheet} title="Git commit & push">
             Git
           </button>
-          <button className="m-icon-btn accent" onClick={openNewChatSheet} title="New chat">
-            +
+          <button className="m-icon-btn accent" onClick={state ? openNewChatSheet : forceReconnect}
+            disabled={loading} title={state ? "New chat" : "Retry loading chats"}>
+            {loading ? "…" : state ? "+" : "Retry"}
           </button>
         </div>
       </header>
 
-      {bannerError && (
-        <div className="m-error-banner">
-          <span>{bannerError}</span>
+      {(bannerError || syncError) && (
+        <div className="m-error-banner" role="alert">
+          <span>{bannerError || syncError}</span>
           <button
             className="m-icon-btn"
             style={{ height: 24, padding: "0 8px" }}
-            onClick={() => setBannerError(null)}
+            onClick={() => bannerError ? setBannerError(null) : setSyncError(null)}
           >
             Dismiss
           </button>
@@ -966,6 +975,7 @@ export default function MobileApp() {
       )}
 
       <MobileTabsBar
+        pendingByTab={pendingByTab}
         tabs={state?.tabs ?? []}
         activeTab={activeTab}
         activeProject={activeProject}
@@ -978,6 +988,10 @@ export default function MobileApp() {
       />
 
       <MobileChatStream
+        key={activeTab?.id}
+        firstPending={activeTab ? pendingByTab.get(activeTab.id)?.first : undefined}
+        unavailable={!state}
+        onRetry={forceReconnect}
         loading={loading}
         activeTab={activeTab}
         activeProject={activeProject}
@@ -1026,7 +1040,7 @@ export default function MobileApp() {
               ) : (
                 (state?.tabs ?? []).map((tab) => {
                   const proj = state?.projects.find((p) => p.id === tab.projectId);
-                  const pending = pendingPermCount(tab);
+                  const pending = pendingByTab.get(tab.id)?.count ?? 0;
                   const isTabBusy =
                     tab.status === "running" || tab.status === "compacting";
                   const limit =
@@ -1117,11 +1131,11 @@ export default function MobileApp() {
 
       {/* New Chat Sheet */}
       {sheet === "new" && (
-        <div className="m-sheet-backdrop" onClick={() => setSheet("none")}>
+        <div className="m-sheet-backdrop" onClick={() => !creatingChat && setSheet("none")}>
           <div className="m-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="m-sheet-header">
               <span>New Chat</span>
-              <button className="m-icon-btn" onClick={() => setSheet("none")}>
+              <button className="m-icon-btn" disabled={creatingChat} onClick={() => setSheet("none")}>
                 Close
               </button>
             </div>
@@ -1223,6 +1237,7 @@ export default function MobileApp() {
                     setNewEffort(modelEffort(effectiveNewModels, picked.id, newEffort) ?? "");
                   }}
                 >
+                  {!groupedNewModels.length && <option value="">CLI default</option>}
                   {groupedNewModels.map((grp) => (
                     <option key={grp.key} value={grp.key}>
                       {grp.baseLabel}
@@ -1324,12 +1339,13 @@ export default function MobileApp() {
                 </div>
               </div>
 
+              {bannerError && <div role="alert" className="m-error-banner">{bannerError}</div>}
               <button
                 className="m-btn primary"
-                disabled={!selectedProjectPath.trim()}
+                disabled={creatingChat || !state || !selectedProjectPath.trim()}
                 onClick={handleCreateChat}
               >
-                Create Chat
+                {creatingChat ? "Creating…" : "Create Chat"}
               </button>
             </div>
           </div>

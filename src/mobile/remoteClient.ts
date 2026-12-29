@@ -119,19 +119,25 @@ export const mobileApi = {
   getTheme: (token: string) =>
     apiFetch<{ palette: ThemePalette | null }>("/api/theme", token),
 
-  getState: (token: string) =>
-    apiFetch<PersistedState | null>("/api/state", token),
+  getState: (token: string, signal?: AbortSignal) =>
+    apiFetch<PersistedState | null>("/api/state", token, { signal }),
 
-  saveState: (token: string, state: PersistedState, opts?: { closeTabId?: string }) => {
-    const qs = opts?.closeTabId
-      ? `?closeTabId=${encodeURIComponent(opts.closeTabId)}`
-      : "";
+  saveState: (token: string, state: PersistedState, opts: {
+    closeTabId?: string;
+    changedTabId?: string;
+    connected: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (opts.closeTabId) qs.set("closeTabId", opts.closeTabId);
+    // Connected clients already receive the merged snapshot on the event stream.
+    if (opts.connected) qs.set("ack", "1");
+    const tabs = state.tabs.filter(t => t.id === opts.changedTabId);
     return apiFetch<{ ok: boolean; state?: PersistedState | null }>(
-      `/api/state${qs}`,
+      `/api/state?${qs}`,
       token,
       {
         method: "POST",
-        body: JSON.stringify(state),
+        body: JSON.stringify({ ...state, tabs }),
       }
     );
   },

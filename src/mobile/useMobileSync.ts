@@ -51,8 +51,9 @@ export function useMobileSync({
   const pendingDeltasRef = useRef<Map<string, PendingDeltaSegment[]>>(new Map());
   const flushRafRef = useRef<number | null>(null);
   const catchUpTimerRef = useRef<number | null>(null);
-  const syncSeqRef = useRef(0);
-  const lastFullSyncAtRef = useRef(0);
+  const syncRequest = useRef<AbortController | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const catchUpPending = useRef(false);
   const reconnectRef = useRef<(() => void) | null>(null);
 
   const handleUnauthorized = () => {
@@ -177,6 +178,7 @@ export function useMobileSync({
     });
 
   const applyAuthoritativeState = (incoming: PersistedState) => {
+    setSyncError(null);
     flushPendingDeltas();
     setState((prev) => {
       const nextState = mergeWithRunTracking(prev, incoming);
@@ -185,20 +187,44 @@ export function useMobileSync({
     });
   };
 
+  const cancelSync = () => {
+    catchUpPending.current = false;
+    syncRequest.current?.abort();
+    syncRequest.current = null;
+  };
+
   const syncFromDesktop = () => {
-    if (!token) return;
-    lastFullSyncAtRef.current = Date.now();
-    const seq = ++syncSeqRef.current;
-    void mobileApi
-      .getState(token)
+    if (!token || syncRequest.current) return;
+    setSyncError(null);
+    const request = new AbortController();
+    syncRequest.current = request;
+    const timeout = window.setTimeout(() => {
+      if (syncRequest.current !== request) return;
+      cancelSync();
+      setLoading(false);
+      setSyncError("Loading chats timed out. Check your connection and retry.");
+    }, 30_000);
+    void mobileApi.getState(token, request.signal)
       .then((loaded) => {
-        if (seq !== syncSeqRef.current) return;
-        if (loaded) applyAuthoritativeState(loaded);
+        if (request.signal.aborted) return;
+        applyAuthoritativeState(loaded ?? {
+          version: 1, projects: [], tabs: [], activeTabId: null,
+        });
+        setLoading(false);
       })
       .catch((err) => {
-        if (seq !== syncSeqRef.current) return;
-        if (err instanceof UnauthorizedError) {
-          handleUnauthorized();
+        if (request.signal.aborted) return;
+        if (err instanceof UnauthorizedError) handleUnauthorized();
+        else setSyncError(err instanceof Error ? err.message : String(err));
+        setLoading(false);
+      })
+      .finally(() => {
+        window.clearTimeout(timeout);
+        if (syncRequest.current !== request) return;
+        syncRequest.current = null;
+        if (catchUpPending.current) {
+          catchUpPending.current = false;
+          syncFromDesktop();
         }
       });
   };
@@ -209,7 +235,9 @@ export function useMobileSync({
     }
     catchUpTimerRef.current = window.setTimeout(() => {
       catchUpTimerRef.current = null;
-      syncFromDesktop();
+      // A request started before the run ended can return an older snapshot.
+      if (syncRequest.current) catchUpPending.current = true;
+      else syncFromDesktop();
     }, delayMs);
   };
 
@@ -497,41 +525,24 @@ export function useMobileSync({
     let cancelled = false;
     setLoading(true);
     setAuthError(null);
-    lastFullSyncAtRef.current = Date.now();
+    syncFromDesktop();
+    let themeUpdated = false;
+    void mobileApi.getTheme(token).then(({ palette }) => {
+      if (!cancelled && !themeUpdated && palette) applyPaletteToDocument(palette);
+    }).catch(() => {});
 
-    Promise.all([
-      mobileApi.getState(token),
-      mobileApi.getTheme(token).catch(() => ({ palette: null })),
-    ])
-      .then(([loadedState, themeRes]) => {
-        if (cancelled) return;
-        if (themeRes.palette) {
-          applyPaletteToDocument(themeRes.palette);
-        }
-        const initial: PersistedState = loadedState ?? {
-          version: 1,
-          projects: [],
-          tabs: [],
-          activeTabId: null,
-        };
-        setState(initial);
-        stateRef.current = initial;
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        if (err instanceof UnauthorizedError) {
-          handleUnauthorized();
-        } else {
-          setBannerError(err instanceof Error ? err.message : String(err));
-        }
-        setLoading(false);
-      });
-
+    let interrupted = false;
     const sub = subscribeMobileEvents(token, {
       onStatusChange: (isConnected) => {
         setConnected(isConnected);
-        if (isConnected && Date.now() - lastFullSyncAtRef.current >= 2000) {
+        if (!isConnected) {
+          interrupted = true;
+        } else if (interrupted) {
+          // The server does not replay events missed during a disconnect.
+          interrupted = false;
+          cancelSync();
+          syncFromDesktop();
+        } else if (!stateRef.current && !syncRequest.current) {
           syncFromDesktop();
         }
       },
@@ -563,7 +574,12 @@ export function useMobileSync({
         applyCliEvent(tabId, event);
       },
       onStateUpdated: (nextState) => {
-        // Always catch up to desktop's authoritative state (keep local tab selection if still valid)
+        cancelSync();
+        setLoading(false);
+        if (catchUpTimerRef.current !== null) {
+          window.clearTimeout(catchUpTimerRef.current);
+          catchUpTimerRef.current = null;
+        }
         applyAuthoritativeState(nextState);
       },
       onPermissionResolved: ({ tabId, requestId, decision, status, toolName }) => {
@@ -609,6 +625,7 @@ export function useMobileSync({
       },
       onUnauthorized: handleUnauthorized,
       onThemeUpdated: (palette) => {
+        themeUpdated = true;
         applyPaletteToDocument(palette);
       },
     });
@@ -623,6 +640,7 @@ export function useMobileSync({
 
     return () => {
       cancelled = true;
+      cancelSync();
       reconnectRef.current = null;
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (flushRafRef.current !== null) {
@@ -639,20 +657,29 @@ export function useMobileSync({
   }, [token]);
 
   const forceReconnect = () => {
+    setBannerError(null);
+    if (!stateRef.current) setLoading(true);
+    cancelSync();
     reconnectRef.current?.();
     syncFromDesktop();
   };
 
   const persistState = async (
     next: PersistedState,
-    opts?: { closeTabId?: string; preferLocalActive?: boolean }
+    opts: { closeTabId?: string; changedTabId?: string; preferLocalActive?: boolean; creating?: boolean }
   ): Promise<boolean> => {
     flushPendingDeltas();
-    setState(next);
-    stateRef.current = next;
+    cancelSync();
+    const previous = stateRef.current;
+    if (!opts.creating) {
+      setState(next);
+      stateRef.current = next;
+    }
     try {
       const res = await mobileApi.saveState(token, next, {
-        closeTabId: opts?.closeTabId,
+        connected,
+        closeTabId: opts.closeTabId,
+        changedTabId: opts.changedTabId,
       });
       if (res?.state) {
         const canonical = res.state;
@@ -664,9 +691,30 @@ export function useMobileSync({
           stateRef.current = merged;
           return merged;
         });
+      } else if (opts.creating) {
+        // The stream may have delivered another snapshot while the save was pending.
+        // Keep its changes and select the confirmed tab even if its event arrives later.
+        setState(prev => {
+          if (!prev) return prev;
+          const tab = next.tabs.find(t => t.id === opts.changedTabId);
+          if (!tab) return prev;
+          const project = next.projects.find(p => p.id === tab.projectId);
+          return {
+            ...prev,
+            projects: project && !prev.projects.some(p => p.id === project.id)
+              ? [project, ...prev.projects] : prev.projects,
+            tabs: prev.tabs.some(t => t.id === tab.id) ? prev.tabs : [...prev.tabs, tab],
+            activeTabId: tab.id,
+          };
+        });
       }
       return true;
     } catch (err) {
+      if (stateRef.current === next) {
+        stateRef.current = previous;
+        setState(previous);
+      }
+      syncFromDesktop();
       if (err instanceof UnauthorizedError) {
         handleUnauthorized();
       } else {
@@ -678,6 +726,8 @@ export function useMobileSync({
 
   return {
     connected,
+    syncError,
+    setSyncError,
     loading,
     state,
     setState,

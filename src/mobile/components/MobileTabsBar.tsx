@@ -3,6 +3,7 @@ import type { Project, TabSession } from "../../types";
 import { formatTokens } from "../utils";
 
 interface MobileTabsBarProps {
+  pendingByTab: ReadonlyMap<string, { count: number }>;
   tabs: TabSession[];
   activeTab: TabSession | null;
   activeProject: Project | null;
@@ -15,6 +16,7 @@ interface MobileTabsBarProps {
 }
 
 export const MobileTabsBar = memo(function MobileTabsBar({
+  pendingByTab,
   tabs,
   activeTab,
   activeProject,
@@ -41,13 +43,7 @@ export const MobileTabsBar = memo(function MobileTabsBar({
       <nav className="m-tabs">
         {tabs.map((tab) => {
           const isActive = tab.id === activeTab?.id;
-          const pendingPerms = tab.messages.reduce(
-            (sum, m) =>
-              sum +
-              (m.permissionRequests?.filter((p) => p.status === "pending")
-                .length ?? 0),
-            0
-          );
+          const pendingPerms = pendingByTab.get(tab.id)?.count ?? 0;
           return (
             <button
               key={tab.id}

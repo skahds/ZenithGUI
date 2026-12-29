@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   ChatMessage,
   HarnessKind,
@@ -13,7 +13,10 @@ import { getMobileFileUrl } from "../remoteClient";
 import { basename, extractImagePaths } from "../utils";
 
 interface MobileChatStreamProps {
+  firstPending?: number;
   loading: boolean;
+  unavailable: boolean;
+  onRetry: () => void;
   activeTab: TabSession | null;
   activeProject: Project | null;
   token: string;
@@ -436,8 +439,13 @@ const MobileMessageItem = memo(function MobileMessageItem({
   );
 });
 
+const PAGE_SIZE = 40;
+
 export function MobileChatStream({
+  firstPending,
   loading,
+  unavailable,
+  onRetry,
   activeTab,
   activeProject,
   token,
@@ -447,6 +455,31 @@ export function MobileChatStream({
   const containerRef = useRef<HTMLElement | null>(null);
   const isNearBottomRef = useRef(true);
   const [showJumpBtn, setShowJumpBtn] = useState(false);
+  // The parent keys this component by tab. Keep the start fixed as replies arrive.
+  const messages = activeTab?.messages ?? [];
+  const [start, setStart] = useState(() => Math.max(0, messages.length - PAGE_SIZE));
+  const first = Math.min(
+    start, Math.max(0, messages.length - PAGE_SIZE), firstPending ?? messages.length
+  );
+  const anchor = useRef<{ node: Element; top: number } | null>(null);
+  const showEarlier = () => {
+    const node = containerRef.current?.querySelector(".m-msg");
+    if (node) anchor.current = { node, top: node.getBoundingClientRect().top };
+    isNearBottomRef.current = false;
+    setStart(Math.max(0, first - PAGE_SIZE));
+  };
+
+  useLayoutEffect(() => {
+    // Keep revealed messages visible after a permission is answered or history shrinks.
+    if (first < start) setStart(first);
+    const el = containerRef.current;
+    const previous = anchor.current;
+    anchor.current = null;
+    if (el && previous?.node.isConnected) {
+      el.scrollTop += previous.node.getBoundingClientRect().top - previous.top;
+      handleScroll();
+    }
+  }, [first, start]);
 
   const handleScroll = () => {
     const el = containerRef.current;
@@ -457,18 +490,9 @@ export function MobileChatStream({
     setShowJumpBtn(!near);
   };
 
-  // Snap to bottom when switching tabs
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-    isNearBottomRef.current = true;
-    setShowJumpBtn(false);
-  }, [activeTab?.id]);
-
   // Follow streaming/new messages ONLY when user is near bottom
   const lastMsg = activeTab?.messages[activeTab.messages.length - 1];
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isNearBottomRef.current) return;
     const el = containerRef.current;
     if (!el) return;
@@ -494,7 +518,12 @@ export function MobileChatStream({
     <div className="m-messages-wrap">
       <main className="m-messages" ref={containerRef} onScroll={handleScroll}>
         {loading ? (
-          <div className="m-empty">Loading chats…</div>
+          <div className="m-empty" role="status">Loading chats…</div>
+        ) : unavailable ? (
+          <div className="m-empty">
+            <p>Couldn’t load chats from the desktop.</p>
+            <button className="m-history-page" onClick={onRetry}>Retry</button>
+          </div>
         ) : !activeTab ? (
           <div className="m-empty">
             No active chats yet. Tap <strong>+</strong> to start a session.
@@ -504,16 +533,23 @@ export function MobileChatStream({
             Start a message in <strong>{activeProject?.name ?? "this chat"}</strong>.
           </div>
         ) : (
-          activeTab.messages.map((msg) => (
-            <MobileMessageItem
-              key={msg.id}
-              msg={msg}
-              harness={activeTab.harness}
-              token={token}
-              onPermission={onPermission}
-              onOpenLightbox={onOpenLightbox}
-            />
-          ))
+          <>
+            {first > 0 && (
+              <button type="button" className="m-history-page" onClick={showEarlier}>
+                Show {Math.min(first, PAGE_SIZE)} earlier {first === 1 ? "message" : "messages"}
+              </button>
+            )}
+            {messages.slice(first).map((msg) => (
+              <MobileMessageItem
+                key={msg.id}
+                msg={msg}
+                harness={activeTab.harness}
+                token={token}
+                onPermission={onPermission}
+                onOpenLightbox={onOpenLightbox}
+              />
+            ))}
+          </>
         )}
       </main>
       {showJumpBtn && (

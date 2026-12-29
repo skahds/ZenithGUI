@@ -301,7 +301,25 @@ textarea {
   -webkit-overflow-scrolling: touch;
 }
 
+.m-history-page {
+  align-self: center;
+  flex: none;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 24px;
+  background: var(--bg-panel);
+  color: var(--accent);
+  font-size: 14px;
+  touch-action: manipulation;
+}
+
+.m-history-page:active {
+  background: var(--bg-hover);
+}
+
 .m-jump-bottom {
+  min-height: 44px;
   position: absolute;
   right: 12px;
   bottom: 12px;
