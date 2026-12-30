@@ -4,6 +4,7 @@ pub mod claude;
 pub mod codex;
 pub mod dsh;
 pub mod dsh_acp;
+pub mod kenari;
 pub mod opencode_acp;
 
 use serde::{Deserialize, Serialize};

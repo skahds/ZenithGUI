@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { UiIcons } from "../icons";
+import { useKenariQuota } from "../hooks/useQuotaPolling";
 import {
   formatClaudeResetCountdown,
   formatResetCountdown,
@@ -111,7 +112,7 @@ interface UsageWindowRow {
 }
 
 interface UsageProviderGroup {
-  id: "agy" | "claude" | "codex";
+  id: "agy" | "claude" | "codex" | "kenari";
   name: string;
   plan?: string | null;
   logo: ReactNode;
@@ -183,8 +184,9 @@ export function SidebarUsagePanel({
   const [open, setOpen] = useState<boolean>(loadInitialOpen);
   const [quotaNowMs, setQuotaNowMs] = useState(() => Date.now());
 
+  const { quota: kenariQuota, loading: kenariLoading, refresh: refreshKenari } = useKenariQuota();
   const hasAnyQuota =
-    geminiQuotaRows.length > 0 || claudeQuota !== null || codexQuota !== null;
+    geminiQuotaRows.length > 0 || claudeQuota !== null || codexQuota !== null || kenariQuota !== null;
 
   useEffect(() => {
     try {
@@ -272,8 +274,22 @@ export function SidebarUsagePanel({
       }
     }
 
-    if (codexQuota && codexQuota.windows.length > 0) {
-      const rows: UsageWindowRow[] = codexQuota.windows.map((win) => {
+    for (const provider of [
+      {
+        id: "codex", name: "Codex", quota: codexQuota, logo: <OpenAiLogo />,
+        loading: codexUsageLoading, onRefresh: onRefreshCodex,
+      },
+      {
+        id: "kenari", name: "Kenari", quota: kenariQuota,
+        logo: <svg className="usage-logo" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+          <path d="M2 1v10M10 1 2 7m4-3 4 7" stroke="currentColor" strokeWidth="2" fill="none" />
+        </svg>,
+        loading: kenariLoading, onRefresh: refreshKenari,
+      },
+    ] as const) {
+      const { quota, ...card } = provider;
+      if (!quota?.windows.length) continue;
+      const rows: UsageWindowRow[] = quota.windows.map((win) => {
         const pct = Math.max(0, Math.min(100, Math.round(win.remaining)));
         return {
           key: win.windowLabel,
@@ -283,16 +299,14 @@ export function SidebarUsagePanel({
           level: levelFromPct(pct),
         };
       });
+      const minPct = Math.min(...rows.map((r) => r.pct));
       groups.push({
-        id: "codex",
-        name: "Codex",
-        plan: codexQuota.planType ? capitalize(codexQuota.planType) : null,
-        logo: <OpenAiLogo />,
-        level: codexQuotaLevel,
-        minPct: Math.min(...rows.map((r) => r.pct)),
-        tooltip: codexQuotaTooltip,
-        loading: codexUsageLoading,
-        onRefresh: onRefreshCodex,
+        ...card,
+        plan: quota.planType ? capitalize(quota.planType) : null,
+        level: card.id === "codex" ? codexQuotaLevel : levelFromPct(minPct),
+        minPct,
+        tooltip: card.id === "codex" ? codexQuotaTooltip
+          : "Kenari quota remaining. Refreshes every 60 seconds while visible.",
         rows,
       });
     }
@@ -314,6 +328,9 @@ export function SidebarUsagePanel({
     codexQuotaTooltip,
     codexUsageLoading,
     onRefreshCodex,
+    kenariQuota,
+    kenariLoading,
+    refreshKenari,
     quotaNowMs,
   ]);
 

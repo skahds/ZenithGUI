@@ -90,10 +90,7 @@ export async function fetchHarnessModels(
 export async function fetchHarnessAccountUsage(
   harness: HarnessKind
 ): Promise<string | null> {
-  if (
-    !isTauriRuntime() ||
-    (harness !== "agy" && harness !== "claude" && harness !== "codex")
-  ) {
+  if (!isTauriRuntime() || harness === "mock") {
     return null;
   }
   try {

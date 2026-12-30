@@ -1,10 +1,42 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchHarnessAccountUsage } from "../cliAdapter";
 import {
   parseAgyQuota,
   parseClaudeQuota,
   parseCodexQuota,
+  parseKenariQuota,
 } from "../utils/quota";
+
+export function useKenariQuota() {
+  const [quota, setQuota] = useState<ReturnType<typeof parseKenariQuota>>(null);
+  const [loading, setLoading] = useState(false);
+  const inFlight = useRef(false);
+  const refresh = useCallback(async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setLoading(true);
+    try {
+      setQuota(parseKenariQuota(await fetchHarnessAccountUsage("dsh")));
+    } finally {
+      inFlight.current = false;
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const poll = () => {
+      if (!document.hidden) void refresh();
+    };
+    const initial = window.setTimeout(poll, 4000);
+    const timer = window.setInterval(poll, 60_000);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+    };
+  }, [refresh]);
+
+  return { quota, loading, refresh };
+}
 
 export interface UseQuotaPollingOptions {
   agyAvailable: boolean;

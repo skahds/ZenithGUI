@@ -201,6 +201,32 @@ export function parseClaudeQuota(raw: string | null): ClaudeQuotaParsed | null {
   };
 }
 
+export function parseKenariQuota(raw: string | null) {
+  if (!raw) return null;
+  try {
+    const plan = JSON.parse(raw)?.plan;
+    const windows = [];
+    for (const [key, windowLabel] of [
+      ["five_hour", "5-hour window"],
+      ["week", "Weekly limit"],
+      ["month", "Monthly limit"],
+    ] as const) {
+      const win = plan?.windows?.[key];
+      const used = win?.used_frac;
+      if (!Number.isFinite(used) || used < 0 || used > 1) continue;
+      windows.push({
+        windowLabel,
+        remaining: Math.round((1 - used) * 10000) / 100,
+        resetAt: typeof win.resets_at === "string" ? win.resets_at : null,
+      });
+    }
+    if (!windows.length) return null;
+    return { planType: typeof plan.name === "string" ? plan.name : null, windows };
+  } catch {
+    return null;
+  }
+}
+
 export interface CodexQuotaWindow {
   label: string;
   windowLabel: string;
