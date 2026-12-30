@@ -1,8 +1,11 @@
 import {
+  createContext,
+  useContext,
   forwardRef,
   memo,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -150,21 +153,51 @@ const ToolCallCard = memo(function ToolCallCard({
   );
 });
 
+export interface ChatReadingPosition {
+  top: number | null;
+  thinking: Map<string, number>;
+}
+
+const ReadingContext = createContext<{
+  thinking: Map<string, number>;
+  onToggle: () => void;
+} | null>(null);
+
 const ThinkingCard = memo(function ThinkingCard({
+  cardId,
   text,
   isStreaming,
 }: {
+  cardId: string;
   text: string;
   isStreaming?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const reading = useContext(ReadingContext)!;
+  const [open, setOpen] = useState(() => reading.thinking.has(cardId));
+  const body = useRef<HTMLDivElement>(null);
+  const toggled = useRef(false);
+  useLayoutEffect(() => {
+    if (open && body.current) {
+      body.current.scrollTop = reading.thinking.get(cardId) ?? 0;
+    }
+    if (toggled.current) {
+      toggled.current = false;
+      reading.onToggle();
+    }
+  }, [open, reading, cardId]);
 
   return (
     <div className="thinking-card">
       <button
         type="button"
         className="thinking-card-header"
-        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        onClick={() => {
+          toggled.current = true;
+          if (open) reading.thinking.delete(cardId);
+          else reading.thinking.set(cardId, 0);
+          setOpen(!open);
+        }}
       >
         <span className={`thinking-dot ${isStreaming ? "active" : ""}`} />
         <span className="thinking-title">Thinking</span>
@@ -178,7 +211,10 @@ const ThinkingCard = memo(function ThinkingCard({
       <div className={`collapsible ${open ? "is-open" : ""}`}>
         {open && (
           <div className="collapsible-inner">
-            <div className="thinking-card-body">{text}</div>
+            <div className="thinking-card-body" ref={body}
+              onScroll={event => reading.thinking.set(cardId, event.currentTarget.scrollTop)}>
+              {text}
+            </div>
           </div>
         )}
       </div>
@@ -558,6 +594,7 @@ const MessageBubble = memo(function MessageBubble({
       if (b.type === "thinking") {
         nodes.push(
           <ThinkingCard
+            cardId={`${message.id}:${i}`}
             key={`think-${i}`}
             text={b.text}
             isStreaming={message.isStreaming && i === lastIdx}
@@ -665,7 +702,7 @@ const MessageBubble = memo(function MessageBubble({
         ) : (
           <>
             {message.thinking && (
-              <ThinkingCard text={message.thinking} isStreaming={message.isStreaming} />
+              <ThinkingCard cardId={`${message.id}:0`} text={message.thinking} isStreaming={message.isStreaming} />
             )}
             {message.toolCalls && message.toolCalls.length > 0 && (
               <div className="tool-call-list">
@@ -735,16 +772,16 @@ function findScrollAnchor(container: HTMLElement): ScrollAnchor | null {
 
   const cTop = container.getBoundingClientRect().top;
   const children = container.children;
-  let activeRow: HTMLElement | null = null;
-  for (let i = 0; i < children.length; i += 1) {
-    const child = children[i] as HTMLElement;
-    if (!child.classList?.contains("msg-row")) continue;
-    if (child.getBoundingClientRect().bottom > cTop + 1) {
-      activeRow = child;
-      break;
-    }
+  // Rows are stacked vertically. Avoid measuring the whole history on every scroll.
+  let low = 0;
+  let high = children.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (children[mid].getBoundingClientRect().bottom > cTop + 1) high = mid;
+    else low = mid + 1;
   }
-  if (!activeRow) return null;
+  const activeRow = children[low] as HTMLElement | undefined;
+  if (!activeRow?.classList.contains("msg-row")) return null;
 
   let target: HTMLElement = activeRow;
   const blocks = activeRow.querySelectorAll<HTMLElement>(ANCHOR_BLOCK_SELECTOR);
@@ -794,6 +831,8 @@ function applyScrollAnchor(container: HTMLElement, anchor: ScrollAnchor | null) 
 }
 
 interface ChatMessageListProps {
+  tabId: string;
+  readingPositions: Map<string, ChatReadingPosition>;
   streamRef: RefObject<HTMLDivElement | null>;
   messages: ChatMessage[];
   decoration: TabSession["decoration"];
@@ -812,6 +851,8 @@ interface ChatMessageListProps {
 export const ChatMessageList = forwardRef<ChatMessageListHandle, ChatMessageListProps>(
   function ChatMessageList(
     {
+      tabId,
+      readingPositions,
       streamRef,
       messages,
       decoration,
@@ -827,11 +868,42 @@ export const ChatMessageList = forwardRef<ChatMessageListHandle, ChatMessageList
     const endRef = useRef<HTMLDivElement | null>(null);
     const isPinnedToBottomRef = useRef(true);
     const anchorRef = useRef<ScrollAnchor | null>(null);
-    const isAdjustingScrollRef = useRef(false);
-    const adjustRafRef = useRef<number | null>(null);
+    const [position] = useState<ChatReadingPosition>(() =>
+      readingPositions.get(tabId) ?? { top: null, thinking: new Map() }
+    );
+    const reading = useMemo(() => ({
+      thinking: position.thinking,
+      onToggle: handleStreamScroll,
+    }), [position, streamRef, onShowScrollBottomChange]);
+    useLayoutEffect(() => {
+      const el = streamRef.current;
+      if (!el) return;
+      if (position.top !== null) {
+        el.scrollTop = position.top;
+        handleStreamScroll();
+      }
+      return () => {
+        position.top = isPinnedToBottomRef.current ? null : el.scrollTop;
+        readingPositions.set(tabId, position);
+      };
+    }, [tabId, readingPositions, position, streamRef]);
+    const rows = useMemo(
+      () => messages.map((msg) => (
+        <MessageBubble
+          key={msg.id}
+          message={msg}
+          decoration={decoration}
+          projectPath={project.path}
+          onRespondPermission={onRespondPermission}
+          onOpenFile={onOpenFile}
+          customIconSrc={customIconSrc}
+        />
+      )),
+      [messages, decoration, project.path, onRespondPermission, onOpenFile, customIconSrc]
+    );
 
     // Only auto-scroll when the user is already near the bottom of the stream.
-    useEffect(() => {
+    useLayoutEffect(() => {
       if (!isPinnedToBottomRef.current) return;
       const el = streamRef.current;
       if (el) {
@@ -844,47 +916,28 @@ export const ChatMessageList = forwardRef<ChatMessageListHandle, ChatMessageList
     useEffect(() => {
       const el = streamRef.current;
       if (!el || typeof ResizeObserver === "undefined") return;
-      let lastWidth = el.clientWidth;
-
       const observer = new ResizeObserver(() => {
-        const nextWidth = el.clientWidth;
-        if (nextWidth === lastWidth) return;
-        lastWidth = nextWidth;
-
-        isAdjustingScrollRef.current = true;
         if (isPinnedToBottomRef.current) {
           el.scrollTop = el.scrollHeight;
         } else {
           applyScrollAnchor(el, anchorRef.current);
+          // A larger viewport can fit the entire chat without a scroll event.
+          handleStreamScroll();
         }
-
-        if (adjustRafRef.current !== null) {
-          window.cancelAnimationFrame(adjustRafRef.current);
-        }
-        adjustRafRef.current = window.requestAnimationFrame(() => {
-          adjustRafRef.current = null;
-          isAdjustingScrollRef.current = false;
-        });
       });
 
       observer.observe(el);
-      return () => {
-        observer.disconnect();
-        if (adjustRafRef.current !== null) {
-          window.cancelAnimationFrame(adjustRafRef.current);
-          adjustRafRef.current = null;
-        }
-      };
-    }, [streamRef]);
+      return () => observer.disconnect();
+    }, [streamRef, onShowScrollBottomChange]);
 
     function handleStreamScroll() {
       const el = streamRef.current;
-      if (!el || isAdjustingScrollRef.current) return;
+      if (!el) return;
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       const pinned = distanceFromBottom < 64;
       isPinnedToBottomRef.current = pinned;
       anchorRef.current = pinned ? null : findScrollAnchor(el);
-      onShowScrollBottomChange(!pinned && el.scrollHeight > el.clientHeight + 120);
+      onShowScrollBottomChange(!pinned);
     }
 
     function scrollToBottom() {
@@ -926,17 +979,7 @@ export const ChatMessageList = forwardRef<ChatMessageListHandle, ChatMessageList
             </div>
           </div>
         ) : (
-          messages.map((msg) => (
-            <MessageBubble
-              key={msg.id}
-              message={msg}
-              decoration={decoration}
-              projectPath={project.path}
-              onRespondPermission={onRespondPermission}
-              onOpenFile={onOpenFile}
-              customIconSrc={customIconSrc}
-            />
-          ))
+          <ReadingContext.Provider value={reading}>{rows}</ReadingContext.Provider>
         )}
         <div ref={endRef} />
       </div>

@@ -37,6 +37,9 @@ fn normalize_display_path(path: &Path) -> String {
     let s = path.to_string_lossy().to_string();
     #[cfg(windows)]
     {
+        if let Some(share) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{}", share);
+        }
         if let Some(stripped) = s.strip_prefix(r"\\?\") {
             return stripped.to_string();
         }
@@ -132,20 +135,14 @@ fn resolve_existing_dir_in_project(
     project_path: &str,
     dir_path: Option<&str>,
 ) -> Result<(PathBuf, PathBuf), String> {
-    let root = fs::canonicalize(project_path)
-        .map_err(|e| format!("Invalid project directory '{}': {}", project_path, e))?;
-    let target_raw = dir_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.clone());
-
-    let target = fs::canonicalize(&target_raw)
-        .map_err(|e| format!("Cannot access directory '{}': {}", target_raw.display(), e))?;
-
-    if !target.starts_with(&root) {
-        return Err("Directory is outside the bound project folder.".to_string());
-    }
+    let (root, target) = match dir_path.filter(|path| !path.trim().is_empty()) {
+        Some(path) => resolve_existing_path_in_project(project_path, path)?,
+        None => {
+            let root = fs::canonicalize(project_path)
+                .map_err(|e| format!("Invalid project directory '{}': {}", project_path, e))?;
+            (root.clone(), root)
+        }
+    };
     if !target.is_dir() {
         return Err("Target path is not a directory.".to_string());
     }
@@ -192,13 +189,40 @@ pub async fn list_project_dir(
         items.sort_by(|a, b| {
             b.is_dir
                 .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| {
+                    a.name.bytes().map(|b| b.to_ascii_lowercase())
+                        .cmp(b.name.bytes().map(|b| b.to_ascii_lowercase()))
+                })
         });
 
         Ok(items)
     })
     .await
     .map_err(|e| format!("Directory listing task failed: {}", e))?
+}
+
+fn read_text_preview(reader: impl Read, size: u64) -> Result<Option<(String, bool)>, String> {
+    let mut buf = Vec::with_capacity(size.min(MAX_TEXT_BYTES as u64) as usize + 1);
+    reader
+        .take(MAX_TEXT_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read file: {}", e))?;
+    // Never let an incomplete or lossy preview be saved over the original.
+    let truncated = buf.len() > MAX_TEXT_BYTES || size > buf.len() as u64;
+    buf.truncate(MAX_TEXT_BYTES);
+    if buf.contains(&0) {
+        return Ok(None);
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => Ok(Some((text, truncated))),
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+            let end = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(end);
+            Ok(String::from_utf8(bytes).ok().map(|text| (text, true)))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 #[tauri::command]
@@ -240,7 +264,7 @@ pub async fn read_file_preview(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
 
-        let (mut kind, mime, language) = classify_extension(&ext, &name);
+        let (kind, mime, language) = classify_extension(&ext, &name);
         let display_path = normalize_display_path(&canonical);
 
         if kind == "image" || kind == "audio" || kind == "video" {
@@ -274,49 +298,35 @@ pub async fn read_file_preview(
             });
         }
 
-        let mut file = File::open(&canonical)
+        let file = File::open(&canonical)
             .map_err(|e| format!("Failed to open file: {}", e))?;
-        let to_read = (size as usize).min(MAX_TEXT_BYTES);
-        let mut buf = vec![0u8; to_read];
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("Failed to read file: {}", e))?;
-        buf.truncate(n);
-
-        if kind == "unknown" {
-            let probe_len = n.min(8192);
-            if buf[..probe_len].contains(&0) {
-                return Ok(FilePreviewData {
-                    path: display_path,
-                    name,
-                    ext,
-                    kind: "binary".to_string(),
-                    mime: mime.to_string(),
-                    size,
-                    content: None,
-                    truncated: false,
-                    language: "text".to_string(),
-                    note: Some("Binary file cannot be previewed as text.".to_string()),
-                });
-            }
-            kind = "text";
-        }
-
-        let truncated = size as usize > MAX_TEXT_BYTES;
-        let text = String::from_utf8_lossy(&buf).into_owned();
+        let Some((text, truncated)) = read_text_preview(file, size)? else {
+            return Ok(FilePreviewData {
+                path: display_path,
+                name,
+                ext,
+                kind: "binary".to_string(),
+                mime: mime.to_string(),
+                size,
+                content: None,
+                truncated: false,
+                language: "text".to_string(),
+                note: Some("Binary or non-UTF-8 file cannot be previewed as text.".to_string()),
+            });
+        };
 
         Ok(FilePreviewData {
             path: display_path,
             name,
             ext,
-            kind: kind.to_string(),
+            kind: "text".to_string(),
             mime: mime.to_string(),
             size,
             content: Some(text),
             truncated,
             language: language.to_string(),
             note: if truncated {
-                Some("Showing first 512 KB of file.".to_string())
+                Some("Showing a partial preview (up to 512 KB).".to_string())
             } else {
                 None
             },
@@ -669,6 +679,32 @@ pub async fn delete_project_entry(project_path: String, entry_path: String) -> R
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn keeps_unc_paths_absolute() {
+        assert_eq!(
+            normalize_display_path(Path::new(r"\\?\UNC\server\share\file")),
+            r"\\server\share\file"
+        );
+    }
+
+    #[test]
+    fn preview_handles_short_reads_and_incomplete_files() {
+        let reader = b"abc".as_slice().chain(b"def".as_slice());
+        assert_eq!(read_text_preview(reader, 6).unwrap(), Some(("abcdef".into(), false)));
+        assert_eq!(read_text_preview("abc".as_bytes(), 6).unwrap(), Some(("abc".into(), true)));
+        assert!(read_text_preview(b"abc\xff".as_slice(), 4).unwrap().is_none());
+        assert!(read_text_preview(b"ab\0c".as_slice(), 4).unwrap().is_none());
+    }
+
+    #[test]
+    fn preview_truncates_at_utf8_boundary() {
+        let prefix = "a".repeat(MAX_TEXT_BYTES - 1);
+        let full = format!("{}界", prefix);
+        let preview = read_text_preview(full.as_bytes(), full.len() as u64).unwrap();
+        assert_eq!(preview, Some((prefix, true)));
+    }
+
     #[test]
     fn classifies_media_and_text_extensions() {
         assert_eq!(classify_extension("png", "a.png").0, "image");
@@ -699,6 +735,9 @@ mod tests {
         let root = dir.to_string_lossy().to_string();
 
         let sub = create_project_dir(root.clone(), None, "sub".to_string()).unwrap();
+        let (_, relative) = resolve_existing_dir_in_project(&root, Some("sub")).unwrap();
+        assert_eq!(relative, fs::canonicalize(&sub).unwrap());
+        assert!(resolve_existing_dir_in_project(&root, Some("..")).is_err());
         let file = create_project_file(root.clone(), Some(sub.clone()), "hello.txt".to_string()).unwrap();
         assert!(create_project_file(root.clone(), Some(sub.clone()), "hello.txt".to_string()).is_err());
 

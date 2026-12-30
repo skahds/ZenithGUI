@@ -6,15 +6,15 @@ import {
   type SetStateAction,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { closeCliTab, fetchRemoteControlStatus } from "../cliAdapter";
 import { discussorTabId } from "../delegation";
-import { isTauriRuntime } from "../platform";
+import { isTauriRuntime, listenWhileMounted } from "../platform";
 import { makeId, savePersistedState } from "../store";
 import { mergeDesktopTabsFromMobile } from "../utils/stateMerge";
 import {
   appendMessageBlockRef,
   appendMessageDelta,
+  finishMessage,
 } from "./useStreamingDeltas";
 import type {
   ApprovalMode,
@@ -28,6 +28,7 @@ import type {
 } from "../types";
 
 export interface UseRemoteSyncOptions {
+  flushPendingDeltas: () => void;
   hydrated: boolean;
   mobileServerRunning?: boolean;
   projects: Project[];
@@ -53,6 +54,7 @@ function parseRunSeq(runId: string): number {
 }
 
 export function useRemoteSync({
+  flushPendingDeltas,
   hydrated,
   mobileServerRunning = true,
   projects,
@@ -227,7 +229,8 @@ export function useRemoteSync({
             version: 1,
             ...snap,
             tabs: sanitizedTabs,
-            closedTabs: [],
+            // Omission lets mobile writes distinguish partial snapshots from cleared history.
+            closedTabs: undefined,
           }),
           broadcast: false,
         }).catch(() => {});
@@ -326,8 +329,7 @@ export function useRemoteSync({
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-    listen<{
+    return listenWhileMounted<{
       projects?: Project[];
       tabs?: TabSession[];
       activeTabId?: string | null;
@@ -404,22 +406,15 @@ export function useRemoteSync({
           setActiveTabId((prev) => prev || payload.activeTabId || "");
         }
       }
-    })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      if (unlisten) unlisten();
-    };
+    });
   }, [abortControllers, setActiveTabId, setProjects, setTabs, tabsRef]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-    listen<{ tabId: string }>("mobile-run-cancelled", (ev) => {
+    return listenWhileMounted<{ tabId: string }>("mobile-run-cancelled", (ev) => {
       const tabId = ev.payload?.tabId;
       if (!tabId) return;
+      flushPendingDeltas();
       const controller = abortControllers.current.get(tabId);
       if (controller) {
         controller.abort();
@@ -434,45 +429,17 @@ export function useRemoteSync({
             ...tab,
             status: "idle",
             updatedAt: now,
-            messages: tab.messages.map((m) => {
-              const hasRunningTool = Boolean(
-                m.toolCalls?.some((tc) => tc.status === "running")
-              );
-              if (!m.isStreaming && !hasRunningTool) return m;
-              return {
-                ...m,
-                isStreaming: false,
-                completedAt: m.completedAt ?? now,
-                toolCalls: hasRunningTool
-                  ? m.toolCalls?.map((tc) =>
-                      tc.status === "running"
-                        ? {
-                            ...tc,
-                            status: "done" as const,
-                            output: tc.output ?? "(cancelled)",
-                          }
-                        : tc
-                    )
-                  : m.toolCalls,
-              };
-            }),
+            delegationStage: undefined,
+            messages: tab.messages.map((m) => finishMessage(m, now, "(cancelled)")),
           };
         })
       );
-    })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      if (unlisten) unlisten();
-    };
-  }, [abortControllers, setTabs]);
+    });
+  }, [abortControllers, setTabs, flushPendingDeltas]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-    listen<{
+    return listenWhileMounted<{
       tabId: string;
       requestId: string;
       decision: "allow" | "always_allow" | "deny";
@@ -517,20 +484,12 @@ export function useRemoteSync({
           return { ...tab, allowedTools: nextAllowedTools, messages };
         })
       );
-    })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      if (unlisten) unlisten();
-    };
+    });
   }, [setTabs]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-    listen<{
+    return listenWhileMounted<{
       tabId: string;
       runId: string;
       event: NormalizedEvent;
@@ -720,24 +679,7 @@ export function useRemoteSync({
             case "done": {
               const now = Date.now();
               for (let i = 0; i < messages.length; i++) {
-                const m = messages[i];
-                const hasRunningTool = Boolean(
-                  m.toolCalls?.some((tc) => tc.status === "running")
-                );
-                if (m.isStreaming || hasRunningTool) {
-                  messages[i] = {
-                    ...m,
-                    isStreaming: false,
-                    completedAt: m.completedAt ?? now,
-                    toolCalls: hasRunningTool
-                      ? m.toolCalls?.map((tc) =>
-                          tc.status === "running"
-                            ? { ...tc, status: "done" as const }
-                            : tc
-                        )
-                      : m.toolCalls,
-                  };
-                }
+                messages[i] = finishMessage(messages[i], now);
               }
               if (status !== "error") status = "idle";
               break;
@@ -754,14 +696,7 @@ export function useRemoteSync({
           };
         })
       );
-    })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      if (unlisten) unlisten();
-    };
+    });
   }, [abortControllers, setTabs]);
 
   return { anyRemoteRunning };

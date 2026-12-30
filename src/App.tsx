@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import "./styles.css";
 import { modelEffort } from "./modelUtils";
 import {
@@ -43,7 +42,7 @@ import {
   saveProjects,
   saveTabs,
 } from "./store";
-import { isTauriRuntime } from "./platform";
+import { isTauriRuntime, listenWhileMounted } from "./platform";
 import { mockAdapter } from "./mockAdapter";
 import {
   cancelCliRun,
@@ -66,6 +65,7 @@ import {
 import { DecoratedAgentBadge, UiIcons } from "./icons";
 import { ProjectSelector } from "./components/ProjectSelector";
 import { ChatView } from "./components/ChatView";
+import type { ChatReadingPosition } from "./components/ChatMessageList";
 import { RightSidebar } from "./components/RightSidebar";
 import { FileTreeSidebar } from "./components/FileTreeSidebar";
 import { FilePreviewPane } from "./components/FilePreviewPane";
@@ -85,6 +85,7 @@ import {
 import {
   appendMessageBlockRef,
   appendMessageDelta,
+  finishMessage,
   useStreamingDeltas,
 } from "./hooks/useStreamingDeltas";
 import { useQuotaPolling } from "./hooks/useQuotaPolling";
@@ -185,6 +186,12 @@ export function App() {
   const [importingProjects, setImportingProjects] = useState(false);
   const [collisionNotices, setCollisionNotices] = useState<CollisionNotice[]>([]);
   const tabsRef = useRef<TabSession[]>(tabs);
+  const readingPositions = useRef(new Map<string, ChatReadingPosition>());
+  useEffect(() => {
+    for (const id of readingPositions.current.keys()) {
+      if (!tabs.some(tab => tab.id === id)) readingPositions.current.delete(id);
+    }
+  }, [tabs]);
   tabsRef.current = tabs;
   const activeTabIdRef = useRef<string>(activeTabId);
   activeTabIdRef.current = activeTabId;
@@ -522,6 +529,7 @@ export function App() {
   }, [lastApprovalMode]);
 
   const { anyRemoteRunning } = useRemoteSync({
+    flushPendingDeltas,
     hydrated,
     mobileServerRunning,
     projects,
@@ -1178,23 +1186,13 @@ export function App() {
       abortControllers.current.delete(tabId);
     }
     void cancelCliRun(tabId);
+    const now = Date.now();
     updateTab(tabId, (t) => ({
       ...t,
       delegationStage: undefined,
       status: "idle",
-      messages: t.messages.map((m) =>
-        m.isStreaming
-          ? {
-              ...m,
-              isStreaming: false,
-              toolCalls: m.toolCalls?.map((tc) =>
-                tc.status === "running"
-                  ? { ...tc, status: "done", output: tc.output ?? "(cancelled)" }
-                  : tc
-              ),
-            }
-          : m
-      ),
+      updatedAt: now,
+      messages: t.messages.map((m) => finishMessage(m, now, "(cancelled)")),
     }));
   }
 
@@ -1467,6 +1465,7 @@ export function App() {
     }
 
     if (opts?.steer && tab.status === "running") {
+      flushPendingDeltas();
       const existing = abortControllers.current.get(tabId);
       if (existing) {
         existing.abort();
@@ -1511,19 +1510,7 @@ export function App() {
       status: "running",
       updatedAt: Date.now(),
       messages: [
-        ...t.messages.map((m) =>
-          opts?.steer && m.isStreaming
-            ? {
-                ...m,
-                isStreaming: false,
-                toolCalls: m.toolCalls?.map((tc) =>
-                  tc.status === "running"
-                    ? { ...tc, status: "done" as const, output: tc.output ?? "(steered)" }
-                    : tc
-                ),
-              }
-            : m
-        ),
+        ...(opts?.steer ? t.messages.map((m) => finishMessage(m, now, "(steered)")) : t.messages),
         {
           id: userMsgId,
           role: "user",
@@ -1795,7 +1782,7 @@ export function App() {
             delegationStage: undefined,
             messages: t.messages.map((m) =>
               m.id === messageId
-                ? { ...m, isStreaming: false, completedAt: m.completedAt ?? Date.now() }
+                ? finishMessage(m, Date.now())
                 : m
             ),
           }));
@@ -1968,7 +1955,7 @@ export function App() {
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    const subscription = listen<{
+    return listenWhileMounted<{
       tabId: string; projectId: string; model: string; discussorModel: string;
       prompt: string; attachments: DraftAttachment[];
     }>("mobile-delegated-message", ({ payload }) => {
@@ -1978,7 +1965,6 @@ export function App() {
           typeof payload.prompt !== "string" || !Array.isArray(payload.attachments)) return;
       void handleSendRef.current(tab.id, payload.prompt, payload.attachments, { mode: "auto" });
     });
-    return () => { void subscription.then(unlisten => unlisten()); };
   }, []);
 
   useEffect(() => {
@@ -2466,6 +2452,7 @@ export function App() {
               {activeTab && activeProject && (
                 <div key={`chat-${activeTab.id}`} className="pane-enter">
                   <ChatView
+                    readingPositions={readingPositions.current}
                     tab={activeTab}
                     project={activeProject}
                     availability={availability}

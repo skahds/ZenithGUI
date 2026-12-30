@@ -12,10 +12,11 @@ import type {
 } from "../types";
 import { UiIcons } from "../icons";
 import { useChatFind } from "../hooks/useChatFind";
-import { ChatMessageList, type ChatMessageListHandle } from "./ChatMessageList";
+import { ChatMessageList, type ChatMessageListHandle, type ChatReadingPosition } from "./ChatMessageList";
 import { ChatComposer } from "./ChatComposer";
 
 interface ChatViewProps {
+  readingPositions: Map<string, ChatReadingPosition>;
   tab: TabSession;
   project: Project;
   availability: Record<HarnessKind, HarnessAvailability>;
@@ -45,6 +46,7 @@ interface ChatViewProps {
 }
 
 export function ChatView({
+  readingPositions,
   tab,
   project,
   availability,
@@ -150,6 +152,8 @@ export function ChatView({
       )}
 
       <ChatMessageList
+        tabId={tab.id}
+        readingPositions={readingPositions}
         ref={messageListRef}
         streamRef={streamRef}
         messages={tab.messages}

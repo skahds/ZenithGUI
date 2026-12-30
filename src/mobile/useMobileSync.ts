@@ -5,6 +5,7 @@ import { makeId } from "../utils/tabHelpers";
 import {
   appendMessageBlockRef,
   appendMessageDelta,
+  finishMessage,
 } from "../hooks/useStreamingDeltas";
 import { mergeAuthoritativeState } from "../utils/stateMerge";
 import {
@@ -248,8 +249,15 @@ export function useMobileSync({
     recentlyFinishedAtByTabRef.current.delete(tabId);
   };
 
+  const confirmRunStarted = (tabId: string, runId: string) => {
+    // A short run can finish over SSE before the start request returns.
+    if (!recentlyFinishedAtByTabRef.current.has(tabId) && !activeRunIdByTab.current.has(tabId)) {
+      activeRunIdByTab.current.set(tabId, runId);
+    }
+  };
+
   const markTabCancelled = (tabId: string) => {
-    pendingDeltasRef.current.delete(tabId);
+    flushPendingDeltas();
     activeRunIdByTab.current.delete(tabId);
     assistantMsgIdByTab.current.delete(tabId);
     recentlyFinishedAtByTabRef.current.set(tabId, Date.now());
@@ -260,31 +268,7 @@ export function useMobileSync({
         ...prev,
         tabs: prev.tabs.map((tab) => {
           if (tab.id !== tabId) return tab;
-          const messages = tab.messages.map((m) => {
-            const hasRunningTool = m.toolCalls?.some(
-              (tc) => tc.status === "running"
-            );
-            if (!m.isStreaming && !hasRunningTool) return m;
-            return {
-              ...m,
-              ...(m.isStreaming
-                ? { isStreaming: false, completedAt: m.completedAt ?? now }
-                : {}),
-              ...(hasRunningTool
-                ? {
-                    toolCalls: m.toolCalls?.map((tc) =>
-                      tc.status === "running"
-                        ? {
-                            ...tc,
-                            status: "done" as const,
-                            output: tc.output ?? "(cancelled)",
-                          }
-                        : tc
-                    ),
-                  }
-                : {}),
-            };
-          });
+          const messages = tab.messages.map((m) => finishMessage(m, now, "(cancelled)"));
           return {
             ...tab,
             messages,
@@ -448,40 +432,14 @@ export function useMobileSync({
               isError: true,
             });
             status = "error";
-            activeRunIdByTab.current.delete(tabId);
             assistantMsgIdByTab.current.delete(tabId);
             break;
           }
           case "done": {
-            const trackedId = assistantMsgIdByTab.current.get(tabId);
             for (let i = 0; i < messages.length; i++) {
-              const m = messages[i];
-              const isTrackedOrStreaming =
-                m.id === trackedId ||
-                (m.role === "assistant" && m.isStreaming);
-              const hasRunningTool = m.toolCalls?.some(
-                (tc) => tc.status === "running"
-              );
-              if (isTrackedOrStreaming || hasRunningTool) {
-                messages[i] = {
-                  ...m,
-                  ...(isTrackedOrStreaming && m.isStreaming
-                    ? { isStreaming: false, completedAt: m.completedAt ?? now }
-                    : {}),
-                  ...(hasRunningTool
-                    ? {
-                        toolCalls: m.toolCalls?.map((tc) =>
-                          tc.status === "running"
-                            ? { ...tc, status: "done" as const }
-                            : tc
-                        ),
-                      }
-                    : {}),
-                };
-              }
+              messages[i] = finishMessage(messages[i], now);
             }
             if (status !== "error") status = "idle";
-            activeRunIdByTab.current.delete(tabId);
             assistantMsgIdByTab.current.delete(tabId);
             break;
           }
@@ -498,14 +456,10 @@ export function useMobileSync({
       });
       const nextState = { ...prev, tabs };
       stateRef.current = nextState;
-      if (event.type === "done") {
-        // Desktop is authoritative: catch up to its persisted state after the run finishes
-        scheduleCatchUp(350);
-      } else if (event.type === "error") {
-        scheduleCatchUp(600);
-      }
       return nextState;
     });
+    if (event.type === "done") scheduleCatchUp(350);
+    else if (event.type === "error") scheduleCatchUp(600);
   };
 
   // Load initial state, theme & subscribe to live SSE stream
@@ -525,36 +479,39 @@ export function useMobileSync({
     let cancelled = false;
     setLoading(true);
     setAuthError(null);
-    syncFromDesktop();
+    // Subscribe before loading so desktop changes cannot fall between the
+    // initial snapshot and the first event. Allow HTTP-only connections too.
+    const initialFallback = window.setTimeout(syncFromDesktop, 1_000);
     let themeUpdated = false;
     void mobileApi.getTheme(token).then(({ palette }) => {
       if (!cancelled && !themeUpdated && palette) applyPaletteToDocument(palette);
     }).catch(() => {});
 
-    let interrupted = false;
+    let streamOpen = false;
+    const fallbackPoll = window.setInterval(() => {
+      if ((!streamOpen || !stateRef.current) && document.visibilityState === "visible" && navigator.onLine) {
+        syncFromDesktop();
+      }
+    }, 10_000);
     const sub = subscribeMobileEvents(token, {
       onStatusChange: (isConnected) => {
+        streamOpen = isConnected;
         setConnected(isConnected);
-        if (!isConnected) {
-          interrupted = true;
-        } else if (interrupted) {
-          // The server does not replay events missed during a disconnect.
-          interrupted = false;
-          cancelSync();
-          syncFromDesktop();
-        } else if (!stateRef.current && !syncRequest.current) {
-          syncFromDesktop();
-        }
+        if (!isConnected) return;
+        window.clearTimeout(initialFallback);
+        // Every stream starts without replay, including manual and wake reconnects.
+        // A restarted desktop may also reuse sequence numbers.
+        activeRunIdByTab.current.clear();
+        assistantMsgIdByTab.current.clear();
+        cancelSync();
+        syncFromDesktop();
       },
       onCliEvent: ({ tabId, runId, event }) => {
         // Delegated messages are assembled by the desktop, including the decision card.
         if (tabId.endsWith(":discussor") || stateRef.current?.tabs.some(t => t.id === tabId && t.delegated)) return;
         const knownRun = activeRunIdByTab.current.get(tabId);
         if (knownRun && knownRun !== runId) {
-          if (
-            event.type === "init" ||
-            parseRunSeq(runId) > parseRunSeq(knownRun)
-          ) {
+          if (parseRunSeq(runId) > parseRunSeq(knownRun)) {
             // A new run started (e.g., steered on desktop or previous done was missed)
             flushPendingDeltas();
             activeRunIdByTab.current.set(tabId, runId);
@@ -620,7 +577,6 @@ export function useMobileSync({
         });
       },
       onRunCancelled: ({ tabId }) => {
-        flushPendingDeltas();
         markTabCancelled(tabId);
       },
       onUnauthorized: handleUnauthorized,
@@ -640,6 +596,8 @@ export function useMobileSync({
 
     return () => {
       cancelled = true;
+      window.clearTimeout(initialFallback);
+      window.clearInterval(fallbackPoll);
       cancelSync();
       reconnectRef.current = null;
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -732,7 +690,7 @@ export function useMobileSync({
     state,
     setState,
     stateRef,
-    activeRunIdByTab,
+    confirmRunStarted,
     syncFromDesktop,
     forceReconnect,
     prepareForNewRun,

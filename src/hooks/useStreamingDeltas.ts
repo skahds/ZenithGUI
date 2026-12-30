@@ -1,4 +1,4 @@
-import { useEffect, useRef, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import type { ChatMessage, MessageBlock, TabSession } from "../types";
 
 export function appendMessageDelta(
@@ -44,6 +44,22 @@ export function appendMessageBlockRef(
   return { ...m, blocks };
 }
 
+// Text may already be complete while a tool is still running.
+export function finishMessage(m: ChatMessage, now: number, reason?: "(cancelled)" | "(steered)"): ChatMessage {
+  const running = m.toolCalls?.some((tool) => tool.status === "running");
+  if (!m.isStreaming && !running) return m;
+  return {
+    ...m,
+    isStreaming: false,
+    completedAt: m.completedAt ?? now,
+    toolCalls: running
+      ? m.toolCalls?.map((tool) => tool.status === "running"
+          ? { ...tool, status: "done", output: tool.output ?? reason }
+          : tool)
+      : m.toolCalls,
+  };
+}
+
 type PendingDeltaEntry = {
   messageId: string;
   segments: Array<{ kind: "text" | "thinking"; text: string }>;
@@ -53,13 +69,11 @@ export function useStreamingDeltas(
   setTabs: Dispatch<SetStateAction<TabSession[]>>
 ) {
   const pendingDeltasRef = useRef<Map<string, PendingDeltaEntry>>(new Map());
-  const flushRafRef = useRef<number | null>(null);
+  const cancelFlushRef = useRef<(() => void) | null>(null);
 
-  function flushPendingDeltas() {
-    if (flushRafRef.current !== null) {
-      window.cancelAnimationFrame(flushRafRef.current);
-      flushRafRef.current = null;
-    }
+  const flushPendingDeltas = useCallback(() => {
+    cancelFlushRef.current?.();
+    cancelFlushRef.current = null;
     const pending = pendingDeltasRef.current;
     if (pending.size === 0) return;
     const snapshot = new Map(pending);
@@ -68,21 +82,18 @@ export function useStreamingDeltas(
       prev.map((t) => {
         const entry = snapshot.get(t.id);
         if (!entry) return t;
-        return {
-          ...t,
-          updatedAt: Date.now(),
-          messages: t.messages.map((m) => {
-            if (m.id !== entry.messageId) return m;
-            let next = m;
-            for (const seg of entry.segments) {
-              next = appendMessageDelta(next, seg.kind, seg.text);
-            }
-            return next;
-          }),
-        };
+        // The streaming reply is normally last, even in very long sessions.
+        let index = t.messages.length - 1;
+        while (index >= 0 && t.messages[index].id !== entry.messageId) index--;
+        if (index < 0) return t;
+        const messages = t.messages.slice();
+        for (const seg of entry.segments) {
+          messages[index] = appendMessageDelta(messages[index], seg.kind, seg.text);
+        }
+        return { ...t, updatedAt: Date.now(), messages };
       })
     );
-  }
+  }, [setTabs]);
 
   function queueStreamingDelta(
     tabId: string,
@@ -101,26 +112,32 @@ export function useStreamingDeltas(
         existing.segments.push({ kind, text: chunk });
       }
     } else {
+      if (existing) flushPendingDeltas();
       map.set(tabId, {
         messageId,
         segments: [{ kind, text: chunk }],
       });
     }
-    if (flushRafRef.current === null) {
-      flushRafRef.current = window.requestAnimationFrame(() => {
-        flushPendingDeltas();
-      });
+    if (!cancelFlushRef.current) {
+      // A minimized webview can suspend animation frames while mobile is active.
+      if (document.hidden) {
+        const timer = window.setTimeout(flushPendingDeltas, 200);
+        cancelFlushRef.current = () => window.clearTimeout(timer);
+      } else {
+        const frame = window.requestAnimationFrame(flushPendingDeltas);
+        cancelFlushRef.current = () => window.cancelAnimationFrame(frame);
+      }
     }
   }
 
   useEffect(() => {
+    document.addEventListener("visibilitychange", flushPendingDeltas);
     return () => {
-      if (flushRafRef.current !== null) {
-        window.cancelAnimationFrame(flushRafRef.current);
-        flushRafRef.current = null;
-      }
+      document.removeEventListener("visibilitychange", flushPendingDeltas);
+      cancelFlushRef.current?.();
+      cancelFlushRef.current = null;
     };
-  }, []);
+  }, [flushPendingDeltas]);
 
   return {
     flushPendingDeltas,

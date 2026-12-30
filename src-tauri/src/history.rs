@@ -122,21 +122,23 @@ fn truncate_title(raw: &str, max_chars: usize) -> String {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
-    let chars: Vec<char> = clean.chars().collect();
-    if chars.len() <= max_chars {
-        clean.to_string()
-    } else {
-        let mut s: String = chars[..max_chars.saturating_sub(1)].iter().collect();
-        s.push('…');
-        s
+    if max_chars == 0 {
+        return String::new();
     }
+    let mut chars = clean.char_indices();
+    let Some((end, _)) = chars.nth(max_chars - 1) else {
+        return clean.to_owned();
+    };
+    if chars.next().is_none() {
+        return clean.to_owned();
+    }
+    format!("{}…", &clean[..end])
 }
 
 fn parse_claude_transcript_meta(path: &Path, session_id: &str) -> Option<PastConversation> {
     let meta = fs::metadata(path).ok()?;
     let size_bytes = meta.len();
-    // Skip empty or trivially small probe files.
-    if size_bytes < 200 {
+    if size_bytes == 0 {
         return None;
     }
     let updated_at = meta.modified().ok().map(system_time_to_ms).unwrap_or(0);
@@ -147,13 +149,8 @@ fn parse_claude_transcript_meta(path: &Path, session_id: &str) -> Option<PastCon
     let mut summary: Option<String> = None;
     let mut first_user: Option<String> = None;
     let mut cwd: Option<String> = None;
-    let mut saw_any_user = false;
-    let mut only_probe = true;
 
-    for (idx, line_res) in reader.lines().enumerate() {
-        if idx > 120 {
-            break;
-        }
+    for line_res in reader.lines().take(121) {
         let Ok(line) = line_res else { break };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -181,22 +178,14 @@ fn parse_claude_transcript_meta(path: &Path, session_id: &str) -> Option<PastCon
                     }
                 }
             }
-            "user" => {
+            "user" if first_user.is_none() => {
                 let raw_text = val
                     .get("message")
                     .and_then(|m| m.get("content"))
                     .map(extract_message_text)
                     .unwrap_or_default();
                 let cleaned = strip_peer_header(&raw_text);
-                if cleaned.is_empty() {
-                    continue;
-                }
-                saw_any_user = true;
-                if is_probe_prompt(&cleaned) {
-                    continue;
-                }
-                only_probe = false;
-                if first_user.is_none() {
+                if !is_probe_prompt(&cleaned) {
                     first_user = Some(cleaned);
                 }
             }
@@ -208,9 +197,6 @@ fn parse_claude_transcript_meta(path: &Path, session_id: &str) -> Option<PastCon
         }
     }
 
-    if saw_any_user && only_probe && summary.is_none() {
-        return None;
-    }
     if first_user.is_none() && summary.is_none() {
         return None;
     }
@@ -601,6 +587,24 @@ pub async fn load_claude_transcript(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncates_titles_at_character_boundaries() {
+        assert_eq!(truncate_title("  \n友達🙂", 3), "友達🙂");
+        assert_eq!(truncate_title("友達🙂!", 3), "友達…");
+        assert_eq!(truncate_title("hello", 0), "");
+    }
+
+    #[test]
+    fn keeps_short_transcripts_but_filters_probes() {
+        let path = env::temp_dir().join(format!("zenith_history_{}.jsonl", std::process::id()));
+        fs::write(&path, r#"{"type":"user","message":{"content":"Hi"}}"#).unwrap();
+        let item = parse_claude_transcript_meta(&path, "test").unwrap();
+        assert_eq!(item.title, "Hi");
+        fs::write(&path, r#"{"type":"user","message":{"content":"/usage"}}"#).unwrap();
+        assert!(parse_claude_transcript_meta(&path, "test").is_none());
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn filters_probe_prompts() {

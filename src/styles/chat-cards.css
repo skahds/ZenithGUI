@@ -157,7 +157,12 @@
   white-space: nowrap;
   font-style: italic;
 }
+/* Measure the final height before the next streaming update can auto-scroll. */
+.thinking-card > .collapsible {
+  transition: opacity 160ms ease;
+}
 .thinking-card-body {
+  overscroll-behavior-y: contain;
   padding: 8px 10px 10px;
   border-top: 1px solid var(--border);
   font-size: 12px;

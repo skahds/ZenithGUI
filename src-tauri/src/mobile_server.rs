@@ -1267,6 +1267,29 @@ fn merge_tab_desktop_priority(current: &Value, incoming: &Value) -> Value {
     }
 }
 
+// Streaming snapshots omit potentially large desktop-only history. Restore it
+// only when a mobile operation is about to persist that snapshot.
+fn workspace_for_write(
+    mut live: Option<Arc<Value>>,
+    load: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<Option<Arc<Value>>, String> {
+    if live.as_ref().is_some_and(|state| state.get("closedTabs").is_some()) {
+        return Ok(live);
+    }
+    let Some(raw) = load()? else {
+        return Ok(live);
+    };
+    let mut saved = serde_json::from_str::<Value>(&raw)
+        .map_err(|e| format!("Cannot load workspace: {e}"))?;
+    let Some(snapshot) = live.as_mut() else {
+        return Ok(Some(Arc::new(saved)));
+    };
+    if let Some(history) = saved.get_mut("closedTabs") {
+        Arc::make_mut(snapshot)["closedTabs"] = history.take();
+    }
+    Ok(live)
+}
+
 fn merge_mobile_state_with_desktop(
     current: &Value,
     incoming: &Value,
@@ -1354,7 +1377,11 @@ fn merge_mobile_state_with_desktop(
         .map(|s| json!(s))
         .unwrap_or(Value::Null);
 
-    let mut out = cur_obj.clone();
+    // The merged arrays above already own their contents.
+    let mut out: serde_json::Map<String, Value> = cur_obj.iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "projects" | "tabs"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
     out.insert("version".to_string(), cur_obj.get("version").cloned().unwrap_or(json!(1)));
     out.insert("projects".to_string(), Value::Array(merged_projects));
     out.insert("tabs".to_string(), Value::Array(merged_tabs));
@@ -1444,13 +1471,9 @@ fn handle_api(
             let save_res = (|| -> Result<Arc<Value>, String> {
                 let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
                 // A partial update must never replace an unreadable workspace.
-                let current_val = match manager.get_live_state() {
-                    Some(live) => Some(live),
-                    None => load_app_state_unlocked(app)?
-                        .map(|s| serde_json::from_str::<Value>(&s).map(Arc::new))
-                        .transpose()
-                        .map_err(|e| format!("Cannot load workspace: {e}"))?,
-                };
+                let current_val = workspace_for_write(manager.get_live_state(), || {
+                    load_app_state_unlocked(app)
+                })?;
                 let merged = match current_val {
                     Some(ref cur) => merge_mobile_state_with_desktop(cur, &parsed, close_tab_id),
                     None => parsed,
@@ -1704,23 +1727,23 @@ fn handle_api(
                     // Persist directly to state.json without overwriting live_state or spamming state-updated
                     {
                         let _guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(live_val) = manager.get_live_state() {
-                            if let Ok(updated_str) = serde_json::to_string(live_val.as_ref()) {
-                                let _ = write_state_file_only_unlocked(app, &updated_str);
-                            }
-                        } else if let Ok(Some(raw)) = load_app_state_unlocked(app) {
-                            if let Ok(mut state_val) = serde_json::from_str::<Value>(&raw) {
-                                if patch_state_value_permission(
-                                    &mut state_val,
+                        let live = manager.get_live_state();
+                        let already_patched = live.is_some();
+                        if let Ok(Some(mut workspace)) = workspace_for_write(live, || {
+                            load_app_state_unlocked(app)
+                        }) {
+                            if already_patched
+                                || patch_state_value_permission(
+                                    Arc::make_mut(&mut workspace),
                                     tab_id,
                                     request_id,
                                     decision,
                                     mapped_status,
                                     tool_name.as_deref(),
-                                ) {
-                                    if let Ok(updated_str) = serde_json::to_string(&state_val) {
-                                        let _ = write_state_file_only_unlocked(app, &updated_str);
-                                    }
+                                )
+                            {
+                                if let Ok(updated_str) = serde_json::to_string(workspace.as_ref()) {
+                                    let _ = write_state_file_only_unlocked(app, &updated_str);
                                 }
                             }
                         }
@@ -2149,6 +2172,22 @@ mod tests {
         assert_eq!(merged["updatedAt"], 250);
         assert_eq!(merged["approvalMode"], "auto");
         assert_eq!(merged["allowedTools"], "Read, Edit");
+    }
+
+    #[test]
+    fn mobile_write_preserves_closed_history_and_live_messages() {
+        let live = Arc::new(json!({"tabs": [{"id": "t", "content": "streaming"}]}));
+        let saved = json!({"tabs": [], "closedTabs": [{"id": "old"}]});
+        let restored = workspace_for_write(Some(live.clone()), || Ok(Some(saved.to_string())))
+            .unwrap().unwrap();
+        assert_eq!(restored["tabs"], live["tabs"]);
+        assert_eq!(restored["closedTabs"], saved["closedTabs"]);
+        assert!(live.get("closedTabs").is_none());
+        assert!(workspace_for_write(Some(live), || Ok(Some("invalid".into()))).is_err());
+
+        let cleared = Arc::new(json!({"tabs": [], "closedTabs": []}));
+        let result = workspace_for_write(Some(cleared.clone()), || panic!("unexpected disk read"));
+        assert_eq!(result.unwrap().unwrap(), cleared);
     }
 
     #[test]

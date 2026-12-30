@@ -1,8 +1,23 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type EventCallback } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+// React can clean up an effect before Tauri finishes registering its listener.
+export function listenWhileMounted<T>(name: string, handler: EventCallback<T>) {
+  let disposed = false;
+  const subscription = listen<T>(name, (event) => {
+    if (!disposed) handler(event);
+  }).catch((error) => {
+    console.error(`Failed to subscribe to ${name}`, error);
+  });
+  return () => {
+    disposed = true;
+    void subscription.then((unlisten) => unlisten?.());
+  };
 }
 
 export async function pickProjectFolder(): Promise<string | null> {

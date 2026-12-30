@@ -495,6 +495,7 @@ export function subscribeMobileEvents(
 
   const reconnectNow = () => {
     if (closed) return;
+    handlers.onStatusChange?.(false);
     clearReconnectTimer();
     reconnectAttempt = 0;
     connect();

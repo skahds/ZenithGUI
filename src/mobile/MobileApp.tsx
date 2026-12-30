@@ -57,7 +57,7 @@ export default function MobileApp() {
     state,
     setState,
     stateRef,
-    activeRunIdByTab,
+    confirmRunStarted,
     syncFromDesktop,
     forceReconnect,
     prepareForNewRun,
@@ -356,9 +356,8 @@ export default function MobileApp() {
           allowedTools: activeTab.allowedTools || null,
           effort: effort ?? null,
         });
-        activeRunIdByTab.current.set(activeTab.id, res.runId);
+        confirmRunStarted(activeTab.id, res.runId);
       } catch (err) {
-        activeRunIdByTab.current.delete(activeTab.id);
         const errMsg = err instanceof Error ? err.message : String(err);
         setBannerError(errMsg);
         const current = stateRef.current ?? nextState;
@@ -404,7 +403,9 @@ export default function MobileApp() {
   const handleCompact = async () => {
     if (!state || !activeTab || !activeProject || isBusy) return;
     const nextTabs = state.tabs.map((t) =>
-      t.id === activeTab.id ? { ...t, status: "compacting" as const } : t
+      t.id === activeTab.id
+        ? { ...t, status: "compacting" as const, updatedAt: Math.max(t.updatedAt + 1, Date.now()) }
+        : t
     );
     const saved = await persistState({ ...state, tabs: nextTabs }, { changedTabId: activeTab.id });
     if (!saved) return;
@@ -417,9 +418,8 @@ export default function MobileApp() {
         projectPath: activeProject.path,
         sessionId: activeTab.cliSessionId ?? null,
       });
-      activeRunIdByTab.current.set(activeTab.id, res.runId);
+      confirmRunStarted(activeTab.id, res.runId);
     } catch (err) {
-      activeRunIdByTab.current.delete(activeTab.id);
       setBannerError(err instanceof Error ? err.message : String(err));
       const current = stateRef.current;
       if (current) {
@@ -865,7 +865,13 @@ export default function MobileApp() {
     if (!state) return;
     const target = state.tabs.find((t) => t.id === tabId);
     if (target && (target.status === "running" || target.status === "compacting")) {
-      await mobileApi.cancelRun(token, tabId).catch(() => {});
+      try {
+        await mobileApi.cancelRun(token, tabId);
+      } catch (err) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+        syncFromDesktop();
+        return;
+      }
       markTabCancelled(tabId);
     }
     const latest = stateRef.current ?? state;

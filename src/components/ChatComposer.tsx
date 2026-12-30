@@ -496,6 +496,8 @@ export function ChatComposer({
             onChange={(e) => onChangeDraft(e.target.value)}
             onPaste={handlePaste}
             onKeyDown={(e) => {
+              // Enter and Escape can confirm or cancel an IME candidate.
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
               if (e.key === "Escape" && isBusy) {
                 e.preventDefault();
                 onStop();
