@@ -23,6 +23,7 @@ import type {
 } from "../types";
 import { DecoratedAgentBadge, UiIcons } from "../icons";
 import { isTauriRuntime } from "../platform";
+import { isImageFilePath } from "../utils/domHelpers";
 import { formatFullTimestamp, formatMessageTimestamp } from "../utils/time";
 import { CopyButton, renderFormattedText } from "./MarkdownRenderer";
 
@@ -82,9 +83,11 @@ function formatToolArgPreview(input: Record<string, unknown>): string {
 
 const ToolCallCard = memo(function ToolCallCard({
   item,
+  projectPath,
   onOpenFile,
 }: {
   item: ToolCallItem;
+  projectPath: string;
   onOpenFile?: (target: FilePreviewTarget) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -119,6 +122,14 @@ const ToolCallCard = memo(function ToolCallCard({
             title={`Preview ${filePath} (right-click for options)`}
             onClick={() => onOpenFile({ path: filePath })}
           >
+            {isImageFilePath(filePath) && (
+              <ChatImageThumb
+                key={item.status}
+                projectPath={projectPath}
+                filePath={filePath}
+                name=""
+              />
+            )}
             Preview
           </button>
         )}
@@ -395,7 +406,7 @@ function resolveMediaSrc(projectPath: string, filePath: string): string {
   return convertFileSrc(fullPath);
 }
 
-const UserImageThumb = memo(function UserImageThumb({
+const ChatImageThumb = memo(function ChatImageThumb({
   projectPath,
   filePath,
   name,
@@ -526,7 +537,7 @@ const MessageBubble = memo(function MessageBubble({
                     onClick={() => onOpenFile?.({ path: att.path })}
                   >
                     {att.kind === "image" ? (
-                      <UserImageThumb
+                      <ChatImageThumb
                         projectPath={projectPath}
                         filePath={att.path}
                         name={att.name}
@@ -627,7 +638,7 @@ const MessageBubble = memo(function MessageBubble({
           nodes.push(
             <div className="tool-call-list" key={`tools-${startIdx}`}>
               {items.map((tc) => (
-                <ToolCallCard key={tc.id} item={tc} onOpenFile={onOpenFile} />
+                <ToolCallCard key={tc.id} item={tc} projectPath={projectPath} onOpenFile={onOpenFile} />
               ))}
             </div>
           );
@@ -707,7 +718,7 @@ const MessageBubble = memo(function MessageBubble({
             {message.toolCalls && message.toolCalls.length > 0 && (
               <div className="tool-call-list">
                 {message.toolCalls.map((tc) => (
-                  <ToolCallCard key={tc.id} item={tc} onOpenFile={onOpenFile} />
+                  <ToolCallCard key={tc.id} item={tc} projectPath={projectPath} onOpenFile={onOpenFile} />
                 ))}
               </div>
             )}
