@@ -36,7 +36,7 @@
     "resources": [
       "resources/kenari-flash-effort.yml",
       "resources/dsh-compact.mjs",
-      "resources/whisper"
+      "resources/whisper/ggml-*.bin"
     ],
     "icon": [
       "icons/icon.ico",

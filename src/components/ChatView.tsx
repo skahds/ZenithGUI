@@ -167,6 +167,7 @@ export function ChatView({
       />
 
       <ChatComposer
+        key={tab.id}
         tab={tab}
         project={project}
         availability={availability}

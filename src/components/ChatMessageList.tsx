@@ -25,7 +25,7 @@ import { DecoratedAgentBadge, UiIcons } from "../icons";
 import { isTauriRuntime } from "../platform";
 import { isImageFilePath } from "../utils/domHelpers";
 import { formatFullTimestamp, formatMessageTimestamp } from "../utils/time";
-import { CopyButton, renderFormattedText } from "./MarkdownRenderer";
+import { CopyButton, renderFormattedText, renderInline } from "./MarkdownRenderer";
 
 function extractToolFilePath(input: Record<string, unknown>): string | null {
   for (const key of ["file_path", "path", "target_file", "TargetFile", "filename"]) {
@@ -153,7 +153,7 @@ const ToolCallCard = memo(function ToolCallCard({
               {item.output !== undefined && (
                 <>
                   <div className="tool-section-label">Output</div>
-                  <pre>{item.output}</pre>
+                  <pre>{renderInline(item.output, onOpenFile, false)}</pre>
                 </>
               )}
             </div>
@@ -525,7 +525,9 @@ const MessageBubble = memo(function MessageBubble({
       <div className="msg-row msg-user">
         <div className="msg-user-col">
           <div className="msg-bubble user-bubble">
-            {parsedUser.text && <div className="user-bubble-text">{parsedUser.text}</div>}
+            {parsedUser.text && (
+              <div className="user-bubble-text">{renderInline(parsedUser.text, onOpenFile, false)}</div>
+            )}
             {parsedUser.attachments.length > 0 && (
               <div className="user-attachments">
                 {parsedUser.attachments.map((att, idx) => (

@@ -126,9 +126,10 @@ export const KNOWN_FILE_EXTS = new Set([
   "aac", "flac", "opus", "mp4", "m4v", "webm", "mov",
 ]);
 
-export function parseFileRef(raw: string): FilePreviewTarget | null {
+export function parseFileRef(raw: string, requireKnownExtension = false): FilePreviewTarget | null {
   const trimmed = raw.trim();
-  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (!trimmed || /[\r\n]/.test(trimmed)) return null;
+  if (/\s/.test(trimmed) && !/^(?:[a-z]:)?[^\s\\/]*[\\/]/i.test(trimmed)) return null;
   if (/^https?:\/\//i.test(trimmed)) return null;
   if (/^mailto:/i.test(trimmed)) return null;
 
@@ -168,17 +169,37 @@ export function parseFileRef(raw: string): FilePreviewTarget | null {
   const hasKnownExt = KNOWN_FILE_EXTS.has(ext);
   const hasSep = pathPart.includes("/") || pathPart.includes("\\");
 
-  if (!hasKnownExt && !hasSep) return null;
+  if (!hasKnownExt && (requireKnownExtension || !hasSep)) return null;
   if (
     hasSep &&
     !hasKnownExt &&
     !/^[A-Za-z]:[\\/]/.test(pathPart) &&
-    !pathPart.startsWith("./")
+    !/^\.{1,2}[\\/]/.test(pathPart)
   ) {
     return null;
   }
 
-  return { path: pathPart, lineStart, lineEnd };
+  return { path: pathPart.replace(/\\/g, "/"), lineStart, lineEnd };
+}
+
+// Match at the inline parser's cursor so Markdown escapes cannot eat separators.
+const barePath = /(?:[a-z]:[\\/]|[\\/]|[^\[()\\/\s"'`<>:|?*]+[\\/])[^\s"'`<>:|?*]+(?::\d+(?:-\d+)?)?/iy;
+
+function fileAt(text: string, index: number) {
+  const prev = text[index - 1];
+  if (prev && !/[\s("'`=]/.test(prev)) return;
+  let label = "";
+  if (prev === "'" || prev === '"') {
+    const end = text.indexOf(prev, index);
+    if (end > index && !/[\r\n]/.test(text.slice(index, end))) label = text.slice(index, end);
+  }
+  if (!label) {
+    barePath.lastIndex = index;
+    label = barePath.exec(text)?.[0].replace(/[.,;!)\]}]+$/, "") ?? "";
+  }
+  if (!/[\\/]/.test(label) || /^(?:\w{2,}:|\/\/)/.test(label)) return;
+  const target = parseFileRef(label, true);
+  if (target) return { label, target };
 }
 
 type Align = "left" | "center" | "right" | undefined;
@@ -398,7 +419,8 @@ function isSafeExternalUrl(href: string): boolean {
  */
 export function renderInline(
   text: string,
-  onOpenFile?: (target: FilePreviewTarget) => void
+  onOpenFile?: (target: FilePreviewTarget) => void,
+  markdown = true
 ): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   let buffer = "";
@@ -415,6 +437,33 @@ export function renderInline(
   let i = 0;
   while (i < text.length) {
     const ch = text[i];
+
+    if (onOpenFile) {
+      const match = fileAt(text, i);
+      if (match) {
+        flush();
+        const { label, target } = match;
+        nodes.push(
+          <button
+            key={nextKey()}
+            type="button"
+            className="chat-file-link"
+            data-file-path={target.path}
+            title={'Preview ' + target.path + ' (right-click for options)'}
+            onClick={() => onOpenFile(target)}
+          >
+            {label}
+          </button>
+        );
+        i += label.length;
+        continue;
+      }
+    }
+    if (!markdown) {
+      buffer += ch;
+      i++;
+      continue;
+    }
 
     // Backslash escape
     if (ch === "\\" && i + 1 < text.length && ESCAPABLE_CHARS.has(text[i + 1])) {
@@ -518,7 +567,7 @@ export function renderInline(
         if (target) {
           flush();
           const label = text.slice(i + 1, closeBracket);
-          const labelNodes = renderInline(label, onOpenFile);
+          const labelNodes = renderInline(label);
           const fileRef = parseFileRef(target.href);
           if (fileRef && onOpenFile) {
             nodes.push(

@@ -47,6 +47,7 @@ Both providers can receive conversation content, attachment references and resul
 
 - **Node.js** 18+ and npm
 - **Rust** toolchain (`rustup`, `cargo`)
+- **Native dictation build** requires CMake, Ninja and libclang. On Windows use an x64 Visual Studio Developer Prompt for direct Cargo commands.
 - **Windows:** MSVC C++ Build Tools and WebView2 Runtime (already included on Windows 11)
 - At least one supported CLI installed and authenticated via its own login flow:
   - `agy` (Antigravity CLI)
@@ -57,6 +58,10 @@ Both providers can receive conversation content, attachment references and resul
 No API keys are stored or hardcoded by ZenithGUI.
 
 ## Development
+
+Run `scripts/download-whisper.ps1` in PowerShell before the first desktop build. It verifies and installs two local English models. Base handles rolling previews and Small Q5 transcribes the full recording when you stop. Audio stays on the device. The app releases each model after 45 seconds without use.
+
+On Windows the Tauri npm command enables GPU acceleration when it finds the Vulkan SDK in `VULKAN_SDK` or `src-tauri/target/vk/Library`. Vulkan builds require the Vulkan runtime on the destination machine. Set `ZENITH_CPU_ONLY=1` before building for machines without it.
 
 ```bash
 npm install

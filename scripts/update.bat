@@ -54,6 +54,11 @@ if "%FAST_SWAP%"=="1" (
     ) else (
         echo.
         echo [3/3] Swapping executable into !INSTALL_DIR! ...
+        if not exist "!INSTALL_DIR!\resources\whisper" mkdir "!INSTALL_DIR!\resources\whisper"
+        for %%M in (ggml-base.en.bin ggml-small.en-q5_1.bin) do (
+            copy /Y "%REPO_ROOT%\src-tauri\resources\whisper\%%M" "!INSTALL_DIR!\resources\whisper\%%M" >nul
+            if errorlevel 1 exit /b 1
+        )
         copy /Y "!RELEASE_EXE!" "!INSTALL_DIR!\local-gui-harness.exe" >nul
         if errorlevel 1 (
             echo [ERROR] Failed to copy executable to !INSTALL_DIR!.

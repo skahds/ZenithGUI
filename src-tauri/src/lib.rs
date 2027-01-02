@@ -1242,6 +1242,7 @@ pub fn run() {
             git::git_generate_commit_message,
             git::git_diff_summary,
             whisper::get_whisper_status,
+            whisper::warm_whisper,
             whisper::transcribe_audio,
             themes::ensure_theme_folder,
             themes::scan_theme_folder,

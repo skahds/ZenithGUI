@@ -4,7 +4,6 @@ import type { ChatMessage } from "./types";
 
 export interface WhisperStatus {
   available: boolean;
-  binaryPath: string | null;
   modelPath: string | null;
   modelName: string | null;
   note: string | null;
@@ -14,7 +13,6 @@ export async function getWhisperStatus(): Promise<WhisperStatus> {
   if (!isTauriRuntime()) {
     return {
       available: false,
-      binaryPath: null,
       modelPath: null,
       modelName: null,
       note: "Local Whisper is only available in the desktop app.",
@@ -26,7 +24,7 @@ export async function getWhisperStatus(): Promise<WhisperStatus> {
 export async function transcribeAudio(
   wavBase64: string,
   initialPrompt?: string,
-  language = "en"
+  preview = false
 ): Promise<string> {
   if (!isTauriRuntime()) {
     throw new Error("Local Whisper is only available in the desktop app.");
@@ -34,11 +32,18 @@ export async function transcribeAudio(
   return invoke<string>("transcribe_audio", {
     wavBase64,
     initialPrompt: initialPrompt?.trim() || null,
-    language,
+    preview,
   });
 }
 
-const DEFAULT_GLOSSARY = ["ZenithGUI", "Tauri", "agy", "Claude Code"];
+export function warmWhisper(): void {
+  for (const preview of [true, false]) {
+    // Transcription retries loading on demand and reports errors to the composer.
+    void invoke("warm_whisper", { preview }).catch(() => {});
+  }
+}
+
+const DEFAULT_GLOSSARY = ["ZenithGUI", "Tauri", "agy", "Claude Code", "TypeScript", "React", "Rust", "Codex"];
 
 /**
  * Extracts high-signal technical vocabulary from recent chat messages and the
@@ -47,7 +52,8 @@ const DEFAULT_GLOSSARY = ["ZenithGUI", "Tauri", "agy", "Claude Code"];
 export function buildWhisperContextPrompt(
   messages: ChatMessage[],
   projectName: string,
-  currentDraft = ""
+  currentDraft = "",
+  filenames: string[] = []
 ): string {
   const seen = new Set<string>();
   const terms: string[] = [];
@@ -66,13 +72,15 @@ export function buildWhisperContextPrompt(
   addTerm(projectName);
   for (const w of DEFAULT_GLOSSARY) addTerm(w);
 
+  filenames.slice(0, 5).forEach(addTerm);
+
   // Pull from most recent messages first so the tight prompt budget stays relevant.
-  const recent = messages.slice(-8).reverse();
+  const recent = [{ content: currentDraft }, ...messages.slice(-8).reverse()];
   const identifierRe =
     /`([^`\n]{2,48})`|\b[A-Za-z0-9_./\\-]+\.(?:ts|tsx|js|jsx|rs|py|json|css|md|toml|bat|ps1|yaml|yml)\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Z][a-z]+[A-Z][A-Za-z0-9]*\b|\b[a-z0-9]+_[a-z0-9_]+\b/g;
 
   for (const msg of recent) {
-    const text = msg.content || "";
+    const text = (msg.content || "").slice(-4000);
     identifierRe.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = identifierRe.exec(text)) !== null) {
@@ -160,9 +168,24 @@ export class VoiceRecorder {
   private chunks: Float32Array[] = [];
   private sampleRate = 16000;
   private stopped = false;
+  private lastSpeech = 0;
+  private previewedSpeech = 0;
+  private phraseStart = 0;
+
+  // A lightweight energy gate only affects previews. Keep quiet speech in the final pass.
+  takePreview(): string | null {
+    if (this.lastSpeech <= this.previewedSpeech) return null;
+    const block = this.chunks[0].length / this.sampleRate;
+    const duration = (this.chunks.length - this.phraseStart) * block;
+    if (duration < 0.75) return null;
+    const wav = this.snapshotWavBase64(Math.min(5, duration));
+    if (wav) this.previewedSpeech = this.lastSpeech;
+    return wav;
+  }
 
   async start(): Promise<void> {
     this.chunks = [];
+    this.lastSpeech = this.previewedSpeech = this.phraseStart = 0;
     this.stopped = false;
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -181,6 +204,16 @@ export class VoiceRecorder {
       if (this.stopped) return;
       const input = event.inputBuffer.getChannelData(0);
       this.chunks.push(new Float32Array(input));
+      let power = 0;
+      for (const sample of input) power += sample * sample;
+      if (power / input.length > 0.004 ** 2) {
+        const blocksPerSecond = this.sampleRate / input.length;
+        const gap = this.chunks.length - 1 - this.lastSpeech;
+        if (gap > blocksPerSecond * 0.65) {
+          this.phraseStart = Math.max(0, this.chunks.length - 1 - Math.ceil(blocksPerSecond * 0.3));
+        }
+        this.lastSpeech = this.chunks.length;
+      }
     };
 
     this.source.connect(this.processor);

@@ -1,2 +1,7 @@
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld.exe"
+
+[env]
+CMAKE_GENERATOR = "Ninja"
+GGML_CCACHE = "OFF"
+BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_msvc = "--target=x86_64-pc-windows-msvc"

@@ -19,6 +19,7 @@ import { isTauriRuntime } from "../platform";
 import { saveClipboardAttachment } from "../cliAdapter";
 import {
   VoiceRecorder,
+  warmWhisper,
   buildWhisperContextPrompt,
   getWhisperStatus,
   transcribeAudio,
@@ -117,6 +118,8 @@ export function ChatComposer({
   const recorderRef = useRef<VoiceRecorder | null>(null);
   const previewTimerRef = useRef<number | null>(null);
   const previewInFlightRef = useRef(false);
+  const mounted = useRef(false);
+  const starting = useRef(false);
   const draftRef = useRef(draft);
   const isBusy = tab.status === "running" || tab.status === "compacting";
   const isCodex = tab.harness === "codex";
@@ -144,6 +147,7 @@ export function ChatComposer({
   }, [draft]);
 
   useEffect(() => {
+    mounted.current = true;
     let cancelled = false;
     void getWhisperStatus()
       .then((status) => {
@@ -153,7 +157,6 @@ export function ChatComposer({
         if (!cancelled) {
           setWhisperStatus({
             available: false,
-            binaryPath: null,
             modelPath: null,
             modelName: null,
             note: "Failed to check local Whisper status.",
@@ -161,6 +164,7 @@ export function ChatComposer({
         }
       });
     return () => {
+      mounted.current = false;
       cancelled = true;
       if (previewTimerRef.current !== null) {
         window.clearInterval(previewTimerRef.current);
@@ -183,7 +187,7 @@ export function ChatComposer({
   const toggleVoiceRecording = async () => {
     setVoiceError(null);
 
-    if (voiceState === "transcribing") return;
+    if (voiceState === "transcribing" || starting.current) return;
 
     if (voiceState === "recording") {
       stopPreviewLoop();
@@ -196,10 +200,11 @@ export function ChatComposer({
           const contextPrompt = buildWhisperContextPrompt(
             tab.messages,
             project.name,
-            draftRef.current
+            draftRef.current,
+            attachments.map((file) => file.name)
           );
           const text = await transcribeAudio(wav, contextPrompt);
-          if (text) {
+          if (mounted.current && text) {
             const current = draftRef.current;
             const sep = current.trim().length === 0 ? "" : current.endsWith(" ") ? "" : " ";
             onChangeDraft(`${current}${sep}${text}`);
@@ -216,9 +221,12 @@ export function ChatComposer({
     }
 
     // Start recording
+    starting.current = true;
     const status = whisperStatus ?? (await getWhisperStatus().catch(() => null));
+    if (!mounted.current) return;
     if (status) setWhisperStatus(status);
     if (!status?.available) {
+      starting.current = false;
       setVoiceError(
         status?.note ?? "Local whisper.cpp is not installed. Run scripts/download-whisper.ps1."
       );
@@ -228,31 +236,37 @@ export function ChatComposer({
     const recorder = new VoiceRecorder();
     try {
       await recorder.start();
+      if (!mounted.current) {
+        await recorder.stop();
+        return;
+      }
     } catch (err) {
+      await recorder.stop();
       setVoiceError(
         err instanceof Error ? `Mic access failed: ${err.message}` : "Mic access failed."
       );
       return;
+    } finally {
+      starting.current = false;
     }
 
     recorderRef.current = recorder;
+    warmWhisper();
     setVoicePreview("");
     setVoiceState("recording");
 
-    // Live transparent preview: transcribe the rolling audio window every ~1.8s
+    const previewPrompt = buildWhisperContextPrompt(
+      tab.messages, project.name, draftRef.current, attachments.map((file) => file.name)
+    ).slice(0, 180);
+    // Only process new speech, with one overlapping preview at a time.
     previewTimerRef.current = window.setInterval(() => {
       if (!recorderRef.current || previewInFlightRef.current) return;
-      const wav = recorderRef.current.snapshotWavBase64(12);
+      const wav = recorder.takePreview();
       if (!wav) return;
       previewInFlightRef.current = true;
-      const contextPrompt = buildWhisperContextPrompt(
-        tab.messages,
-        project.name,
-        draftRef.current
-      );
-      void transcribeAudio(wav, contextPrompt)
+      void transcribeAudio(wav, previewPrompt, true)
         .then((partial) => {
-          if (recorderRef.current && partial) {
+          if (recorderRef.current === recorder && partial) {
             setVoicePreview(partial);
           }
         })
@@ -262,7 +276,7 @@ export function ChatComposer({
         .finally(() => {
           previewInFlightRef.current = false;
         });
-    }, 1800);
+    }, 400);
   };
 
   // Auto-expand textarea vertically as draft text grows.
