@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MAX_TEXT_BYTES: usize = 512 * 1024; // 512 KB
-const MAX_MEDIA_BYTES: u64 = 25 * 1024 * 1024; // 25 MB
+const MB: u64 = 1024 * 1024;
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024; // 2 MB
 
 #[derive(Serialize)]
@@ -225,6 +225,20 @@ fn read_text_preview(reader: impl Read, size: u64) -> Result<Option<(String, boo
     }
 }
 
+fn media_preview(kind: &str, size: u64) -> Option<(&str, Option<String>)> {
+    let (limit, label) = match kind {
+        "image" => (50 * MB, "50 MB"),
+        "audio" => (500 * MB, "500 MB"),
+        "video" => (2 * 1024 * MB, "2 GB"),
+        _ => return None,
+    };
+    if size > limit {
+        let note = format!("File exceeds {label} inline preview limit.");
+        return Some(("binary", Some(note)));
+    }
+    Some((kind, None))
+}
+
 #[tauri::command]
 pub async fn read_file_preview(
     project_path: String,
@@ -267,23 +281,8 @@ pub async fn read_file_preview(
         let (kind, mime, language) = classify_extension(&ext, &name);
         let display_path = normalize_display_path(&canonical);
 
-        if kind == "image" || kind == "audio" || kind == "video" {
-            if size > MAX_MEDIA_BYTES {
-                return Ok(FilePreviewData {
-                    path: display_path,
-                    name,
-                    ext,
-                    kind: "binary".to_string(),
-                    mime: mime.to_string(),
-                    size,
-                    content: None,
-                    truncated: false,
-                    language: language.to_string(),
-                    note: Some("File exceeds 25 MB inline preview limit.".to_string()),
-                });
-            }
-            // Media is streamed directly from disk via Tauri's asset:// protocol on the frontend,
-            // avoiding loading up to 25 MB into RAM and base64-encoding it over JSON IPC.
+        if let Some((kind, note)) = media_preview(kind, size) {
+            // The frontend loads media via asset://, so only metadata crosses IPC.
             return Ok(FilePreviewData {
                 path: display_path,
                 name,
@@ -294,7 +293,7 @@ pub async fn read_file_preview(
                 content: None,
                 truncated: false,
                 language: language.to_string(),
-                note: None,
+                note,
             });
         }
 
@@ -703,6 +702,20 @@ mod tests {
         let full = format!("{}界", prefix);
         let preview = read_text_preview(full.as_bytes(), full.len() as u64).unwrap();
         assert_eq!(preview, Some((prefix, true)));
+    }
+
+    #[test]
+    fn media_preview_accepts_each_limit_and_reports_excess() {
+        for (kind, limit, label) in [
+            ("image", 50 * MB, "50 MB"),
+            ("audio", 500 * MB, "500 MB"),
+            ("video", 2 * 1024 * MB, "2 GB"),
+        ] {
+            assert_eq!(media_preview(kind, limit), Some((kind, None)));
+            let note = format!("File exceeds {label} inline preview limit.");
+            assert_eq!(media_preview(kind, limit + 1), Some(("binary", Some(note))));
+        }
+        assert_eq!(media_preview("text", 1), None);
     }
 
     #[test]
